@@ -14,6 +14,13 @@ DESIGN. Governing: `fx3b_support.py` (interface pin, approved copy).
            ignored (and alone is never a change); summary disagrees with the row; system actor;
            the principal's own change (same id, named; Codex REVISE 1); unknown kind ->
            "Check the details below." with no name, queue or time
+- FX3b-U07 lead (OD-FX14): the approved lead for every named case 0-4, the neutral lead for case
+           5 only
+- FX3b-U08 one capture (Codex green review), deterministic interleaving with a scripted fax
+           service: a competing file between the two reads of the capture (both attempts) gives
+           the neutral alert, the filed state and no Move / Mark filed; a change that settles
+           before the retry renders the settled state; a stable capture gives the named alert
+           with forms bound to the captured version
 - FX3b-U06 escaping: names, queue names and sender text are HTML-escaped where rendered by the
            module's builders (`esc`), never double-escaped in the notice text
 """
@@ -82,6 +89,7 @@ def test_fx3b_u01_labels_and_copy() -> None:
     assert (ui.SYSTEM_ACTOR, ui.UNKNOWN_STAFF) == (f.SYSTEM_ACTOR, f.UNKNOWN_STAFF)
     assert (ui.FILED_NOTICE, ui.CONFLICT_LEAD, ui.REFRESH_LABEL) == (
         f.FILED_NOTICE, f.CONFLICT_LEAD, f.REFRESH_LABEL)
+    assert ui.NEUTRAL_LEAD == f.NEUTRAL_LEAD                         # OD-FX14
 
 
 @pytest.mark.parametrize(("display", "last4", "expected"), [
@@ -221,3 +229,110 @@ def test_fx3b_u06_escaping() -> None:
                              [_received(), _row(2, "moved", DANA, Z, Y, T_CHANGE)],
                              names, QUEUES, f.CLINIC_TZ, ME)
     assert "Dana <Reyes>" in got and "&lt;" not in got
+
+
+@pytest.mark.parametrize("case", [0, 1, 2, 3, 4, 5])
+def test_fx3b_u07_notice_lead(case: int) -> None:
+    """A (OD-FX14)."""
+    line = f.case_text(case, x="Labs/Results", y="Imaging", name="Dana Reyes", time=TIME)
+    assert f.fax_ui().notice_lead(line) == (f.NEUTRAL_LEAD if case == 5 else f.CONFLICT_LEAD)
+
+
+# ---------------------------------------------------------------- U08: one capture, interleaved
+
+FID = "ffffffff-0000-4000-8000-000000000001"
+QUEUE_ROWS = [{"queue_id": X, "name": "Labs/Results", "active": True, "position": 1},
+              {"queue_id": Y, "name": "Imaging", "active": True, "position": 2},
+              {"queue_id": Z, "name": "General", "active": True, "position": 3}]
+MOVED = [_received(), _row(2, "moved", DANA, Z, Y, T_CHANGE)]
+FILED = MOVED + [_row(3, "filed", CHRIS, Y, Y, T_OPEN)]
+
+
+class _ScriptedFax:
+    """Returns the next scripted summary on each get and history on each history call."""
+
+    def __init__(self, gets: list[dict[str, Any]], histories: list[list[dict[str, Any]]]) -> None:
+        self.gets, self.histories = list(gets), list(histories)
+
+    async def get(self, _context: Any, _fax_id: Any) -> dict[str, Any]:
+        return {"fax": self.gets.pop(0)}
+
+    async def history(self, _context: Any, _fax_id: Any) -> dict[str, Any]:
+        return {"fax_id": FID, "history": self.histories.pop(0)}
+
+    async def queues(self, _context: Any) -> dict[str, Any]:
+        return {"queues": QUEUE_ROWS}
+
+
+def _scripted_page(monkeypatch: pytest.MonkeyPatch, gets: list[dict[str, Any]],
+                   histories: list[list[dict[str, Any]]], attempt: str,
+                   attempted: str | None) -> tuple[int, Any]:
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+
+    ui = f.fax_ui()
+
+    async def context(_services: Any, _route: str) -> object:
+        return object()
+
+    async def names(_lifecycle: Any, _ids: Any) -> dict[str, str]:
+        return dict(NAMES)
+
+    monkeypatch.setattr(ui, "staff_context", context)
+    monkeypatch.setattr(ui, "_names", names)
+    fax = _ScriptedFax(gets, histories)
+    lifecycle = SimpleNamespace(csrf_token="tok",
+                                services=SimpleNamespace(fax=fax, staff_id=ME))
+    resp = asyncio.run(ui.conflict_page(lifecycle, uuid.UUID(FID), attempt, attempted, 1))
+    parser = f._Parser()
+    parser.feed(bytes(resp.body).decode("utf-8"))
+    parser.close()
+    assert not fax.gets and not fax.histories, "every scripted read consumed"
+    return resp.status_code, parser
+
+
+def _alerts(parser: Any) -> list[str]:
+    return [f._norm(a) for a in parser.alerts]
+
+
+def _actions(parser: Any) -> set[str]:
+    return {form.action.rsplit("/", 1)[1] for form in parser.forms}
+
+
+def test_fx3b_u08a_competing_file_between_reads_is_neutral(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A: get sees routed v2 (moved by Dana); a competing file lands before the second get, on
+    both attempts -> unstable capture: neutral alert, filed state, no Move / Mark filed."""
+    routed, filed = _fax("routed", Y, 2), _fax("filed", Y, 3)
+    status, page = _scripted_page(monkeypatch, [routed, filed, routed, filed],
+                                  [MOVED, MOVED], "move", X)
+    assert status == 409
+    assert _alerts(page) == [f.alert_text(5)]
+    assert "move" not in _actions(page) and "file" not in _actions(page)
+    text = " ".join(t for t in page.alerts[0])
+    assert "Dana Reyes" not in text and "Imaging" not in text
+
+
+def test_fx3b_u08b_change_settles_before_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A: first attempt unstable (v2 then v3); the retry is stable at v3 (filed after a move:
+    two changes since the form) -> neutral alert from the settled capture, filed, no forms."""
+    routed, filed = _fax("routed", Y, 2), _fax("filed", Y, 3)
+    status, page = _scripted_page(monkeypatch, [routed, filed, filed, filed],
+                                  [MOVED, FILED], "move", X)
+    assert status == 409
+    assert _alerts(page) == [f.alert_text(5)]
+    assert _actions(page) & {"move", "file", "sort"} == set()
+
+
+def test_fx3b_u08c_stable_capture_names_the_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A: a stable capture (v2 twice) -> the named case-0 alert and forms at version 2."""
+    routed = _fax("routed", Y, 2)
+    status, page = _scripted_page(monkeypatch, [routed, routed], [MOVED], "move", X)
+    assert status == 409
+    assert _alerts(page) == [f.alert_text(0, x="Labs/Results", y="Imaging", name="Dana Reyes",
+                                          time=TIME)]
+    forms = {form.action.rsplit("/", 1)[1]: form for form in page.forms}
+    assert set(forms) >= {"move", "file"} and "sort" not in forms
+    assert forms["move"].fields["expected_version"] == ["2"]
+    assert forms["file"].fields["expected_version"] == ["2"]

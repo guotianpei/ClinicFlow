@@ -26,8 +26,9 @@ profile, target 153); ASGI requests; pages parsed by the support module's own HT
            "System"), no Move or Mark filed; a fax filed from the screen shows the principal in
            its filed event; an inactive queue is listed but never selectable
 - FX3b-H07 conflicts (OD-FX12 case 0, OD-FX13 cases 1-5; Codex fixtures): the competing action
-           commits first; the screen's stale submit answers 409 with exactly one notice = the
-           approved lead and case line (name, queue and time from the competing state row; case
+           commits first; the screen's stale submit answers 409 with exactly one notice whose
+           WHOLE text is the lead (OD-FX14: neutral for case 5), the case line and "Refresh this
+           fax" (name, queue and time from the competing state row; case
            0 ignores a later open by a third staff member; case 5 names nothing); fax and history
            equal the snapshot taken just before the submit, again after a GET refresh and after
            re-submitting the stale form; "Refresh this fax" loads exactly the actions of the
@@ -383,8 +384,7 @@ def test_fx3b_h07_conflict(pg: s.PgCluster, tmp_path: Path, case: int) -> None:
             (notice,) = page.alerts
             values = {"x": attempted or "", "y": Y, "name": "Dana Reyes",
                       "time": f.clinic_time(change["at"])}
-            assert notice.startswith(f.CONFLICT_LEAD), notice
-            assert f.case_text(case, **values) in notice, notice
+            assert notice == f.alert_text(case, **values), notice      # the whole alert
             if case == 5:
                 for leaked in ("Dana Reyes", "Chris Ode", X, Y, Z, " AM", " PM"):
                     assert leaked not in notice, leaked

@@ -9,8 +9,9 @@ Server-rendered pages over the FX3a/FX4/FX5 fax staff services, with no JavaScri
   filed: none). Side-effect free: opening is the Open form's POST only;
 - `POST /synthetic/ui/fax/{fax_id}/open|move|file|sort`: form posts checked like the B4 forms
   (byte cap, raw form rules, CSRF) before any principal resolution or service call, then one
-  FaxService call; 303 to the detail page. A state refusal (409) answers 409 with the re-read
-  detail page and the OD-FX12 / OD-FX13 conflict notice.
+  FaxService call; 303 to the detail page. A state refusal (409) answers 409 with ONE re-read
+  capture (version-checked; attribution only when stable) rendered with the OD-FX12 / OD-FX13
+  conflict notice (OD-FX14: the neutral lead for case 5).
 
 Every page and post resolves the install's one principal exactly as the fax JSON routes do
 (`fax_staff_routes.staff_context`): reads and open need `fax_read` (OD-FX11: read AND act),
@@ -18,7 +19,7 @@ move / file / sort need `act`; a refused principal gets the B4 refusal page with
 Actor names come from `StaffService.display` under the `display` route (tenant-scoped); a
 staff id with no name is "Unknown staff member" and never named in a conflict notice.
 Governing: FX3b package v1 and red packet v1/r1 (Codex accepted, e5cf5f7); OD-FX7, OD-FX8/9,
-OD-FX10, OD-FX11, OD-FX12, OD-FX13. Not production authentication.
+OD-FX10, OD-FX11, OD-FX12, OD-FX13, OD-FX14. Not production authentication.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ FILED_NOTICE: Final = ("This fax has been filed. It stays in the list so you can
                        " It can't be moved or filed again.")                       # OD-FX12
 CONFLICT_LEAD: Final = ("Nothing was changed. This fax was updated by someone else while you had"
                         " it open.")                                               # OD-FX12
+NEUTRAL_LEAD: Final = "Nothing was changed. This fax was updated while you had it open."  # OD-FX14
 REFRESH_LABEL: Final = "Refresh this fax"
 _CASES: Final[dict[int, str]] = {                                                  # OD-FX12/13
     0: ("You tried to move it to {x}. It is now in {y}, moved there by {name} at {time}."
@@ -189,6 +191,11 @@ def conflict_notice(attempt: str, attempted_queue_id: str | None, expected_versi
             return neutral
         values["x"] = queue_names[attempted_queue_id]
     return _CASES[case].format_map(_Default(values))
+
+
+def notice_lead(line: str) -> str:
+    """OD-FX14: the approved OD-FX12 lead for a named case (0-4); the neutral lead for case 5."""
+    return NEUTRAL_LEAD if line == _CASES[5] else CONFLICT_LEAD
 
 
 class _Default(dict[str, str]):
@@ -378,26 +385,47 @@ def _history_rows(history: Sequence[Mapping[str, Any]], names: Mapping[str, str]
     return f"<ol>{''.join(out)}</ol>"
 
 
-async def _detail(lifecycle: Any, fax_id: uuid.UUID,
-                  notice: str | None = None) -> tuple[Mapping[str, Any], str]:
-    got = await _fax(lifecycle, "fax_read", lambda f, c: f.get(c, fax_id))
-    hist = await _fax(lifecycle, "fax_read", lambda f, c: f.history(c, fax_id))
-    queues = _queue_map(await _fax(lifecycle, "fax_read", lambda f, c: f.queues(c)))
-    fax = got.get("fax") if isinstance(got.get("fax"), Mapping) else {}
-    assert isinstance(fax, Mapping)
-    rows = [r for r in hist.get("history") or [] if isinstance(r, Mapping)]
-    names = await _names(lifecycle, [str(r["actor"]) for r in rows
-                                     if type(r.get("actor")) is str])
-    queue_names = {str(q.get("queue_id")): str(q.get("name")) for q in queues}
+async def _read(lifecycle: Any, fax_id: uuid.UUID) -> tuple[dict[str, Any], bool]:
+    """ONE capture for a page: get, history, queues, then get again. Stable when the version did
+    not change across the reads (only move / file / sort change it); one retry; the capture
+    returned is always internally rendered from (the second get, its history and queues). The
+    flag says whether attribution may be drawn from it."""
+    data: dict[str, Any] = {}
+    for _attempt in range(2):
+        first = await _fax(lifecycle, "fax_read", lambda f, c: f.get(c, fax_id))
+        hist = await _fax(lifecycle, "fax_read", lambda f, c: f.history(c, fax_id))
+        queues = _queue_map(await _fax(lifecycle, "fax_read", lambda f, c: f.queues(c)))
+        second = await _fax(lifecycle, "fax_read", lambda f, c: f.get(c, fax_id))
+        before, fax = first.get("fax"), second.get("fax")
+        fax = fax if isinstance(fax, Mapping) else {}
+        rows = [r for r in hist.get("history") or [] if isinstance(r, Mapping)]
+        names = await _names(lifecycle, [str(r["actor"]) for r in rows
+                                         if type(r.get("actor")) is str])
+        data = {"fax": fax, "history": rows, "names": names,
+                "queues": queues,
+                "queue_names": {str(q.get("queue_id")): str(q.get("name")) for q in queues}}
+        if isinstance(before, Mapping) and type(fax.get("version")) is int \
+                and before.get("version") == fax.get("version"):
+            return data, True
+    return data, False
+
+
+def _render(lifecycle: Any, data: Mapping[str, Any], notice: str | None = None) -> str:
+    """The detail page from ONE capture: notice, state, fields, forms and history."""
+    fax: Mapping[str, Any] = data["fax"]
+    rows: list[Mapping[str, Any]] = data["history"]
+    queues: list[Mapping[str, Any]] = data["queues"]
+    queue_names: Mapping[str, str] = data["queue_names"]
+    fax_id = esc(fax.get("fax_id"))
     state = fax.get("state")
     queue = queue_names.get(str(fax.get("queue_id")), "")
     status = {"routed": f"In {queue}", "filed": f"Filed in {queue}",
               "needs_sorting": SORTING_HEADING}.get(str(state), UNRECOGNIZED)
     parts = ["<h1>Fax</h1>"]
     if notice is not None:
-        parts.append(f"<div class=\"message\" role=\"alert\"><p>{esc(CONFLICT_LEAD)}</p>"
+        parts.append(f"<div class=\"message\" role=\"alert\"><p>{esc(notice_lead(notice))}</p>"
                      f"<p>{esc(notice)}</p>"
-                     f"<p><a href=\"{UI_PREFIX}/{esc(fax_id)}\">{esc(REFRESH_LABEL)}</a></p>"
+                     f"<p><a href=\"{UI_PREFIX}/{fax_id}\">{esc(REFRESH_LABEL)}</a></p>"
                      "</div>")
     if state == "filed":
         role = "" if notice is not None else " role=\"alert\""
@@ -410,9 +438,27 @@ async def _detail(lifecycle: Any, fax_id: uuid.UUID,
                  + "</dl>")
     parts.append("<p>Page images: synthetic sample (no real document).</p>")
     parts.extend(_actions(lifecycle, fax, queues))
-    parts.append(f"<h2>History</h2>{_history_rows(rows, names, queue_names)}")
+    parts.append(f"<h2>History</h2>{_history_rows(rows, data['names'], queue_names)}")
     parts.append(f"<p><a href=\"{UI_PREFIX}\">{esc(ENTRY_LABEL)}</a></p>")
-    return {"fax": fax, "history": rows, "names": names, "queues": queue_names}, "".join(parts)
+    return "".join(parts)
+
+
+async def conflict_page(lifecycle: Any, fax_id: uuid.UUID, attempt: str,
+                        attempted_queue_id: str | None, expected_version: int) -> Response:
+    """The 409 page: one capture; attribution only from a stable capture; the notice, state and
+    forms all rendered from that capture."""
+    try:
+        data, stable = await _read(lifecycle, fax_id)
+    except _Refused as refused:
+        return ui._error_page(refused.status)
+    services = lifecycle.services
+    principal = services.staff_id if services is not None else None
+    line = _CASES[5]
+    if stable:
+        line = conflict_notice(attempt, attempted_queue_id, expected_version, data["fax"],
+                               data["history"], data["names"], data["queue_names"], _tz(),
+                               principal)
+    return ui._page(_render(lifecycle, data, line), 409)
 
 
 def _path_fax(request: Request) -> uuid.UUID | None:
@@ -427,10 +473,10 @@ async def detail_page(lifecycle: Any, request: Request) -> Response:
     if fax_id is None:
         return ui._error_page(404)
     try:
-        _data, body = await _detail(lifecycle, fax_id)
+        data, _stable = await _read(lifecycle, fax_id)
     except _Refused as refused:
         return ui._error_page(refused.status)
-    return ui._page(body)
+    return ui._page(_render(lifecycle, data))
 
 
 async def action(lifecycle: Any, endpoint: str, request: Request) -> Response:
@@ -471,16 +517,7 @@ async def action(lifecycle: Any, endpoint: str, request: Request) -> Response:
     except _Refused as refused:
         if refused.status != 409:
             return ui._error_page(refused.status)
-    services = lifecycle.services
-    principal = services.staff_id if services is not None else None
-    try:
-        data, _body = await _detail(lifecycle, fax_id)
-        line = conflict_notice(endpoint, queue_text, version, data["fax"], data["history"],
-                               data["names"], data["queues"], _tz(), principal)
-        _data, body = await _detail(lifecycle, fax_id, line)
-    except _Refused as refused:
-        return ui._error_page(refused.status)
-    return ui._page(body, 409)
+    return await conflict_page(lifecycle, fax_id, endpoint, queue_text, version)
 
 
 def install_fax_ui(app: FastAPI, lifecycle: Any) -> None:
@@ -507,5 +544,6 @@ def _post(lifecycle: Any, endpoint: str) -> Callable[[Request], Awaitable[Respon
     return handler
 
 
-__all__ = ["ENTRY_LABEL", "REASON_LABELS", "UI_PREFIX", "conflict_notice", "from_text",
-           "holds_fax_read", "install_fax_ui", "when_text"]
+__all__ = ["ENTRY_LABEL", "NEUTRAL_LEAD", "REASON_LABELS", "UI_PREFIX", "conflict_notice",
+           "conflict_page", "from_text", "holds_fax_read", "install_fax_ui", "notice_lead",
+           "when_text"]

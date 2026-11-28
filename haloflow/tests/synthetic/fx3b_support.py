@@ -7,7 +7,8 @@ Governing records (Shared Workspace; project docs):
   refinements), `codex_fx3b-test-preparation.md`, `codex_fx3b-conflict-fixtures.md` (cases 0-5)
 - Owner decisions OD-FX7 (reason labels), OD-FX8/FX9 (filed is final; sorting section first),
   OD-FX10 (sender display), OD-FX11 (actor-only fax access), OD-FX12 (filed notice; move-versus-
-  move notice; "Refresh this fax"), OD-FX13 (conflict notices 1-5)
+  move notice; "Refresh this fax"), OD-FX13 (conflict notices 1-5), OD-FX14 (neutral lead, case 5)
+- Codex `Work Session 2026-11-28/codex_fx3b-green-and-d1-review.md` (one capture; whole alert)
 
 Red classes (as B4 / FX5): every row states its class in its docstring.
 - C  control: passes now; proves a fixture or an oracle.
@@ -48,7 +49,13 @@ haloflow.synthetic.fax_ui (new module):
   SYSTEM_ACTOR = "System"; UNKNOWN_STAFF = "Unknown staff member"
   FILED_NOTICE: str                       OD-FX12 board 3, exact
   CONFLICT_LEAD: str                      OD-FX12 board 4 first line, exact
+  NEUTRAL_LEAD: str                       OD-FX14: the lead for case 5 only, exact
   REFRESH_LABEL = "Refresh this fax"
+  notice_lead(line) -> str                NEUTRAL_LEAD when line is case 5, else CONFLICT_LEAD
+  conflict_page(lifecycle, fax_id, attempt, attempted_queue_id, expected_version) -> Response
+      (Codex green review) ONE capture: get, history, queues, get again; attribution only when
+      the version is unchanged across the capture (one retry); otherwise case 5. The notice,
+      state, fields and forms are all rendered from that one capture. 409.
   from_text(fax: Mapping) -> str          OD-FX10 From column (sender_display + sender_last4)
   when_text(at: str, clinic_tz: str) -> str
       ISO-8601 UTC ("...Z") -> clinic time, "Nov 24, 5:12 PM" (no leading zero on the day or
@@ -76,7 +83,8 @@ Routes (served by create_synthetic_app for the fax profile only, behind the B3b 
   Success: 303 -> /synthetic/ui/fax/{fax_id}. Refused principal: 403 HTML with no fax data.
   Missing / invalid csrf: 403 before any principal resolution or service call.
   A 409 state refusal (VERSION_CONFLICT, FAX_FILED, ALREADY_SORTED, NOT_ROUTED,
-  NOT_NEEDS_SORTING): 409 HTML = the re-read detail page plus the notice.
+  NOT_NEEDS_SORTING): 409 HTML = conflict_page (one capture; the whole alert is
+  "<lead> <case line> Refresh this fax").
 Markup pins (the oracle reads these, nothing else):
   - every page passes b4.html_ok (banner once, SIMULATED title, security headers, no script);
   - list page: <section id="needs-sorting"> (heading text "Fax needs sorting (N)") BEFORE any
@@ -117,6 +125,7 @@ FILED_NOTICE: Final = ("This fax has been filed. It stays in the list so you can
                        " It can't be moved or filed again.")                       # OD-FX12
 CONFLICT_LEAD: Final = ("Nothing was changed. This fax was updated by someone else while you had"
                         " it open.")                                               # OD-FX12
+NEUTRAL_LEAD: Final = "Nothing was changed. This fax was updated while you had it open."  # OD-FX14
 REFRESH_LABEL: Final = "Refresh this fax"
 CASES: Final = {                                                                   # OD-FX12/13
     0: ("You tried to move it to {x}. It is now in {y}, moved there by {name} at {time}."
@@ -134,6 +143,12 @@ CASES: Final = {                                                                
 
 def case_text(case: int, **values: str) -> str:
     return CASES[case].format(**values)
+
+
+def alert_text(case: int, **values: str) -> str:
+    """The whole conflict alert as the oracle reads it (OD-FX12/13/14)."""
+    lead = NEUTRAL_LEAD if case == 5 else CONFLICT_LEAD
+    return f"{lead} {case_text(case, **values)} {REFRESH_LABEL}"
 
 
 def fax_ui():  # type: ignore[no-untyped-def]
