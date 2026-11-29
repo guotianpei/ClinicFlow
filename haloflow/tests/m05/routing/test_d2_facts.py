@@ -182,7 +182,9 @@ def test_f04_history_absence_is_not_proof() -> None:
 def test_f05_history_source_out_of_scope() -> None:
     def ma(req: dict[str, Any]) -> None:
         req["context"]["coverages"][0]["product"] = "MA_PLAN"
-    r = evaluate(need("H"), ma, add(_history(source="ffs_claims", services=["S1"])))
+    hist = _history(source="ffs_claims", services=["S1"])
+    hist["scope"] = dict(SCOPE_S1, product="MA_PLAN")   # red r2 fix: scope matches coverage
+    r = evaluate(need("H"), ma, add(hist))
     q = s1.question(r, "H")
     assert q["adequacy"] != "adequate" and q["reason"] == "history_source_out_of_scope"
 
@@ -294,11 +296,11 @@ def test_o01_rule_ref_validator_rejects_wrong_references() -> None:
     for that question is reported."""
     bundle = {"rules": [
         {"rule_id": "OBL-1", "version": 1, "criterion": "obligation",
-         "question_types": ["B"]},
+         "question_types": ["B"], "priority": 10},
         {"rule_id": "ACC-1", "version": 1, "criterion": "acceptance",
-         "question_types": ["*"]},
+         "question_types": ["*"], "priority": 0},
         {"rule_id": "OBL-2", "version": 1, "criterion": "obligation",
-         "question_types": ["B"]}]}
+         "question_types": ["B"], "priority": 20}]}
     q = {"key": "qB", "type": "B", "scope": {"coverage_id": "V1"}}
     fired = {"criterion": "obligation", "question_key": "qB", "rule_id": "OBL-1",
              "rule_version": 1, "branch": "true"}
@@ -313,6 +315,15 @@ def test_o01_rule_ref_validator_rejects_wrong_references() -> None:
     for bad in (None, ["OBL-9", 1], ["OBL-1", 2], ["ACC-1", 1], ["OBL-2", 1]):
         assert par.rule_ref_problems(result(bad), bundle), bad
     assert par.rule_ref_problems(result(["OBL-1", 1], qtype="N"), bundle)
+    # A fired but outranked rule is not the governing reference (green M9).
+    outranked = {"rules": [dict(bundle["rules"][0], priority=10),
+                           dict(bundle["rules"][2], priority=50)]}
+    both = dict(silent, branch="true")
+    res = result(["OBL-2", 1])
+    res["trace"]["criteria"] = [fired, both]
+    assert par.rule_ref_problems(res, outranked)
+    res["obligations"][0]["rule_ref"] = ["OBL-1", 1]
+    assert par.rule_ref_problems(res, outranked) == []
 
 
 def test_o02_policy_preview_shows_follow_up_and_rule_trace() -> None:
@@ -327,7 +338,9 @@ def test_o02_policy_preview_shows_follow_up_and_rule_trace() -> None:
                     [s.v2_request(apkg)], actor=p.ACTOR, reason="policy", at=p.T0)
     changes = rec["appointments"][0]["changes"]
     assert any(c["type"] == "B" for c in changes["questions"])
-    assert changes["follow_up"]["before"] == "no" and changes["follow_up"]["after"] == "yes"
+    # red r2 fix: B routes automatic under CONFIG_BASE, so the new obligation is system-mode
+    # and D1 reports follow-up "undetermined" (D1 aggregate rules), not "yes".
+    assert changes["follow_up"] == {"before": "no", "after": "undetermined"}
     assert changes["actions"]
     assert any("rule_ref" in step for step in rec["appointments"][0]["trace"])
 

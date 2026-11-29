@@ -74,4 +74,13 @@ def rule_ref_problems(result: Mapping[str, Any], bundle: Mapping[str, Any]) -> l
                  and c["branch"] in ("true", "unknown") and c["question_key"] == qkey]
         if not fired:
             problems.append(f"{ob['key']}: {ref} did not fire for question {qkey}")
+            continue
+        # Governing = the fired obligation rule of highest precedence (lowest priority) for
+        # this question; a fired but outranked rule is the wrong reference (green M9).
+        fired_all = [rules[(c["rule_id"], c["rule_version"])] for c in criteria
+                     if c["criterion"] == "obligation" and c["question_key"] == qkey
+                     and c["branch"] in ("true", "unknown")
+                     and (c["rule_id"], c["rule_version"]) in rules]
+        if rule["priority"] != min(r["priority"] for r in fired_all):
+            problems.append(f"{ob['key']}: {ref} fired but does not govern question {qkey}")
     return problems

@@ -77,9 +77,11 @@ def _r05_config(reverse: bool = False) -> dict[str, Any]:
     cfg = s.config_base()
     cfg["mappings"] = [m for m in cfg["mappings"] if m["mapping_id"] != "MAP-B"]
     cfg["mappings"] += [
-        s.mapping("MAP-B-EXACT", "service_benefit", ["SIM.benefit_proc.v1"],
+        # red r2 fix: operations that need no procedure code, so the category instance can
+        # select the exact-tier operation (R01: a missing input gives staff_only, op null).
+        s.mapping("MAP-B-EXACT", "service_benefit", ["SIM.benefit.v1"],
                   service=s.exact("consult"), granularity="category"),
-        s.mapping("MAP-B-BROAD", "service_benefit", ["SIM.benefit.v1"],
+        s.mapping("MAP-B-BROAD", "service_benefit", ["SIM.generic_elig.v1"],
                   product=s.broad("BASIS-B"), service=s.exact("consult"),
                   granularity="category"),
     ]
@@ -91,7 +93,7 @@ def _r05_config(reverse: bool = False) -> dict[str, Any]:
 def test_r05_exact_beats_broad_with_tiers_traced() -> None:
     pkg = s.routing()
     d = s.resolve(pkg, [s.instance("q-B", "B")], _r05_config())
-    assert d["q-B"]["operation_ref"] == "SIM.benefit_proc.v1"
+    assert d["q-B"]["operation_ref"] == "SIM.benefit.v1"
     tiers = [(t.get("mapping_id"), t.get("tier")) for t in d["q-B"]["trace"]
              if t.get("mapping_id") in ("MAP-B-EXACT", "MAP-B-BROAD")]
     ids = [m for m, _ in tiers]
