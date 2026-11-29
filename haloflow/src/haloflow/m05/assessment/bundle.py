@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any, Final
 
 from .expressions import ExpressionInvalid, validate
+from .policy import PolicyInvalid, check_policy_rule
 
 REQUIRED_CRITERIA: Final = ("acceptance", "freshness", "obligation", "action_priority")
 KNOWN_CRITERIA: Final = frozenset(REQUIRED_CRITERIA) | {"applicability"}
@@ -40,6 +41,11 @@ def _check_rule(rule: Any) -> str:
         validate(rule["when"])
     except ExpressionInvalid as exc:
         raise BundleRejected(exc.code, rid) from exc
+    if "phase" in rule:
+        try:
+            check_policy_rule(rule)
+        except PolicyInvalid as exc:
+            raise BundleRejected("invalid_policy_output", rid) from exc
     return rid
 
 

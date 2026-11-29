@@ -209,7 +209,7 @@ def _missing_readiness(record: Mapping[str, Any], ready: Mapping[str, Any]) -> l
     missing: list[str] = []
     if doc.get("status") != "documented_available":
         missing.append("documentation")
-    if not ready.get("scope_validated"):
+    if ready.get("scope_validated") is not True:   # literal True only: fails closed
         missing.append("scope_validated")
     if ready.get("clinic_entitlement") is not True:
         missing.append("clinic_entitlement")
