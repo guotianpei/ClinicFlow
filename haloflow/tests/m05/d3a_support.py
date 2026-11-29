@@ -53,8 +53,17 @@ sets). Results are `{"schema_version": 1, "outcome": ..., ...}`.
   current context, evidence, effective config and restrictions), fingerprint, generation}.
 - E2 v2: `m05_el_due_v2({limit})` (advisory gate at every trigger),
   `m05_el_dispatch_v2({verification_id, epoch})` (calls the authoritative gate).
-- Test seam (owner-only, absent in production): `m05_av_test_claim_contention(n)` makes the
-  next claim observe a resolved conflicting row on its first n loops (A32).
+- `m05_av_services_put({appointment_ref, intake_version, services})` -> `applied`: the
+  intake revision fixture (A17); `m05_av_contexts` carries `intake_version` and
+  `services[]` with `added_in_version`.
+- Test seams (owner-only, absent in production): `m05_av_test_claim_contention(n)` makes the
+  next claim observe a resolved conflicting row on its first n loops, each loop audited as
+  `claim_try` (A32); `m05_av_test_set_policy(bundle jsonb)` sets the tenant's D1 policy
+  bundle (A05: a second, dependent question type).
+- Audit (`m05_av_audit`): seq, kind (`evidence_appended`, `published`, `claim`, `claim_try`,
+  `claim_deferred`, `gate_fenced`, ...), actor, attempt_id, context_revision, generation,
+  versions jsonb. Evidence content may carry `upstream_txn` and `origin`; the E2
+  projection carries the E2 attempt id as `upstream_txn` (A12).
 
 Runner
 - `haloflow.m05.av_runner.evaluate_snapshot(snapshot, evaluation_instant) -> assessment`
@@ -233,6 +242,17 @@ def backfill(install: D3AInstall, limit: int) -> dict[str, Any]:
 
 def due_v2(install: D3AInstall, limit: int = 100) -> dict[str, Any]:
     return gw(install, "m05_el_due_v2", limit=limit)
+
+
+def services_put(install: D3AInstall, ref: str, intake_version: int,
+                 services: list[dict[str, Any]]) -> dict[str, Any]:
+    return gw(install, "m05_av_services_put", appointment_ref=ref,
+              intake_version=intake_version, services=services)
+
+
+def set_policy(install: D3AInstall, bundle: dict[str, Any]) -> None:
+    from psycopg.types.json import Jsonb
+    q(install, "SELECT {s}.m05_av_test_set_policy(%s)", (Jsonb(bundle),))
 
 
 def outcome(result: dict[str, Any]) -> str:

@@ -290,6 +290,104 @@ def test_d3a_a15_backfill_resumes_idempotent_tenant_bounded(install: d.D3AInstal
     assert lineages == {f"e2:{inst.tenant_id}:{v}" for v in vids}
 
 
+# --- A05/A10/A12/A17 (red r1) --------------------------------------------------------------
+
+def _policy_with_b(inst: d.D3AInstall) -> None:
+    import d1_support as s1
+    bundle = s1.base_bundle()
+    bundle["templates"][0]["questions"].append({"type": "B", "requiredness": "required",
+                                                "depends_on": ["M"]})
+    d.set_policy(inst, bundle)
+
+
+def _key(inst: d.D3AInstall, ref: str, qtype: str) -> str:
+    got = d.gw(inst, "m05_av_questions", appointment_ref=ref)
+    keys = [q["key"] for q in got["questions"] if q["type"] == qtype]
+    assert len(keys) == 1, got
+    return str(keys[0])
+
+
+def test_d3a_a05_dependent_waits_and_inactive_premise_suppresses(
+        install: d.D3AInstall) -> None:
+    inst = d.ready(install)
+    _policy_with_b(inst)
+    ref, _p, _rev = d.appointment(inst)
+    m_key, b_key = _key(inst, ref, "M"), _key(inst, ref, "B")
+    assert d.outcome(d.reassess(inst, ref, at(0))) == "published"
+    assert d.advise(inst, ref, b_key) == {"schema_version": 1, "outcome": "skip",
+                                          "reason": "awaiting_prerequisite"}
+    inactive = {"value": {"kind": "inactive"}, "observed_at": at(-60),
+                "source_class": "emr", "environment": "simulated"}
+    d.append(inst, ref, question_key=m_key, lineage_key=f"emr:{ref}:M", source_version=1,
+             content=inactive)
+    assert d.outcome(d.reassess(inst, ref, at(1))) == "published"
+    assert d.advise(inst, ref, b_key) == {"schema_version": 1, "outcome": "skip",
+                                          "reason": "premise_inactive"}
+
+
+def _assessed_question(inst: d.D3AInstall, ref: str, key: str) -> dict[str, Any]:
+    got = d.q(inst, "SELECT a.result FROM {s}.m05_av_assessments a JOIN {s}.m05_av_current c"
+              " ON c.appointment_ref = a.appointment_ref AND c.assessment_revision = a.revision"
+              " WHERE a.appointment_ref = %s", (ref,))
+    assert len(got) == 1
+    questions = [q for q in got[0][0]["questions"] if q["key"] == key]
+    assert len(questions) == 1
+    result: dict[str, Any] = questions[0]
+    return result
+
+
+def test_d3a_a10_same_scope_conflict_and_scope_separation(install: d.D3AInstall) -> None:
+    inst, ref, key, _rev = setup(install)
+    inactive = {"value": {"kind": "inactive"}, "observed_at": at(-30),
+                "source_class": "payer", "environment": "simulated"}
+    d.append(inst, ref, question_key=key, lineage_key="emr:A10:1", source_version=1,
+             content=d.active_evidence(at(-60)))
+    d.append(inst, ref, question_key=key, lineage_key="payer:A10:2", source_version=1,
+             content=inactive)
+    other = d.append(inst, ref, question_key=key, lineage_key="emr:A10:v2", source_version=1,
+                     content=d.active_evidence(at(-10)), coverage_version=2)
+    assert d.outcome(other) == "appended"
+    assert d.outcome(d.reassess(inst, ref, at(0))) == "published"
+    q = _assessed_question(inst, ref, key)
+    assert (q["finding"], q["adequacy"]) == ("disputed", "conflicting")
+    assert d.outcome(d.advise(inst, ref, key)) == "proceed"
+    assert {"reason": "coverage_version_mismatch"}.items() <= next(
+        r for r in q["rejected"] if r["evidence_id"].endswith("A10:v2")).items()
+
+
+def test_d3a_a12_shared_upstream_counted_once(install: d.D3AInstall) -> None:
+    inst = d.ready(install)
+    ref, _ = e2.enrol(inst, e2.future(10))
+    d.sync(inst, ref)
+    key = d.membership_key(inst, ref)
+    e2.due(inst)
+    vb = e2.own_verification(inst, ref, "booking")
+    e2.run(inst, vb, [e2.active_result(datetime.now(UTC))])
+    upstream = d.q(inst, "SELECT content->>'upstream_txn' FROM {s}.m05_av_evidence"
+                   " WHERE lineage_key = %s", (f"e2:{inst.tenant_id}:{vb}",))[0][0]
+    assert upstream
+    emr = dict(d.active_evidence(at(-30)), upstream_txn=upstream, origin="emr-sim")
+    d.append(inst, ref, question_key=key, lineage_key=f"emr:{ref}:copy", source_version=1,
+             content=emr)
+    assert d.outcome(d.reassess(inst, ref, at(0))) == "published"
+    q = _assessed_question(inst, ref, key)
+    assert len(q["accepted"]) == 1 and len(q["linked_origins"]) == 2
+
+
+def test_d3a_a17_added_in_version_preserved(install: d.D3AInstall) -> None:
+    inst, ref, _key, _rev = setup(install)
+    s1 = {"service_id": "S1", "category": "consult", "confirmed": True}
+    s2 = {"service_id": "S2", "category": "procedure", "confirmed": True}
+    for version, services in ((1, [s1]), (2, [s1, s2]), (3, [s1]), (4, [s1, s2])):
+        assert d.outcome(d.services_put(inst, ref, version, services)) == "applied"
+        d.sync(inst, ref)
+    rows = d.q(inst, "SELECT intake_version, services FROM {s}.m05_av_contexts"
+               " WHERE appointment_ref = %s AND intake_version IS NOT NULL"
+               " ORDER BY revision", (ref,))
+    added = [{s["service_id"]: s["added_in_version"] for s in svcs} for _v, svcs in rows]
+    assert added == [{"S1": 1}, {"S1": 1, "S2": 2}, {"S1": 1}, {"S1": 1, "S2": 4}]
+
+
 # --- A18/A25/A33/A35/A36 publication -------------------------------------------------------
 
 def test_d3a_a18_stale_inputs_discarded_and_requeued(install: d.D3AInstall) -> None:
@@ -405,26 +503,54 @@ async def _worker_run(inst: d.D3AInstall, port: d.ReceiptPort, ref: str, key: st
 
 
 def test_d3a_a19_two_workers_one_inserts_one_joins(install: d.D3AInstall) -> None:
+    """Two real sessions overlap on the conflicting uncommitted row: W1's claim is held
+    open while W2 claims (W2 must block, then join). The observed joiner is driven first
+    (zero receipts), then the observed owner (exactly one receipt, for the shared id)."""
     inst, ref, key, rev = setup(install)
-    barrier = threading.Barrier(2)
+    held = threading.Event()
+    release = threading.Event()
     results: dict[str, dict[str, Any]] = {}
+    w2_started: list[float] = []
+    w2_done: list[float] = []
 
-    def go(worker: str) -> None:
-        barrier.wait()
-        results[worker] = d.claim(inst, ref, key, rev, worker)
+    def owner() -> None:
+        with sa.runtime_conn(inst) as conn, conn.transaction():
+            results[d.W1] = d.gw_in(conn, inst, "m05_av_claim", appointment_ref=ref,
+                                    question_key=key, context_revision=rev,
+                                    operation_ref=d.MEMBERSHIP_OP, request_digest="0" * 64,
+                                    worker=d.W1)
+            held.set()
+            release.wait(10)
 
-    threads = [threading.Thread(target=go, args=(w,)) for w in (d.W1, d.W2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(10)
-    outcomes = sorted(d.outcome(r) for r in results.values())
-    assert outcomes == ["inserted", "joined"]
-    assert len({r["attempt_id"] for r in results.values()}) == 1
+    def joiner() -> None:
+        held.wait(10)
+        import time
+        w2_started.append(time.monotonic())
+        results[d.W2] = d.claim(inst, ref, key, rev, d.W2)
+        w2_done.append(time.monotonic())
+
+    t1 = threading.Thread(target=owner)
+    t2 = threading.Thread(target=joiner)
+    t1.start()
+    t2.start()
+    held.wait(10)
+    import time
+    time.sleep(1.0)
+    assert not w2_done, "W2 did not block on W1's uncommitted claim"
+    release.set()
+    t1.join(15)
+    t2.join(15)
+    assert d.outcome(results[d.W1]) == "inserted"
+    assert d.outcome(results[d.W2]) == "joined"
+    assert results[d.W2]["attempt_id"] == results[d.W1]["attempt_id"]
+    assert w2_done[0] - w2_started[0] >= 0.9
     assert d.attempt_count(inst, ref) == 1
+    shared = str(results[d.W1]["attempt_id"])
     port = d.ReceiptPort()
+    assert asyncio.run(_worker_run(inst, port, ref, key, d.W2)) is not None
+    assert port.receipts == []                 # the joiner never dispatches
     asyncio.run(_worker_run(inst, port, ref, key, d.W1))
-    assert len(port.receipts) == 1
+    assert port.receipts == [shared]           # the owner sends exactly once, the shared id
 
 
 def test_d3a_a20a_crash_before_port_never_resends(install: d.D3AInstall) -> None:
@@ -518,17 +644,32 @@ def test_d3a_a24_restriction_applies_before_reassessment(install: d.D3AInstall) 
 
 # --- A28 and A29-A32 fencing, transitions --------------------------------------------------
 
-def test_d3a_a28_index_predicate_matches_unresolved(install: d.D3AInstall) -> None:
-    inst = d.ready(install)
-    got = d.q(inst, "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i"
+def test_d3a_a28_claim_joins_unresolved_and_reopens_after_terminal(
+        install: d.D3AInstall) -> None:
+    """SQL behaviour, not only index text: a claim joins an attempt in each unresolved state
+    and creates a new attempt after each terminal state; the index predicate, the claim
+    function and the Python constant agree."""
+    inst, ref, key, rev = setup(install)
+    attempt, _epoch = claimed(inst, ref, key, rev)
+    for state in d.UNRESOLVED:
+        d.q(inst, "UPDATE {s}.m05_av_attempts SET state = %s WHERE attempt_id = %s",
+            (state, attempt))
+        got = d.claim(inst, ref, key, rev, d.W2)
+        assert (d.outcome(got), got["attempt_id"]) == ("joined", attempt), state
+    for state in d.TERMINAL:
+        d.q(inst, "UPDATE {s}.m05_av_attempts SET state = %s WHERE appointment_ref = %s",
+            (state, ref))
+        got = d.claim(inst, ref, key, rev, d.W2)
+        assert d.outcome(got) == "inserted" and got["attempt_id"] != attempt, state
+        d.q(inst, "UPDATE {s}.m05_av_attempts SET state = %s WHERE attempt_id = %s",
+            (state, got["attempt_id"]))
+    idx = d.q(inst, "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i"
               " JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n"
               " ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname ="
               " 'av_attempts_open'", (inst.schema,))
-    assert len(got) == 1
-    for state in d.UNRESOLVED:
-        assert f"'{state}'" in got[0][0]
-    for state in d.TERMINAL:
-        assert f"'{state}'" not in got[0][0]
+    assert len(idx) == 1
+    assert all(f"'{st}'" in idx[0][0] for st in d.UNRESOLVED)
+    assert not any(f"'{st}'" in idx[0][0] for st in d.TERMINAL)
     from haloflow.m05 import av_states
     assert tuple(av_states.UNRESOLVED) == d.UNRESOLVED
 
@@ -576,12 +717,33 @@ def test_d3a_a31_stale_completion_and_terminal_replays(install: d.D3AInstall) ->
     assert row[0] == "settled" and row[4] == d.digest_of(RESULT)
 
 
-def test_d3a_a32_claim_contention_defers(install: d.D3AInstall) -> None:
+def test_d3a_a32_claim_retry_bound_and_requeue(install: d.D3AInstall) -> None:
+    """Three total tries: contention on the first two loops still inserts on the third;
+    contention on all three defers, writes nothing and leaves the trigger due at its
+    existing due time."""
     inst, ref, key, rev = setup(install)
-    d.q(inst, "SELECT {s}.m05_av_test_claim_contention(%s)", (d.CLAIM_RETRY_LIMIT,))
+    tries = ("SELECT count(*) FROM {s}.m05_av_audit WHERE appointment_ref = %s"
+             " AND kind = 'claim_try'")
+    d.q(inst, "SELECT {s}.m05_av_test_claim_contention(%s)", (d.CLAIM_RETRY_LIMIT - 1,))
+    before = int(d.q(inst, tries, (ref,))[0][0])
     got = d.claim(inst, ref, key, rev, d.W1)
-    assert (d.outcome(got), got.get("reason")) == ("deferred", "claim_contention")
-    assert d.attempt_count(inst, ref) == 0
+    assert d.outcome(got) == "inserted"
+    assert int(d.q(inst, tries, (ref,))[0][0]) - before == d.CLAIM_RETRY_LIMIT
+    d.q(inst, "UPDATE {s}.m05_av_attempts SET state = 'cancelled' WHERE appointment_ref = %s",
+        (ref,))
+    e2.make_due(inst, ref, "booking")
+    due_at = d.q(inst, "SELECT due_at FROM {s}.m05_el_triggers WHERE appointment_ref = %s"
+                 " AND trigger = 'booking'", (ref,))[0][0]
+    d.q(inst, "SELECT {s}.m05_av_test_claim_contention(%s)", (d.CLAIM_RETRY_LIMIT,))
+    before = int(d.q(inst, tries, (ref,))[0][0])
+    deferred = d.claim(inst, ref, key, rev, d.W1)
+    assert (d.outcome(deferred), deferred.get("reason")) == ("deferred", "claim_contention")
+    assert int(d.q(inst, tries, (ref,))[0][0]) - before == d.CLAIM_RETRY_LIMIT
+    assert d.q(inst, "SELECT count(*) FROM {s}.m05_av_attempts WHERE appointment_ref = %s"
+               " AND state <> 'cancelled'", (ref,))[0][0] == 0
+    trig = d.q(inst, "SELECT status, due_at FROM {s}.m05_el_triggers"
+               " WHERE appointment_ref = %s AND trigger = 'booking'", (ref,))[0]
+    assert trig == ("pending", due_at)
 
 
 # --- A26/A27 skip revisit, A23 audit -------------------------------------------------------
@@ -600,29 +762,59 @@ def test_d3a_a26_skip_reopens_when_assessment_changes(install: d.D3AInstall) -> 
     assert e2.triggers(inst, ref)["booking"][0] == "pending"
 
 
-def test_d3a_a27_skip_reopens_at_skip_until(install: d.D3AInstall) -> None:
+def test_d3a_a27_expired_assessment_reopens_and_dispatches(install: d.D3AInstall) -> None:
+    """A skip justified by evidence that expires before the visit: before skip_until the
+    trigger stays skipped; after it (evidence genuinely past its freshness window) the E2
+    due v2 pass reopens it and the gate authorizes a justified inquiry (one receipt)."""
     inst, ref, key, _rev = setup(install)
-    _answered(inst, ref, key, at(0))
+    old = (datetime.now(UTC) - timedelta(days=6, hours=23)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ")
+    d.append(inst, ref, question_key=key, lineage_key=f"emr:{ref}:old", source_version=1,
+             content=d.active_evidence(old))
+    assert d.outcome(d.reassess(inst, ref, at(0))) == "published"
     e2.make_due(inst, ref, "previsit")
     d.due_v2(inst)
-    assert e2.triggers(inst, ref)["previsit"][0] == "skipped_assessed"
-    d.q(inst, "UPDATE {s}.m05_el_triggers SET skip_until = clock_timestamp()"
-        " + interval '1 hour' WHERE appointment_ref = %s AND trigger = 'previsit'", (ref,))
+    status, skip_until = d.q(inst, "SELECT status, skip_until FROM {s}.m05_el_triggers"
+                             " WHERE appointment_ref = %s AND trigger = 'previsit'", (ref,))[0]
+    assert status == "skipped_assessed" and skip_until is not None
+    assert skip_until <= datetime.now(UTC) + timedelta(hours=2)   # evidence expires soon
     d.due_v2(inst)
     assert e2.triggers(inst, ref)["previsit"][0] == "skipped_assessed"
+    # Time passes the evidence's expiry: move the evidence and skip_until into the past.
     d.q(inst, "UPDATE {s}.m05_el_triggers SET skip_until = clock_timestamp()"
         " - interval '1 second' WHERE appointment_ref = %s AND trigger = 'previsit'", (ref,))
+    stale = (datetime.now(UTC) - timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    d.q(inst, "UPDATE {s}.m05_av_evidence SET content = jsonb_set(content, '{observed_at}',"
+        " to_jsonb(%s::text)) WHERE lineage_key = %s", (stale, f"emr:{ref}:old"))
     d.due_v2(inst)
-    assert e2.triggers(inst, ref)["previsit"][0] in ("pending", "owner", "attached")
+    assert e2.triggers(inst, ref)["previsit"][0] != "skipped_assessed"
+    assert d.outcome(d.reassess(inst, ref, at(1))) == "published"
+    assert d.outcome(d.advise(inst, ref, key)) == "proceed"
+    port = d.ReceiptPort()
+    asyncio.run(_worker_run(inst, port, ref, key, d.W1))
+    assert len(port.receipts) == 1
 
 
-def test_d3a_a23_audit_rows(install: d.D3AInstall) -> None:
+def test_d3a_a23_audit_correlates_actor_attempt_and_versions(install: d.D3AInstall) -> None:
     inst, ref, key, rev = setup(install)
     _answered(inst, ref, key, at(0))
+    generation = d.current(inst, ref)[1]
     attempt, e1 = claimed(inst, ref, key, rev)
-    d.authorize(inst, attempt, d.W2, e1, rev)          # fenced
-    kinds = {r[0] for r in d.q(inst, "SELECT kind FROM {s}.m05_av_audit"
-                               " WHERE appointment_ref = %s", (ref,))}
-    assert {"evidence_appended", "published", "claim", "gate_fenced"} <= kinds
-    assert d.q(inst, "SELECT count(*) FROM {s}.m05_av_audit WHERE appointment_ref = %s"
-               " AND (actor IS NULL OR versions IS NULL)", (ref,))[0][0] == 0
+    d.authorize(inst, attempt, d.W2, e1, rev)                       # fenced (wrong owner)
+    d.q(inst, "SELECT {s}.m05_av_test_claim_contention(%s)", (d.CLAIM_RETRY_LIMIT,))
+    d.q(inst, "UPDATE {s}.m05_av_attempts SET state = 'cancelled' WHERE attempt_id = %s",
+        (attempt,))
+    d.claim(inst, ref, key, rev, d.W1)                              # deferred
+    rows = {r[0]: r[1:] for r in d.q(
+        inst, "SELECT kind, actor, attempt_id::text, context_revision, generation"
+        " FROM {s}.m05_av_audit WHERE appointment_ref = %s AND kind IN"
+        " ('published', 'claim', 'gate_fenced', 'claim_deferred') ORDER BY seq", (ref,))}
+    assert rows["published"][2:] == (rev, generation)
+    assert rows["claim"][:3] == (d.W1, attempt, rev)
+    assert rows["gate_fenced"][:3] == (d.W2, attempt, rev)
+    assert rows["claim_deferred"][0] == d.W1 and rows["claim_deferred"][1] is None
+    assert rows["claim_deferred"][2] == rev
+    appended = d.q(inst, "SELECT actor, versions FROM {s}.m05_av_audit"
+                   " WHERE appointment_ref = %s AND kind = 'evidence_appended'", (ref,))
+    assert len(appended) == 1 and appended[0][0] == sa.W_TIMER
+    assert appended[0][1]["source_version"] == 1
