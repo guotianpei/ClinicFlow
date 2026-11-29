@@ -123,10 +123,19 @@ def test_p03_preview_diffs_with_zero_effects() -> None:
                   reason="preview", at=T0)
     assert rec["effects"] == s.ZERO_EFFECTS
     assert [a["appointment_id"] for a in rec["appointments"]] == ["A1", "A2", "A3"]
-    for appt in rec["appointments"]:
+    apkg = s.assessment()
+    for appt, fx in zip(rec["appointments"], fixtures, strict=True):
         assert set(appt["changes"]) == {"questions", "routes", "obligations", "follow_up",
                                         "actions"}
-        assert appt["changes"]["routes"], appt          # N moves to the staff channel
+        n_key = [i["key"] for i in apkg.question_instances(fx) if i["type"] == "N"]
+        assert appt["appointment_version"] == fx["context"]["appointment_version"]
+        # Exactly one route change: N moves from the automatic network inquiry to the
+        # staff portal; no other question's route changes.
+        assert appt["changes"]["routes"] == [{
+            "question_key": n_key[0], "question_type": "N",
+            "before": {"availability": "automatic_available",
+                       "operation_ref": "SIM.network.v1"},
+            "after": {"availability": "staff_only", "operation_ref": "SIM.portal_a.v1"}}]
         assert appt["trace"]
 
 

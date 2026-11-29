@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import d1_support as s1
+import d2_parity as par
 import d2_support as s
 import pytest
 
@@ -254,39 +255,64 @@ def test_f11_referral_not_required() -> None:
 
 # ------------------------------------------------------------------ O: obligation policy
 
-GOLDEN = Path(__file__).resolve().parent / "fixtures" / "d1_parity_golden.json"
+CORPUS = json.loads((Path(__file__).resolve().parent / "fixtures" /
+                     "d1_parity_corpus.json").read_text("utf-8"))
 
 
-def decision_outputs(result: dict[str, Any]) -> dict[str, Any]:
-    """Decision outputs per architecture §8 (bundle identity and rule refs stripped)."""
-    out = {k: v for k, v in result.items() if k not in ("trace", "replay_record")}
-    out = copy.deepcopy(out)
-    for group in ("questions", "obligations"):
-        for item in out.get(group, []):
-            item.pop("rule_ref", None)
-            item.pop("route", None)
-    return out
+def test_o01_corpus_covers_every_d1_test() -> None:
+    """Control: every D1 test is either decision-bearing (in the corpus) or listed as
+    structural-only, so the corpus cannot silently shrink."""
+    import subprocess
+    import sys
+    listed = {t for e in CORPUS["entries"] for t in e["tests"]} | {
+        e["test"] for e in CORPUS["structural"]}
+    out = subprocess.run([sys.executable, "-P", "-m", "pytest", "--collect-only", "-q",
+                          "-p", "no:cacheprovider", str(Path(__file__).resolve().parents[1]
+                                                        / "assessment")],
+                         capture_output=True, text=True, check=True).stdout
+    collected = {line.split("tests/m05/", 1)[-1] for line in out.splitlines() if "::" in line}
+    assert {t.split("tests/m05/", 1)[-1] for t in listed} == collected
 
 
-def test_o01_policy_move_keeps_d1_decisions() -> None:
-    import test_d1_families as fam
+@pytest.mark.parametrize("entry", CORPUS["entries"], ids=[e["id"] for e in CORPUS["entries"]])
+def test_o01_policy_move_keeps_d1_decisions(entry: dict[str, Any]) -> None:
     pkg = s.assessment()
-    golden = json.loads(GOLDEN.read_text("utf-8"))
-    rows = {r.row_id: r for r in fam.ROWS}
-    assert set(golden["rows"]) == set(rows)
-    mismatched = []
-    for row_id, row in sorted(rows.items()):
-        req = s1.build(pkg, *row.mutations)
-        req["snapshots"]["policy"] = pkg.with_obligation_policy(req["snapshots"]["policy"])
-        result = s1.run(pkg, req, **row.zone_over)
-        got = pkg.digest(decision_outputs(result))
-        if got != golden["rows"][row_id]:
-            mismatched.append(row_id)
-        if result["status"] == "assessed":
-            assert result["trace"]["policy_bundle"]["digest"] == pkg.digest(
-                req["snapshots"]["policy"])
-            assert all("rule_ref" in o for o in result["obligations"])
-    assert mismatched == []
+    req = copy.deepcopy(entry["request"])
+    original = {r["rule_id"] for r in req["snapshots"]["policy"]["rules"]}
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    req["snapshots"]["policy"] = bundle
+    result = s1.run(pkg, req)
+    assert pkg.digest(par.decision_outputs(result)) == entry["golden"]["decision_digest"]
+    assert par.branch_choices(result, original) == entry["golden"]["branches"]
+    assert result["trace"]["policy_bundle"]["digest"] == pkg.digest(bundle)
+    assert par.rule_ref_problems(result, bundle) == []
+
+
+def test_o01_rule_ref_validator_rejects_wrong_references() -> None:
+    """Control on the oracle itself (passes now): a reference to a missing rule, a
+    non-obligation rule, a rule for another question type, or a rule that did not fire
+    for that question is reported."""
+    bundle = {"rules": [
+        {"rule_id": "OBL-1", "version": 1, "criterion": "obligation",
+         "question_types": ["B"]},
+        {"rule_id": "ACC-1", "version": 1, "criterion": "acceptance",
+         "question_types": ["*"]},
+        {"rule_id": "OBL-2", "version": 1, "criterion": "obligation",
+         "question_types": ["B"]}]}
+    q = {"key": "qB", "type": "B", "scope": {"coverage_id": "V1"}}
+    fired = {"criterion": "obligation", "question_key": "qB", "rule_id": "OBL-1",
+             "rule_version": 1, "branch": "true"}
+    silent = dict(fired, rule_id="OBL-2", branch="false")
+
+    def result(ref: Any, qtype: str = "B") -> dict[str, Any]:
+        return {"questions": [q], "trace": {"criteria": [fired, silent]},
+                "obligations": [{"key": "o1", "question_type": qtype,
+                                 "scope": {"coverage_id": "V1"}, "rule_ref": ref}]}
+
+    assert par.rule_ref_problems(result(["OBL-1", 1]), bundle) == []
+    for bad in (None, ["OBL-9", 1], ["OBL-1", 2], ["ACC-1", 1], ["OBL-2", 1]):
+        assert par.rule_ref_problems(result(bad), bundle), bad
+    assert par.rule_ref_problems(result(["OBL-1", 1], qtype="N"), bundle)
 
 
 def test_o02_policy_preview_shows_follow_up_and_rule_trace() -> None:
