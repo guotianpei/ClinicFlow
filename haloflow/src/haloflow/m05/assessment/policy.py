@@ -12,11 +12,12 @@ each an ordinary `obligation` or `action_priority` rule carrying a `phase` marke
 - `rank` (action_priority): how ranked actions are ordered: which (mode, state) pairs are
   prominent, and the tie-break sequence after the clinic's action order.
 
-`with_obligation_policy(bundle)` adds the reference rules whose IDs the bundle does not
-already define, so a clinic draft can change, reprioritise or replace any of them and the
-change is previewable. The evaluator interprets only these rules for a bundle that carries
-them; for a D1 schema-v1 bundle without them it interprets the same reference table without
-tracing it, so D1 decisions are unchanged (corpus parity, test O01).
+`with_obligation_policy(bundle)` seeds a legacy bundle once with the reference rules; a
+bundle that already carries the policy is left as configured, so a clinic draft can change,
+reprioritise, replace or delete any of them and the change is previewable. The evaluator
+interprets only these rules for a bundle that carries them; for a D1 schema-v1 bundle
+without them it interprets the same reference table without tracing it, so D1 decisions are
+unchanged (corpus parity, test O01).
 
 Output values are literals, `{path}` / `{path|default}` placeholders over a closed set of
 view paths, or `{"field": path, "map": {...}, "default": value}`. Validation is static.
@@ -215,11 +216,14 @@ REFERENCE_RULES: Final = (*BRANCH_RULES, *CARRY_RULES, RANK_RULE)
 
 
 def with_obligation_policy(bundle: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of `bundle` carrying the policy rules: every reference rule whose ID the
-    bundle does not already define is added; rules the bundle defines are kept as they are
-    (a clinic's edit, reprioritisation or replacement wins)."""
+    """A copy of `bundle` carrying the policy rules. A legacy bundle (no policy-phase rule)
+    is seeded once with the reference rules whose IDs it does not define; a bundle that
+    already carries the policy is returned unchanged, so a clinic's edits, reprioritisation,
+    replacements and deliberate deletions all survive (Codex r3 review)."""
     out = copy.deepcopy(dict(bundle))
     rules = list(out.get("rules", []))
+    if carries_policy([r for r in rules if isinstance(r, Mapping)]):
+        return out
     present = {r.get("rule_id") for r in rules if isinstance(r, Mapping)}
     rules.extend(copy.deepcopy(r) for r in REFERENCE_RULES if r["rule_id"] not in present)
     out["rules"] = rules
