@@ -1,0 +1,330 @@
+"""D2 fact semantics F01..F11, obligation policy O01..O04, D1 v2 surface and purity.
+
+Every F/O row builds a schema d1.request.v2 request, resolves its route map through the
+libraries under test (question_instances + routing.resolve) and evaluates it; the shared
+invariants (input unchanged, zero effects) are asserted by d1_support.run.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import d1_support as s1
+import d2_support as s
+import pytest
+
+SCOPE_S1 = {"service_date": "2026-11-30", "payer": "PAYER_A", "product": "PROD_A",
+            "service_id": "S1"}
+BINDING = {"service": "S1", "provider": "R1", "site": "H1", "from": "2026-11-01",
+           "to": "2026-12-31", "units_total": 4, "units_used": 1}
+
+
+def ev(evidence_id: str, qtype: str, value: dict[str, Any], **over: Any) -> dict[str, Any]:
+    return cast(dict[str, Any], s1.evidence(evidence_id, qtype, value, scope=dict(SCOPE_S1),
+                                            **over))
+
+
+def need(*types: str, depends: dict[str, tuple[str, ...]] | None = None) -> s1.Mutation:
+    def m(req: dict[str, Any]) -> None:
+        for qtype in types:
+            s1.require(req, qtype, depends_on=(depends or {}).get(qtype, ("M",)))
+    return m
+
+
+def add(*items: dict[str, Any]) -> s1.Mutation:
+    def m(req: dict[str, Any]) -> None:
+        req["evidence"].extend(copy.deepcopy(list(items)))
+    return m
+
+
+def ctx(**over: Any) -> s1.Mutation:
+    def m(req: dict[str, Any]) -> None:
+        req["context"].update(over)
+    return m
+
+
+def service(**over: Any) -> s1.Mutation:
+    def m(req: dict[str, Any]) -> None:
+        req["context"]["services"][0].update(over)
+    return m
+
+
+def evaluate(*mutations: s1.Mutation, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    pkg = s.assessment()
+    return s.evaluate(s.with_routes(s.v2_request(pkg, *mutations), cfg))
+
+
+def approved(**binding: Any) -> dict[str, Any]:
+    return ev("E-AP1", "AP", {"kind": "approved", "binding": dict(BINDING, **binding)})
+
+
+# ------------------------------------------------------------------ D1 v2 surface
+
+
+def test_question_instances_equal_evaluator_expansion() -> None:
+    pkg = s.assessment()
+    for mutations in ((), (need("B", "N", "A"),), (need("B"), service(
+            codes=[{"system": "CPT", "code": "99999", "confirmed": True}]))):
+        req = s.v2_request(pkg, *mutations)
+        instances = pkg.question_instances(req)
+        result = s.evaluate(s.with_routes(req))
+        assert [(i["key"], i["type"], i["scope"]) for i in instances] == [
+            (q["key"], q["type"], q["scope"]) for q in result["questions"]]
+        for inst in instances:
+            if inst["type"] in s.TYPE_CAPABILITY:
+                assert set(inst["route_scope"]) == set(s.route_scope())
+
+
+def test_d2_routing_package_is_isolated() -> None:
+    import test_d1_controls as c
+    package = Path(__file__).resolve().parents[3] / "src" / "haloflow" / "m05" / "routing"
+    assert package.is_dir(), f"{package} does not exist"
+    problems: dict[str, list[str]] = {}
+    for path in sorted(package.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        found = c.violations(source)
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                mod = node.module or ""
+                if mod.startswith("haloflow.") and not mod.startswith(
+                        ("haloflow.m05.routing", "haloflow.m05.assessment")):
+                    found.append(f"project helper outside package: {mod}")
+        if found:
+            problems[path.name] = found
+    assert problems == {}
+
+
+# ------------------------------------------------------------------ F: fact semantics
+
+
+def test_f01_conditional_auth_with_unknown_site() -> None:
+    r = evaluate(need("A", "AP"), ctx(site=None),
+                 add(ev("E-A1", "A", {"kind": "conditional", "conditions": {"site": "H2"}})))
+    s1.assert_q(r, "A", "conditional", "insufficient", "site_unknown")
+    assert "CLARIFY_SITE" in s1.codes(r)
+    assert s1.question(r, "AP")["finding"] == "unknown"
+
+
+def test_f02a_matching_approval_is_positive_control() -> None:
+    r = evaluate(need("AP"), add(approved()))
+    s1.assert_q(r, "AP", "approved", "adequate", "approval_applies")
+
+
+@pytest.mark.parametrize("row,over,reason", [
+    ("F02b", {"service": "S2"}, "approval_service_mismatch"),
+    ("F02c", {"provider": "R2"}, "approval_provider_mismatch"),
+    ("F02d", {"site": "H2"}, "approval_site_mismatch"),
+    ("F02e", {"to": "2026-11-29"}, "approval_dates_mismatch"),
+])
+def test_f02_binding_mismatch(row: str, over: dict[str, Any], reason: str) -> None:
+    r = evaluate(need("AP"), add(approved(**over)))
+    q = s1.assert_q(r, "AP", "mismatch", "insufficient", reason)
+    assert q["rejected"] == [{"evidence_id": "E-AP1", "reason": reason}]
+
+
+def test_f02f_units_insufficient() -> None:
+    r = evaluate(need("AP"), service(units_required=2), add(approved(units_used=3)))
+    s1.assert_q(r, "AP", "mismatch", "insufficient", "approval_units_insufficient")
+
+
+def test_f02g_units_required_unknown() -> None:
+    r = evaluate(need("AP"), service(units_required=None), add(approved()))
+    s1.assert_q(r, "AP", "unknown", "insufficient", "units_required_unknown")
+
+
+F03_CASES: list[tuple[str, dict[str, Any], tuple[str, str, str]]] = [
+    ("A", {"kind": "not_required"}, ("not_required", "adequate",
+                                     "authorization_not_required")),
+    ("A", {"kind": "required"}, ("required", "adequate", "authorization_required")),
+    ("AS", {"kind": "on_file"}, ("on_file", "adequate", "authorization_on_file")),
+    ("AS", {"kind": "submitted"}, ("submitted", "insufficient",
+                                   "submitted_awaiting_decision")),
+    ("AS", {"kind": "pending_decision"}, ("pending_decision", "insufficient",
+                                          "decision_pending")),
+    ("AP", {"kind": "approved", "binding": dict(BINDING, to="2026-11-29")},
+     ("mismatch", "insufficient", "approval_dates_mismatch")),
+]
+
+
+def test_f03_six_authorization_states_are_distinct() -> None:
+    triples = []
+    for qtype, value, expected in F03_CASES:
+        r = evaluate(need("A", "AS", "AP"), add(ev("E-X", qtype, value)))
+        q = s1.question(r, qtype)
+        triples.append((qtype, q["finding"], q["reason"]))
+        assert (q["finding"], q["adequacy"], q["reason"]) == expected
+        others = [s1.question(r, t) for t in ("AS", "AP") if t != qtype]
+        assert all(o["finding"] not in ("approved", "submitted") for o in others)
+        if value["kind"] == "not_required":
+            assert all(o["finding"] == "unknown" for o in others)
+    assert len(set(triples)) == 6
+
+
+def _history(**over: Any) -> dict[str, Any]:
+    value = {"kind": "history", "period": {"from": "2025-01-01", "to": "2026-10-31"},
+             "limitations": ["claims_lag_90d"], "services": ["S9"], "source": "plan"}
+    value.update(over)
+    return ev("E-H1", "H", value)
+
+
+def test_f04_history_absence_is_not_proof() -> None:
+    r = evaluate(need("H"), add(_history()))
+    q = s1.assert_q(r, "H", "unknown", "insufficient", "history_absent_not_proof")
+    assert q["history"] == {"period": {"from": "2025-01-01", "to": "2026-10-31"},
+                            "limitations": ["claims_lag_90d"]}
+
+
+def test_f05_history_source_out_of_scope() -> None:
+    def ma(req: dict[str, Any]) -> None:
+        req["context"]["coverages"][0]["product"] = "MA_PLAN"
+    r = evaluate(need("H"), ma, add(_history(source="ffs_claims", services=["S1"])))
+    q = s1.question(r, "H")
+    assert q["adequacy"] != "adequate" and q["reason"] == "history_source_out_of_scope"
+
+
+TIER = {"kind": "tier_amount", "tier": "in_network", "amount_minor": 2500, "currency": "USD"}
+
+
+def test_f06_tier_amount_does_not_answer_participation() -> None:
+    def n_scope(req: dict[str, Any]) -> None:
+        req["evidence"].append(s1.evidence("E-N1", "N", dict(TIER), scope={
+            "service_date": "2026-11-30", "payer": "PAYER_A", "product": "PROD_A",
+            "provider": "R1", "site": "H1"}))
+    r = evaluate(need("N", "B"), n_scope)
+    q = s1.assert_q(r, "N", "unknown", "missing", "participation_absent")
+    assert {"evidence_id": "E-N1", "reason": "tier_not_participation"} in q["rejected"]
+
+
+def test_f07_network_and_benefit_granularity() -> None:
+    n_scope = {"service_date": "2026-11-30", "payer": "PAYER_A", "product": "PROD_A",
+               "provider": "R1", "site": "H1"}
+    a = evaluate(need("N"), add(s1.evidence("E-N1", "N", {"kind": "participating"},
+                                            scope=n_scope, origin="SIM.network.v1")))
+    s1.assert_q(a, "N", "participating", "adequate", "current_participation")
+    b = evaluate(need("N"), add(s1.evidence("E-N2", "N", dict(TIER), scope=n_scope)))
+    assert s1.question(b, "N")["adequacy"] != "adequate"
+    c = evaluate(need("B"), service(codes=[{"system": "CPT", "code": "99999",
+                                            "confirmed": True}]),
+                 add(ev("E-B1", "B", {"kind": "covered"}, granularity="category")))
+    qc = s1.question(c, "B")
+    assert (qc["adequacy"], qc["reason"]) == ("insufficient", "scope_too_broad")
+
+
+def test_f08_calculation_is_never_payer_stated() -> None:
+    calc = {"kind": "calculation", "formula": "visits_total - visits_used",
+            "inputs": {"visits_total": 20, "visits_used": 12}, "qualifications": ["derived"]}
+    r = evaluate(need("H"), add(ev("E-C1", "H", calc)))
+    q = s1.question(r, "H")
+    assert q["reason"] == "derived_value" and q["adequacy"] != "adequate"
+    assert q["calculation"] == {"formula": calc["formula"], "inputs": calc["inputs"],
+                                "qualifications": ["derived"]}
+
+
+def test_f09_referral_required_without_status() -> None:
+    r = evaluate(need("RQ", "RS", depends={"RS": ("RQ",)}),
+                 add(ev("E-RQ", "RQ", {"kind": "required"})))
+    s1.assert_q(r, "RQ", "required", "adequate", "referral_required")
+    s1.assert_q(r, "RS", "unknown", "missing", "answer_absent")
+    opened = s1.open_obligations(r)
+    assert [o["question_type"] for o in opened if o["question_type"] == "RS"] == ["RS"]
+    assert not [o for o in r["obligations"] if o["type"] == "handoff_auth"]
+
+
+def test_f10_referral_for_other_provider() -> None:
+    r = evaluate(need("RQ", "RS", depends={"RS": ("RQ",)}),
+                 add(ev("E-RQ", "RQ", {"kind": "required"}),
+                     ev("E-RS", "RS", {"kind": "on_file", "binding": dict(BINDING,
+                                                                          provider="R2")})))
+    s1.assert_q(r, "RS", "mismatch", "insufficient", "referral_provider_mismatch")
+
+
+def test_f11_referral_not_required() -> None:
+    r = evaluate(need("RQ", "RS", "A", depends={"RS": ("RQ",)}),
+                 add(ev("E-RQ", "RQ", {"kind": "not_required"}),
+                     ev("E-A1", "A", {"kind": "required"})))
+    s1.assert_q(r, "RQ", "not_required", "adequate", "referral_not_required")
+    rs = s1.question(r, "RS")
+    assert (rs["applicability"], rs["reason"]) == ("not_applicable", "referral_not_required")
+    s1.assert_q(r, "A", "required", "adequate", "authorization_required")
+
+
+# ------------------------------------------------------------------ O: obligation policy
+
+GOLDEN = Path(__file__).resolve().parent / "fixtures" / "d1_parity_golden.json"
+
+
+def decision_outputs(result: dict[str, Any]) -> dict[str, Any]:
+    """Decision outputs per architecture §8 (bundle identity and rule refs stripped)."""
+    out = {k: v for k, v in result.items() if k not in ("trace", "replay_record")}
+    out = copy.deepcopy(out)
+    for group in ("questions", "obligations"):
+        for item in out.get(group, []):
+            item.pop("rule_ref", None)
+            item.pop("route", None)
+    return out
+
+
+def test_o01_policy_move_keeps_d1_decisions() -> None:
+    import test_d1_families as fam
+    pkg = s.assessment()
+    golden = json.loads(GOLDEN.read_text("utf-8"))
+    rows = {r.row_id: r for r in fam.ROWS}
+    assert set(golden["rows"]) == set(rows)
+    mismatched = []
+    for row_id, row in sorted(rows.items()):
+        req = s1.build(pkg, *row.mutations)
+        req["snapshots"]["policy"] = pkg.with_obligation_policy(req["snapshots"]["policy"])
+        result = s1.run(pkg, req, **row.zone_over)
+        got = pkg.digest(decision_outputs(result))
+        if got != golden["rows"][row_id]:
+            mismatched.append(row_id)
+        if result["status"] == "assessed":
+            assert result["trace"]["policy_bundle"]["digest"] == pkg.digest(
+                req["snapshots"]["policy"])
+            assert all("rule_ref" in o for o in result["obligations"])
+    assert mismatched == []
+
+
+def test_o02_policy_preview_shows_follow_up_and_rule_trace() -> None:
+    rpkg, apkg = s.routing(), s.assessment()
+    import test_d2_publication as p
+    policy = s1.base_bundle()
+    policy["templates"][0]["questions"].append({"type": "B", "requiredness": "required",
+                                                "depends_on": ["M"]})
+    d = dict(p.draft(), policy=policy)
+    d["config"] = s.config_base()
+    _, rec = p.call(rpkg, "preview", p.state0(rpkg), d, p.DEPS, p.env(),
+                    [s.v2_request(apkg)], actor=p.ACTOR, reason="policy", at=p.T0)
+    changes = rec["appointments"][0]["changes"]
+    assert any(c["type"] == "B" for c in changes["questions"])
+    assert changes["follow_up"]["before"] == "no" and changes["follow_up"]["after"] == "yes"
+    assert changes["actions"]
+    assert any("rule_ref" in step for step in rec["appointments"][0]["trace"])
+
+
+def test_o03_known_requirement_hands_off_without_inquiry() -> None:
+    cfg = s.config_base()
+    cfg["mappings"] = [m for m in cfg["mappings"] if m["mapping_id"] != "MAP-A"]
+
+    def rule(req: dict[str, Any]) -> None:
+        req["snapshots"]["policy"]["rules"].append(copy.deepcopy(s.HANDOFF_RULE))
+
+    r = evaluate(need("A"), rule, add(ev("E-A1", "A", {"kind": "required"})), cfg=cfg)
+    assert s1.question(r, "A")["route"]["availability"] == "none"
+    assert "HANDOFF_AUTH" in s1.codes(r)
+    assert not [c for c in s1.codes(r) if c.startswith("CHECK_")]
+
+
+def test_o04_missing_key_fails_closed() -> None:
+    pkg = s.assessment()
+    req = s.with_routes(s.v2_request(pkg, need("B")))
+    b_key = s1.question(s.evaluate(req), "B")["key"]
+    assert req["snapshots"]["route_decisions"][b_key]["availability"] == "automatic_available"
+    del req["snapshots"]["route_decisions"][b_key]
+    r = s.evaluate(req)
+    assert s1.question(r, "B")["route"]["availability"] == "none"
+    assert "CHECK_B" not in s1.codes(r)
