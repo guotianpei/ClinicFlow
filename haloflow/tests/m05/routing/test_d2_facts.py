@@ -503,6 +503,49 @@ def test_o06b_removal_holds_through_decide_and_preview() -> None:
                                          rec["appointments"][0]["trace"] if "rule_ref" in t}
 
 
+@pytest.mark.parametrize("drop", ["all_branch", "all_phases"])
+def test_o06c_configured_policy_is_explicit_even_when_emptied(drop: str) -> None:
+    """Codex r4 review: a configured (seeded) policy carries an explicit format marker, so
+    removing every branch rule (carry/rank kept), or every policy rule, is never re-seeded
+    by the normal entry point; decide, preview and direct evaluation agree and fail closed."""
+    rpkg, apkg = s.routing(), s.assessment()
+    import test_d2_publication as p
+    fx = s.v2_request(apkg, need("B"))
+    bundle = apkg.with_obligation_policy(fx["snapshots"]["policy"])
+    assert bundle["obligation_policy"] == "explicit"
+    gone = ("branch",) if drop == "all_branch" else ("branch", "carry", "rank")
+    emptied = copy.deepcopy(bundle)
+    emptied["rules"] = [x for x in emptied["rules"] if x.get("phase") not in gone]
+    assert apkg.with_obligation_policy(emptied) == emptied
+    _, via_decide = rpkg.decide(s.config_base(), fx, p.env(), policy=emptied)
+    direct_req = s.with_routes(fx)
+    direct_req["snapshots"]["policy"] = emptied
+    direct = s.evaluate(direct_req)
+    assert par.decision_outputs(via_decide) == par.decision_outputs(direct)
+    assert "CHECK_B" not in s1.codes(via_decide)
+    b_ob = next(o for o in via_decide["obligations"] if o["question_type"] == "B")
+    assert b_ob["mode"] == "staff" and "rule_ref" not in b_ob       # fail closed, no rule
+    d = {"revision": "r2", "base": "r1", "config": s.config_base(), "policy": emptied}
+    _, rec = p.call(rpkg, "preview", p.state0(rpkg), d, p.DEPS, p.env(), [fx],
+                    actor=p.ACTOR, reason="policy", at=p.T0)
+    actions = rec["appointments"][0]["changes"]["actions"]
+    assert "CHECK_B" in actions["before"] and "CHECK_B" not in actions["after"]
+
+
+def test_o06c_legacy_bundle_seeded_once_with_marker() -> None:
+    apkg = s.assessment()
+    fx = s.v2_request(apkg, need("B"))
+    legacy = fx["snapshots"]["policy"]
+    assert "obligation_policy" not in legacy
+    seeded = apkg.with_obligation_policy(legacy)
+    assert seeded["obligation_policy"] == "explicit"
+    assert len([r for r in seeded["rules"] if r.get("phase") == "branch"]) == 16
+    bad = dict(seeded, obligation_policy="implicit")
+    req = s.with_routes(fx)
+    req["snapshots"]["policy"] = bad
+    assert s.evaluate(req)["rejection"] == {"code": "invalid_policy_output"}
+
+
 def test_o07_equal_priority_branch_conflict_fails_closed() -> None:
     pkg = s.assessment()
     req = s.with_routes(s.v2_request(pkg, need("B")))
