@@ -964,3 +964,62 @@ def test_d3a_a39_sql_question_keys_match_d1(install: d.D3AInstall, with_b: bool)
     def norm(items: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
         return sorted((i["key"], i["type"], repr(sorted(i["scope"].items()))) for i in items)
     assert norm(sql) == norm(py)
+
+
+# --- A40 a tenant-wide revocation serialises with both dispatch paths (Codex r3 review) ----
+
+def _held_revocation_then(inst: d.D3AInstall, grant: Any) -> tuple[dict[str, Any], float]:
+    """Writer W holds an uncommitted CHECK_M revocation (m05_av_restrict keeps the settings
+    row FOR UPDATE); `grant()` runs in a second session meanwhile. The grant must block on
+    the settings row, then see the committed revocation. Returns (grant result, block s)."""
+    import time
+    held, release = threading.Event(), threading.Event()
+    out: dict[str, Any] = {}
+    timing: list[float] = []
+
+    def writer() -> None:
+        with sa.runtime_conn(inst) as conn, conn.transaction():
+            got = d.gw_in(conn, inst, "m05_av_restrict", operation_ref="CHECK_M",
+                          kind="revocation")
+            assert d.outcome(got) == "applied", got
+            held.set()
+            release.wait(10)
+
+    def granter() -> None:
+        held.wait(10)
+        started = time.monotonic()
+        out.update(grant())
+        timing.append(time.monotonic() - started)
+
+    tw, tg = threading.Thread(target=writer), threading.Thread(target=granter)
+    tw.start()
+    tg.start()
+    held.wait(10)
+    time.sleep(1.0)
+    assert not timing, "the grant did not wait for the in-flight revocation"
+    release.set()
+    tw.join(15)
+    tg.join(15)
+    return out, timing[0]
+
+
+def test_d3a_a40_revocation_in_flight_wins_over_authorize(install: d.D3AInstall) -> None:
+    inst, ref, key, rev = setup(install)
+    assessed(inst, ref)
+    attempt, epoch = claimed(inst, ref, key, rev)
+    got, blocked = _held_revocation_then(
+        inst, lambda: d.authorize(inst, attempt, d.W1, epoch, rev))
+    assert (d.outcome(got), got["reason"]) == ("cancelled", "permission"), got
+    assert blocked >= 0.9
+    assert d.attempt_row(inst, attempt)[0] == "cancelled"
+
+
+def test_d3a_a40_revocation_in_flight_wins_over_dispatch_v2(install: d.D3AInstall) -> None:
+    inst = d.ready(install)
+    ref, _patient, _rev = d.appointment(inst, days=10)
+    assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+    vid, epoch = _e2_claimed(inst, ref)
+    got, blocked = _held_revocation_then(inst, lambda: _dispatch_v2(inst, vid, epoch))
+    assert (d.outcome(got), got.get("reason")) == ("suppressed", "permission"), got
+    assert blocked >= 0.9
+    assert _e2_attempts(inst, vid) == 0
