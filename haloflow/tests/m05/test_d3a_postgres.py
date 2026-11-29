@@ -494,7 +494,7 @@ def test_d3a_a36_stale_generation_with_changed_inputs(install: d.D3AInstall) -> 
 async def _worker_run(inst: d.D3AInstall, port: d.ReceiptPort, ref: str, key: str,
                       worker_id: str) -> Any:
     mod = d.worker_module()
-    async with e2.worker_runtime(inst) as (service, context):
+    async with d.worker_runtime(inst) as (service, context):
         worker = mod.AppointmentVerificationWorker(service, port, worker_id=worker_id)
         try:
             return await worker.run_question(context, ref, key)
@@ -585,8 +585,8 @@ def test_d3a_a21_duplicate_work_needs_new_justified_need(install: d.D3AInstall) 
     asyncio.run(_worker_run(inst, port, ref, key, d.W2))
     assert port.receipts == []
     # (c) control: a context change opens the question -> one new receipt.
-    d.q(inst, "UPDATE {s}.m05_el_appointments SET coverage = jsonb_set(coverage,"
-        " '{member_id}', '\"M000009\"') WHERE appointment_ref = %s", (ref,))
+    d.q(inst, "UPDATE {s}.m05_el_coverage SET member_id = 'M000009'"
+        " WHERE appointment_ref = %s", (ref,))
     assert d.outcome(d.sync(inst, ref)) == "created"
     asyncio.run(_worker_run(inst, port, ref, key, d.W2))
     assert len(port.receipts) == 1
@@ -784,7 +784,7 @@ def test_d3a_a27_expired_assessment_reopens_and_dispatches(install: d.D3AInstall
     d.q(inst, "UPDATE {s}.m05_el_triggers SET skip_until = clock_timestamp()"
         " - interval '1 second' WHERE appointment_ref = %s AND trigger = 'previsit'", (ref,))
     stale = (datetime.now(UTC) - timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    d.q(inst, "UPDATE {s}.m05_av_evidence SET content = jsonb_set(content, '{observed_at}',"
+    d.q(inst, "UPDATE {s}.m05_av_evidence SET content = jsonb_set(content, '{{observed_at}}',"
         " to_jsonb(%s::text)) WHERE lineage_key = %s", (stale, f"emr:{ref}:old"))
     d.due_v2(inst)
     assert e2.triggers(inst, ref)["previsit"][0] != "skipped_assessed"

@@ -80,7 +80,10 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from collections.abc import Callable, Iterator
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Final
 
 import el1_support as el
@@ -88,6 +91,13 @@ import el2_support as e2
 import m02_support
 import psycopg
 import sa_support as sa
+
+D3A_TARGET: Final = 173      # measured at green (t154..t173 on the E2 registry)
+D3A_SUPPORTED: Final = frozenset({D3A_TARGET})
+# A05 builds its policy with the D1 test support (tests/m05/assessment), as D2 does.
+_D1_SUPPORT: Final = str(Path(__file__).resolve().parent / "assessment")
+if _D1_SUPPORT not in sys.path:
+    sys.path.append(_D1_SUPPORT)
 
 UNRESOLVED: Final = ("claimed", "dispatched", "acknowledged", "response_received",
                      "normalized", "reconciling")
@@ -128,7 +138,7 @@ class D3AInstall(e2.EL2Install):
                 from staff_support import staff_manifest
 
                 m02_support.provision_sync(self.ids, d3a_registry(), self.tenant,
-                                           supported=e2.EL2_SUPPORTED,
+                                           supported=D3A_SUPPORTED,
                                            manifest=staff_manifest())
                 sa.admin(self, sa.SA_TEST_PROFILE_SQL.format(schema=self.schema))
                 sa.admin(self, si.si_test_profile_sql().format(schema=self.schema))
@@ -341,6 +351,57 @@ def evaluate(snap: dict[str, Any], instant: str) -> dict[str, Any]:
     runner = importlib.import_module("haloflow.m05.av_runner")
     result: dict[str, Any] = runner.evaluate_snapshot(snap, instant)
     return result
+
+
+@asynccontextmanager
+async def worker_runtime(install: D3AInstall) -> AsyncIterator[tuple[Any, Any]]:
+    """Yields (AppointmentVerificationService over the real gateway, async context factory)
+    for the timer workload holding only the verification worker capability, on the D3a
+    registry and catalogue (green-time fixture; the E2 runtime pins target 117)."""
+    import uuid
+    from uuid import NAMESPACE_URL, uuid5
+
+    import service_support as sv
+
+    from haloflow.m01.activation import ActivationPolicy
+    from haloflow.m01.context import CorrelationSource, Principal, PrincipalKind, TrustedSource
+    from haloflow.m01.control_store import PsycopgControlStore
+    from haloflow.m01.pool import TenantPool
+    from haloflow.m01.runtime import TenantRuntimeDependencies, compose_tenant_runtime
+    from haloflow.m02.observation import EventFoundation
+    from haloflow.m05.av_statements import WORKER_CAPABILITY
+    from haloflow.m05.av_worker import AppointmentVerificationService
+
+    caps = frozenset({WORKER_CAPABILITY})
+    pool = TenantPool(install.ids.logins[sa.RUNTIME], min_size=1, max_size=3)
+    await pool.open()
+    try:
+        rt = compose_tenant_runtime(
+            TenantRuntimeDependencies(
+                pool=pool, control_store=PsycopgControlStore(pool),
+                migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
+                provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
+            registry=d3a_registry(), catalog=d3a_catalog(),
+            supported_schema_versions=D3A_SUPPORTED,
+            activation_policy=ActivationPolicy.ENFORCE)
+
+        async def context() -> Any:
+            return await rt.resolver.resolve(
+                principal=Principal(kind=PrincipalKind.WORKLOAD, id=sa.W_TIMER,
+                                    auth_method="test",
+                                    authorized_tenant_ids=frozenset({install.tenant[0]}),
+                                    capabilities=caps),
+                tenant_hint=install.tenant[0], purpose="operations", capabilities=caps,
+                source=TrustedSource.WORKER,
+                execution_id=uuid5(NAMESPACE_URL, f"haloflow-test:d3a:{uuid.uuid4()}"),
+                correlation_id=uuid.uuid4(),
+                correlation_source=CorrelationSource.TRUSTED_INFRASTRUCTURE)
+
+        yield AppointmentVerificationService(EventFoundation(rt.gateway,
+                                                             producer_service=sa.PRODUCER)), \
+            context
+    finally:
+        await pool.close()
 
 
 def worker_module() -> Any:
