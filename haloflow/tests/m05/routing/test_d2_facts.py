@@ -423,6 +423,11 @@ def test_o05_policy_reference_rules_are_in_the_bundle() -> None:
     edited = copy.deepcopy(bundle)
     _rule(edited, "OBL-BR-AUTOMATIC")["version"] = 2
     assert _rule(apkg.with_obligation_policy(edited), "OBL-BR-AUTOMATIC")["version"] == 2
+    # Codex 2026-11-29 (r3 review): a bundle that carries the policy is never re-seeded, so a
+    # deliberate deletion survives the normal entry point.
+    trimmed = copy.deepcopy(bundle)
+    trimmed["rules"] = [r for r in trimmed["rules"] if r["rule_id"] != "OBL-BR-AUTOMATIC"]
+    assert apkg.with_obligation_policy(trimmed) == trimmed
 
 
 def test_o05_bundle_only_change_shows_obligation_ranking_and_trace_in_preview() -> None:
@@ -470,6 +475,32 @@ def test_o06_removing_a_reference_rule_changes_the_decision() -> None:
     assert (b_ob["mode"], b_ob["rule_ref"]) == ("staff", ["OBL-BR-STAFF-VERIFY", 1])
     assert "CHECK_B" not in s1.codes(r)
     assert par.rule_ref_problems(r, trimmed) == []
+
+
+def test_o06b_removal_holds_through_decide_and_preview() -> None:
+    """The normal entry point (publish.decide, used by preview and impact) keeps a draft's
+    deliberate deletion: decide equals direct evaluation, and preview shows the change."""
+    rpkg, apkg = s.routing(), s.assessment()
+    import test_d2_publication as p
+    fx = s.v2_request(apkg, need("B"))
+    bundle = apkg.with_obligation_policy(fx["snapshots"]["policy"])
+    trimmed = copy.deepcopy(bundle)
+    trimmed["rules"] = [x for x in trimmed["rules"] if x["rule_id"] != "OBL-BR-AUTOMATIC"]
+    _, via_decide = rpkg.decide(s.config_base(), fx, p.env(), policy=trimmed)
+    direct_req = s.with_routes(fx)
+    direct_req["snapshots"]["policy"] = trimmed
+    direct = s.evaluate(direct_req)
+    assert par.decision_outputs(via_decide) == par.decision_outputs(direct)
+    assert "CHECK_B" not in s1.codes(via_decide)
+    b_ob = next(o for o in via_decide["obligations"] if o["question_type"] == "B")
+    assert b_ob["rule_ref"] == ["OBL-BR-STAFF-VERIFY", 1]
+    d = {"revision": "r2", "base": "r1", "config": s.config_base(), "policy": trimmed}
+    _, rec = p.call(rpkg, "preview", p.state0(rpkg), d, p.DEPS, p.env(), [fx],
+                    actor=p.ACTOR, reason="policy", at=p.T0)
+    actions = rec["appointments"][0]["changes"]["actions"]
+    assert "CHECK_B" in actions["before"] and "CHECK_B" not in actions["after"]
+    assert ("OBL-BR-STAFF-VERIFY", 1) in {tuple(t["rule_ref"]) for t in
+                                         rec["appointments"][0]["trace"] if "rule_ref" in t}
 
 
 def test_o07_equal_priority_branch_conflict_fails_closed() -> None:

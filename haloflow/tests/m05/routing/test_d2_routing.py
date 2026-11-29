@@ -207,6 +207,23 @@ def test_r11b_scope_validated_requires_literal_true(value: Any) -> None:
     assert "scope_validated" in d["q-N"]["missing_readiness"]
 
 
+@pytest.mark.parametrize("ref", ["<omitted>", "", "   ", None, 5, ["VAL-1"]])
+def test_r11c_scope_validation_needs_evidence(ref: Any) -> None:
+    """Architecture v2 §3: scope validation carries evidence. With the flag literally True,
+    an absent, blank or non-text scope_validation_ref still fails closed by name."""
+    pkg = s.routing()
+    readiness = s.ready_all("SIM.portal_a.v1")
+    entry = s.ready(scope_validated=True)
+    if ref == "<omitted>":
+        del entry["scope_validation_ref"]
+    else:
+        entry["scope_validation_ref"] = ref
+    readiness["SIM.network.v1"] = entry
+    d = s.resolve(pkg, [s.instance("q-N", "N")], s.config_base(), readiness=readiness)
+    assert d["q-N"]["availability"] != "automatic_available"
+    assert "scope_validated" in d["q-N"]["missing_readiness"]
+
+
 def test_r11b_control_literal_true_is_ready() -> None:
     pkg = s.routing()
     readiness = s.ready_all("SIM.portal_a.v1")
