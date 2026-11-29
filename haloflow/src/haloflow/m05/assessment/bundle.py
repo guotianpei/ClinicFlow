@@ -69,6 +69,8 @@ def validate_bundle(bundle: Mapping[str, Any]) -> None:
             if dep not in rules:
                 raise BundleRejected("missing_dependency", rid)
     _check_acyclic(rules)
+    if "obligation_policy" in bundle and bundle["obligation_policy"] != "explicit":
+        raise BundleRejected("invalid_policy_output")
     present = {rule["criterion"] for rule in rules.values()}
     for criterion in REQUIRED_CRITERIA:
         if criterion not in present:

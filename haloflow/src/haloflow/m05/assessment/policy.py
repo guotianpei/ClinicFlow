@@ -12,8 +12,9 @@ each an ordinary `obligation` or `action_priority` rule carrying a `phase` marke
 - `rank` (action_priority): how ranked actions are ordered: which (mode, state) pairs are
   prominent, and the tie-break sequence after the clinic's action order.
 
-`with_obligation_policy(bundle)` seeds a legacy bundle once with the reference rules; a
-bundle that already carries the policy is left as configured, so a clinic draft can change,
+`with_obligation_policy(bundle)` seeds a legacy bundle once with the reference rules and
+marks it `"obligation_policy": "explicit"`; a marked bundle is left as configured (even with
+every policy rule removed), so a clinic draft can change,
 reprioritise, replace or delete any of them and the change is previewable. The evaluator
 interprets only these rules for a bundle that carries them; for a D1 schema-v1 bundle
 without them it interprets the same reference table without tracing it, so D1 decisions are
@@ -31,6 +32,8 @@ from collections.abc import Mapping
 from typing import Any, Final
 
 PHASES: Final = frozenset({"branch", "carry", "rank"})
+MARKER: Final = "obligation_policy"      # the persisted policy-format marker
+EXPLICIT: Final = "explicit"
 PHASE_CRITERION: Final = {"branch": "obligation", "carry": "obligation",
                           "rank": "action_priority"}
 PLACEHOLDER_PATHS: Final = frozenset({
@@ -222,23 +225,29 @@ def with_obligation_policy(bundle: Mapping[str, Any]) -> dict[str, Any]:
     replacements and deliberate deletions all survive (Codex r3 review)."""
     out = copy.deepcopy(dict(bundle))
     rules = list(out.get("rules", []))
-    if carries_policy([r for r in rules if isinstance(r, Mapping)]):
+    if carries_policy(out):
         return out
+    out[MARKER] = EXPLICIT
     present = {r.get("rule_id") for r in rules if isinstance(r, Mapping)}
     rules.extend(copy.deepcopy(r) for r in REFERENCE_RULES if r["rule_id"] not in present)
     out["rules"] = rules
     return out
 
 
-def carries_policy(rules: list[Mapping[str, Any]]) -> bool:
-    return any(r.get("phase") == "branch" for r in rules)
+def carries_policy(bundle: Mapping[str, Any]) -> bool:
+    """A configured policy: the explicit format marker, or (pre-marker drafts) any policy
+    phase rule. A configured policy is interpreted as it stands, even with no rules left."""
+    rules = bundle.get("rules") or []
+    return bundle.get(MARKER) == EXPLICIT or any(
+        isinstance(r, Mapping) and "phase" in r for r in rules)
 
 
-def phase_rules(rules: list[Mapping[str, Any]], phase: str) -> list[Mapping[str, Any]]:
-    """The bundle's rules of `phase`, or the reference rules when the bundle carries no
-    branch rule (D1 schema-v1 bundles)."""
-    if carries_policy(rules):
-        return [r for r in rules if r.get("phase") == phase]
+def phase_rules(bundle: Mapping[str, Any], phase: str) -> list[Mapping[str, Any]]:
+    """The bundle's rules of `phase` when it carries a configured policy, otherwise the
+    reference rules (D1 schema-v1 legacy bundles)."""
+    if carries_policy(bundle):
+        return [r for r in bundle.get("rules") or [] if isinstance(r, Mapping)
+                and r.get("phase") == phase]
     return [r for r in REFERENCE_RULES if r["phase"] == phase]
 
 

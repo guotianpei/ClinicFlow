@@ -126,7 +126,7 @@ class _Evaluation:
         the policy is interpreted and traced; a D1 schema-v1 bundle uses the reference
         table untraced. A tie between different outputs is a configuration exception and
         fails closed."""
-        rules = [r for r in pol.phase_rules(self.req["snapshots"]["policy"]["rules"], phase)
+        rules = [r for r in pol.phase_rules(self.req["snapshots"]["policy"], phase)
                  if qtype is None or "*" in r["question_types"] or qtype in r["question_types"]]
         outcome, ref = self._select(pol.PHASE_CRITERION[phase], rules, view, question_key,
                                     record=record and self.moved_policy, subject=subject)
@@ -206,7 +206,7 @@ class _Evaluation:
         self.route_map: Mapping[str, Any] | None = snapshots.get("route_decisions") \
             if self.v2 else None
         self.permissions = set(snapshots.get("permissions", []))
-        self.moved_policy = pol.carries_policy(snapshots["policy"]["rules"])
+        self.moved_policy = pol.carries_policy(snapshots["policy"])
 
         applicability = self._applicability()
         questions, templates_matched = self._expand()
