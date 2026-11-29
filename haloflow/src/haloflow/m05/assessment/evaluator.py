@@ -11,8 +11,9 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from fractions import Fraction
-from typing import Any, Final
+from typing import Any, Final, cast
 
+from . import policy as pol
 from .bundle import BundleRejected, validate_bundle
 from .canonical import CanonicalError, canonical_bytes, digest, normalize
 from .expressions import UNKNOWN, eval_expr
@@ -22,8 +23,11 @@ EVALUATOR_VERSION: Final = "d1.1"
 ZERO_EFFECTS: Final = {"sends": 0, "db_writes": 0, "staff_mutations": 0, "ehr_writes": 0}
 
 _INSTANT: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
-_COVERAGE_TYPES: Final = frozenset({"M", "B", "A", "N", "deductible", "utilization"})
-_SERVICE_TYPES: Final = frozenset({"B", "A", "deductible", "utilization"})
+_FACT_TYPES: Final = frozenset({"AS", "AP", "RQ", "RS", "H"})   # D2 QUE-04/05 (packet §4)
+_COVERAGE_TYPES: Final = frozenset({"M", "B", "A", "N", "deductible", "utilization"}) \
+    | _FACT_TYPES
+_SERVICE_TYPES: Final = frozenset({"B", "A", "deductible", "utilization"}) | _FACT_TYPES
+SCHEMA_V2: Final = "d1.request.v2"
 _META_TYPES: Final = frozenset({"category", "priority", "policy"})
 _ABSENT_REASON: Final = {"N": "participation_absent"}
 _STATUS_ACTIONS: Final = frozenset({"WAIT_AUTO", "WAIT_REPLY"})
@@ -75,6 +79,22 @@ def evaluate(request: Mapping[str, Any], *, zones: ZoneData) -> Json:
         return _rejected(exc.code, req)
 
 
+def question_instances(request: Mapping[str, Any]) -> list[Json]:
+    """The evaluator's question expansion with its keys (D2 architecture v2 §4a): exactly the
+    questions `evaluate` produces, in its order, each with a `route_scope` for routing."""
+    req = normalize(request)
+    ev = _Evaluation(req, None)  # type: ignore[arg-type]  # expansion reads no zone data
+    ev.coverages = {c["coverage_id"]: c for c in req["context"].get("coverages", [])}
+    applicability = ev._applicability()
+    questions, matched = ev._expand()
+    if not matched:
+        applicability = "unresolved"
+    if applicability == "unresolved" or not questions:
+        questions.append(ev._policy_question(applicability))
+    return [{"key": q["key"], "type": q["type"], "scope": q["scope"],
+             "route_scope": ev._route_scope(q)} for q in questions]
+
+
 class _Evaluation:
     def __init__(self, req: Json, zones: ZoneData) -> None:
         self.req = req
@@ -87,17 +107,41 @@ class _Evaluation:
 
     def criterion(self, criterion: str, qtype: str, view: Mapping[str, Any],
                   question_key: str | None) -> Json | None:
-        """Evaluate every rule of `criterion` for `qtype`; return the winning outcome.
+        """Evaluate every clinic rule of `criterion` for `qtype`; return the winning outcome.
 
         Matching rules (True -> `then`, Unknown -> `unknown`) at the most precedent
         (lowest) priority decide. Equal outputs coalesce; different outputs record a
         configuration exception. Rule load order never decides (rules are a canonical set).
+        Policy-phase rules (CFG-17) are not clinic triggers; `_phase` interprets them.
         """
         rules = [r for r in self.req["snapshots"]["policy"]["rules"]
-                 if r["criterion"] == criterion
+                 if r["criterion"] == criterion and "phase" not in r
                  and ("*" in r["question_types"] or qtype in r["question_types"])]
-        rules.sort(key=lambda r: (r["priority"], r["rule_id"]))
+        return self._select(criterion, rules, view, question_key, record=True)[0]
+
+    def _phase(self, phase: str, qtype: str | None, view: Mapping[str, Any],
+               question_key: str | None, *, record: bool = True,
+               subject: str | None = None) -> tuple[Json, list[Any] | None]:
+        """The governing CFG-17 policy rule of `phase` and its outcome. A bundle carrying
+        the policy is interpreted and traced; a D1 schema-v1 bundle uses the reference
+        table untraced. A tie between different outputs is a configuration exception and
+        fails closed."""
+        rules = [r for r in pol.phase_rules(self.req["snapshots"]["policy"], phase)
+                 if qtype is None or "*" in r["question_types"] or qtype in r["question_types"]]
+        outcome, ref = self._select(pol.PHASE_CRITERION[phase], rules, view, question_key,
+                                    record=record and self.moved_policy, subject=subject)
+        if outcome is None:
+            fallback = pol.RANK_RULE["unknown"] if phase == "rank" else pol.FAIL_CLOSED
+            return dict(fallback), None
+        return outcome, ref if self.moved_policy else None
+
+    def _select(self, criterion: str, rules: list[Mapping[str, Any]],
+                view: Mapping[str, Any], question_key: str | None, *,
+                record: bool, subject: str | None = None
+                ) -> tuple[Json | None, list[Any] | None]:
+        rules = sorted(rules, key=lambda r: (r["priority"], r["rule_id"]))
         matched: list[tuple[int, str, Json]] = []
+        versions: dict[str, int] = {}
         for rule in rules:
             truth = eval_expr(rule["when"], view)
             if truth is UNKNOWN:
@@ -106,25 +150,29 @@ class _Evaluation:
                 branch, outcome = "true", dict(rule["then"])
             else:
                 branch, outcome = "false", None
-            self.criteria.append({
-                "criterion": criterion, "question_key": question_key,
-                "rule_id": rule["rule_id"], "rule_version": rule["version"],
-                "branch": branch,
-                "outcome": None if outcome is None else outcome.get("outcome"),
-                "reason": None if outcome is None else outcome.get("reason"),
-            })
+            if record:
+                self.criteria.append({
+                    "criterion": criterion, "question_key": question_key,
+                    "rule_id": rule["rule_id"], "rule_version": rule["version"],
+                    "branch": branch,
+                    "outcome": None if outcome is None else outcome.get(
+                        "outcome", outcome.get("branch")),
+                    "reason": None if outcome is None else outcome.get("reason"),
+                    **({"subject": subject} if subject is not None else {}),
+                })
             if outcome is not None:
                 matched.append((rule["priority"], rule["rule_id"], outcome))
+                versions[rule["rule_id"]] = rule["version"]
         if not matched:
-            return None
+            return None, None
         top = min(p for p, _, _ in matched)
         winners = [(rid, out) for p, rid, out in matched if p == top]
         outputs = {canonical_bytes(out) for _, out in winners}
         if len(outputs) > 1:
             self.conflicts.append({"criterion": criterion,
                                    "rule_ids": sorted(rid for rid, _ in winners)})
-            return None
-        return winners[0][1]
+            return None, None
+        return winners[0][1], [winners[0][0], versions[winners[0][0]]]
 
     # ------------------------------------------------------------------ run
 
@@ -153,8 +201,12 @@ class _Evaluation:
             raise _Reject("zone_unavailable") from exc
 
         self.coverages = {c["coverage_id"]: c for c in ctx.get("coverages", [])}
-        self.routes: Mapping[str, Any] = snapshots.get("routes", {})
+        self.v2 = req.get("schema") == SCHEMA_V2
+        self.routes: Mapping[str, Any] = {} if self.v2 else snapshots.get("routes", {})
+        self.route_map: Mapping[str, Any] | None = snapshots.get("route_decisions") \
+            if self.v2 else None
         self.permissions = set(snapshots.get("permissions", []))
+        self.moved_policy = pol.carries_policy(snapshots["policy"])
 
         applicability = self._applicability()
         questions, templates_matched = self._expand()
@@ -165,6 +217,11 @@ class _Evaluation:
         for q in questions:
             if q["type"] not in _META_TYPES:
                 self._assess(q, questions)
+        self._referral_applicability(questions)
+        if self.v2:
+            for q in questions:
+                if q["type"] not in _META_TYPES:
+                    q["route"] = self._route_view(q)
         self._dependencies(questions)
         obligations = self._obligations(questions)
         exception = self.conflicts[0] if self.conflicts else None
@@ -214,6 +271,9 @@ class _Evaluation:
                 "suppressed": self._suppressed(),
                 "bindings": self.bindings,
                 "criteria": self.criteria,
+                **({"policy_bundle": {"digest": bundle_digest,
+                                      "version": snapshots["policy"].get("version")}}
+                   if self.moved_policy else {}),
             },
             "replay_record": {"request": req, "input_digest": input_digest,
                               "bundle_digest": bundle_digest, "tzdata": tz},
@@ -392,6 +452,8 @@ class _Evaluation:
         rejected: list[Json] = []
         for ev in sorted(candidates, key=lambda e: (e["evidence_id"], e.get("version", 0))):
             reason = self._mismatch(ev, q)
+            if reason is None and q["type"] == "N" and ev["value"].get("kind") == "tier_amount":
+                reason = "tier_not_participation"   # a benefit-tier fact (QUE-06, AT-45)
             if reason is None:
                 outcome = self.criterion("acceptance", q["type"], self._evidence_view(ev, q),
                                          q["key"])
@@ -408,6 +470,10 @@ class _Evaluation:
                                key=lambda e: (e["evidence_id"], e["reason"]))
 
         if not accepted:
+            if all(r["reason"] == "tier_not_participation" for r in rejected):
+                q.update(finding="unknown", adequacy="missing",
+                         reason=_ABSENT_REASON.get(q["type"], "answer_absent"))
+                return
             q.update(finding="unknown", adequacy="insufficient", reason=rejected[0]["reason"])
             return
 
@@ -457,6 +523,18 @@ class _Evaluation:
         q.update(finding=finding, adequacy=adequacy, reason=reason)
         if "amount" in ev:
             q["amount"] = ev["amount"]
+        value = ev["value"]
+        if finding == "mismatch":
+            q["accepted"] = []
+            q["rejected"] = sorted(q["rejected"] + [{"evidence_id": ev["evidence_id"],
+                                                     "reason": reason}],
+                                   key=lambda e: (e["evidence_id"], e["reason"]))
+        if value.get("kind") == "history":
+            q["history"] = {"period": value.get("period"),
+                            "limitations": list(value.get("limitations", []))}
+        if value.get("kind") == "calculation":
+            q["calculation"] = {"formula": value.get("formula"), "inputs": value.get("inputs"),
+                                "qualifications": list(value.get("qualifications", []))}
 
     def _service(self, service_id: Any) -> Json | None:
         for service in self.req["context"].get("services", []):
@@ -527,6 +605,12 @@ class _Evaluation:
         value = ev["value"]
         kind = value["kind"]
         ctx = self.req["context"]
+        qtype = q["type"]
+        if qtype in _FACT_TYPES or kind in ("history", "calculation", "tier_amount"):
+            return self._classify_fact(ev, q)
+        if kind == "covered" and qtype == "B" and ev.get("granularity") == "category" and \
+                self._procedure_code(q["scope"].get("service_id")) is not None:
+            return "covered", "insufficient", "scope_too_broad"
         if kind == "active":
             return "active", "adequate", "current_member"
         if kind == "inactive":
@@ -557,6 +641,68 @@ class _Evaluation:
             return "unavailable", "insufficient", f"attempt_{value.get('cause', 'failure')}"
         if kind == "generic_membership":
             return "unknown", "missing", "generic_return"
+        return "unknown", "missing", "answer_absent"
+
+    def _procedure_code(self, service_id: Any) -> str | None:
+        service = self._service(service_id) or {}
+        codes = [c.get("code") for c in service.get("codes", [])
+                 if isinstance(c, Mapping) and c.get("confirmed") is True]
+        return str(codes[0]) if len(codes) == 1 else None
+
+    def _classify_fact(self, ev: Mapping[str, Any], q: Mapping[str, Any]
+                       ) -> tuple[str, str, str]:
+        """QUE-04-06 fact semantics (D2 test packet v1r1 §4)."""
+        value = ev["value"]
+        kind = value["kind"]
+        qtype = q["type"]
+        ctx = self.req["context"]
+        if kind == "calculation":
+            return "calculated", "insufficient", "derived_value"
+        if qtype == "AS":
+            return {"on_file": ("on_file", "adequate", "authorization_on_file"),
+                    "submitted": ("submitted", "insufficient", "submitted_awaiting_decision"),
+                    "pending_decision": ("pending_decision", "insufficient",
+                                         "decision_pending"),
+                    }.get(kind, ("unknown", "missing", "answer_absent"))
+        if qtype == "AP":
+            if kind != "approved":
+                return "unknown", "missing", "answer_absent"
+            binding = value.get("binding") or {}
+            service = self._service(q["scope"].get("service_id")) or {}
+            checks = (("service", binding.get("service") == q["scope"].get("service_id")),
+                      ("provider", binding.get("provider") == ctx.get("provider")),
+                      ("site", binding.get("site") == ctx.get("site")),
+                      ("dates", str(binding.get("from", "")) <= str(ctx.get("service_date"))
+                       <= str(binding.get("to", ""))))
+            for dim, ok in checks:
+                if not ok:
+                    return "mismatch", "insufficient", f"approval_{dim}_mismatch"
+            required = service.get("units_required")
+            if not isinstance(required, int) or isinstance(required, bool):
+                return "unknown", "insufficient", "units_required_unknown"
+            remaining = int(binding.get("units_total", 0)) - int(binding.get("units_used", 0))
+            if remaining < required:
+                return "mismatch", "insufficient", "approval_units_insufficient"
+            return "approved", "adequate", "approval_applies"
+        if qtype == "RQ":
+            return {"required": ("required", "adequate", "referral_required"),
+                    "not_required": ("not_required", "adequate", "referral_not_required"),
+                    }.get(kind, ("unknown", "missing", "answer_absent"))
+        if qtype == "RS":
+            if kind != "on_file":
+                return "unknown", "missing", "answer_absent"
+            binding = value.get("binding") or {}
+            if binding.get("provider") not in (None, ctx.get("provider")):
+                return "mismatch", "insufficient", "referral_provider_mismatch"
+            return "on_file", "adequate", "referral_on_file"
+        if qtype == "H" and kind == "history":
+            coverage = self.coverages.get(q["scope"].get("coverage_id", ""), {})
+            if value.get("source") == "ffs_claims" and str(coverage.get("product", "")
+                                                           ).startswith("MA"):
+                return "unknown", "insufficient", "history_source_out_of_scope"
+            if q["scope"].get("service_id") not in value.get("services", []):
+                return "unknown", "insufficient", "history_absent_not_proof"
+            return "listed", "adequate", "history_lists_service"
         return "unknown", "missing", "answer_absent"
 
     def _dependencies(self, questions: list[Json]) -> None:
@@ -591,7 +737,8 @@ class _Evaluation:
 
     def _obligation(self, otype: str, q: Mapping[str, Any] | None, *, mode: str,
                     state: str, queue: str, action: str, work: Mapping[str, Any] | None,
-                    scope: Mapping[str, Any] | None = None, qtype: str | None = None) -> Json:
+                    scope: Mapping[str, Any] | None = None, qtype: str | None = None,
+                    rule_ref: list[Any] | None = None) -> Json:
         ctx = self.req["context"]
         oscope = dict(q["scope"]) if q is not None else dict(scope or {})
         otype_q = q["type"] if q is not None else qtype
@@ -600,6 +747,7 @@ class _Evaluation:
                       "appointment_id": ctx["appointment_id"], "type": otype,
                       "question_type": otype_q, "scope": oscope})
         ob: Json = {"key": key, "type": otype, "question_type": otype_q, "scope": oscope,
+                    **({"rule_ref": rule_ref} if rule_ref is not None else {}),
                     "state": state, "mode": mode, "queue": queue,
                     "due": (work or {}).get("due"), "review": (work or {}).get("review"),
                     "_action": action, "_question": q["key"] if q is not None else None}
@@ -607,12 +755,77 @@ class _Evaluation:
             ob["basis"] = "disposition" if self._closed_by_disposition(oscope) else "completed"
         return ob
 
+    # ------------------------------------------------------------------ D2 routes / policy
+
+    def _route(self, q: Mapping[str, Any]) -> Any:
+        """Route availability for one question: per type (schema v1) or per question
+        instance from `route_decisions` (schema v2; a missing map or key fails closed)."""
+        if not self.v2:
+            return self.routes.get(q["type"])
+        if self.route_map is None:
+            return "none"
+        decision = self.route_map.get(q["key"])
+        return "none" if not isinstance(decision, Mapping) else decision.get(
+            "availability", "none")
+
+    def _route_view(self, q: Mapping[str, Any]) -> Json:
+        if self.route_map is None:
+            return {"availability": "none", "operation_ref": None,
+                    "reason": "route_map_missing"}
+        decision = self.route_map.get(q["key"])
+        if not isinstance(decision, Mapping):
+            return {"availability": "none", "operation_ref": None, "reason": "route_missing"}
+        trace = decision.get("trace") or []
+        reason = trace[-1].get("reason") if trace and isinstance(trace[-1], Mapping) else None
+        return {"availability": decision.get("availability", "none"),
+                "operation_ref": decision.get("operation_ref"),
+                "reason": reason or "resolved"}
+
+    def _route_scope(self, q: Mapping[str, Any]) -> Json | None:
+        if q["type"] in _META_TYPES:
+            return None
+        ctx = self.req["context"]
+        scope = q["scope"]
+        coverage = self.coverages.get(scope.get("coverage_id", ""), {})
+        service = self._service(scope.get("service_id"))
+        if service is None:
+            confirmed = [s for s in ctx.get("services", []) if s.get("confirmed") is True]
+            category = confirmed[0].get("category") if confirmed else ctx.get(
+                "booked_category")
+            code = None
+        else:
+            category = service.get("category")
+            code = self._procedure_code(scope.get("service_id"))
+        if q["type"] == "M":
+            granularity = "coverage"
+        else:
+            granularity = "procedure" if code is not None else "category"
+        delegates = coverage.get("delegates") or {}
+        return {"tenant": ctx.get("tenant"), "environment": ctx.get("environment"),
+                "payer": coverage.get("payer"), "product": coverage.get("product"),
+                "category": category, "procedure_code": code, "granularity": granularity,
+                "delegate": delegates.get(code) if code is not None else None,
+                "provider": ctx.get("provider"), "site": ctx.get("site"),
+                "auth_ref": coverage.get("auth_ref")}
+
+    def _referral_applicability(self, questions: list[Json]) -> None:
+        """RS is not applicable when the referral requirement is known not required."""
+        for rq in questions:
+            if rq["type"] != "RQ" or rq["finding"] != "not_required":
+                continue
+            for rs in questions:
+                if rs["type"] == "RS" and rs["scope"].get("coverage_id") == rq["scope"].get(
+                        "coverage_id") and rs["scope"].get("service_id") == rq["scope"].get(
+                        "service_id"):
+                    rs.update(applicability="not_applicable", finding="not_applicable",
+                              adequacy="justified", reason="referral_not_required")
+
     def _obligation_view(self, q: Mapping[str, Any], work: Mapping[str, Any] | None) -> Json:
         view: Json = {"question.finding": q["finding"], "question.adequacy": q["adequacy"],
                       "question.applicability": q["applicability"],
                       "question.type": q["type"],
                       "evaluation_instant": self.req["evaluation_instant"]}
-        route = self.routes.get(q["type"])
+        route = self._route(q)
         if route is not None:
             view["route"] = route
         if work is not None:
@@ -622,6 +835,9 @@ class _Evaluation:
         return view
 
     def _obligations(self, questions: list[Json]) -> list[Json]:
+        """Obligations from the CFG-17 policy (policy.py): per required question, the
+        clinic's obligation rules give the trigger, then the governing `branch` rule decides
+        the obligation; carried-over work no question claimed is decided by `carry` rules."""
         out: list[Json] = []
         used: set[bytes] = set()
 
@@ -633,114 +849,116 @@ class _Evaluation:
         for q in questions:
             if q["requiredness"] != "required":
                 continue
-            resolved = q["adequacy"] in _RESOLVED
             work = self._work_match("verification", q["type"], q["scope"]) or \
                 self._work_match("clarification", q["type"], q["scope"])
             take(work)
-            outcome = self.criterion("obligation", q["type"], self._obligation_view(q, work),
+            trigger = self.criterion("obligation", q["type"], self._obligation_view(q, work),
                                      q["key"]) or {}
-            kind = outcome.get("outcome")
-            if resolved:
-                if kind in ("disposition", "handoff_auth"):
-                    otype = str(kind)
+            view = self._branch_view(q, work, trigger)
+            outcome, ref = self._phase("branch", q["type"], view, q["key"])
+            spec, close = outcome.get("obligation"), outcome.get("close_work")
+            if spec is not None:
+                existing = work
+                otype = str(pol.render(spec["type"], view))
+                if spec.get("adopt_existing"):
                     existing = self._work_match(otype, q["type"], q["scope"])
                     take(existing)
-                    action = "DISPOSE" if otype == "disposition" else "HANDOFF_AUTH"
-                    state = "closed" if existing and existing.get("state") == "closed" \
-                        else "ready"
-                    out.append(self._obligation(otype, q, mode="staff", state=state,
-                                                queue=str(outcome.get("queue", "clinic")),
-                                                action=action, work=existing))
-                if work is not None:
-                    out.append(self._obligation(work["type"], q, mode="staff", state="closed",
-                                                queue="verification", action="VERIFY",
-                                                work=work))
-                continue
-            if work is not None and work.get("state") == "closed":
-                out.append(self._obligation(work["type"], q, mode="staff", state="closed",
-                                            queue="verification", action="VERIFY", work=work))
-                continue
-            ob = self._open_obligation(q, work, kind, by_type)
-            if ob is not None:
+                rv = dict(view, **{"existing.state": str((existing or {}).get(
+                    "state") or pol.NONE)})
+                if spec.get("missing_reason") and q["adequacy"] == "missing":
+                    q["reason"] = spec["missing_reason"]
+                ob = self._obligation(otype, q, mode=str(spec["mode"]),
+                                      state=str(pol.render(spec["state"], rv)),
+                                      queue=str(pol.render(spec["queue"], rv)),
+                                      action=str(pol.render(spec["action"], rv)),
+                                      work=existing, rule_ref=ref)
+                if spec.get("dependency_block"):
+                    self._block_on_dependencies(q, ob, by_type)
                 out.append(ob)
+            if close is not None and work is not None:
+                out.append(self._obligation(str(pol.render(close["type"], view)), q,
+                                            mode=str(close["mode"]),
+                                            state=str(pol.render(close["state"], view)),
+                                            queue=str(pol.render(close["queue"], view)),
+                                            action=str(pol.render(close["action"], view)),
+                                            work=work, rule_ref=ref))
 
         for work in self.req.get("work", {}).get("obligations", []):
             if canonical_bytes(work) in used:
                 continue
-            state = "closed" if work.get("state") == "closed" else (
-                "waiting" if work.get("state") == "waiting" else "ready")
-            otype = work.get("type", "verification")
-            action = {"documentation": "DOCUMENT", "disposition": "DISPOSE",
-                      "handoff_auth": "HANDOFF_AUTH"}.get(otype, "VERIFY")
-            queue = {"documentation": "chart", "disposition": "clinic",
-                     "handoff_auth": "authorization"}.get(otype, "verification")
-            out.append(self._obligation(otype, None, mode="staff", state=state, queue=queue,
-                                        action=action, work=work, scope=work.get("scope", {}),
-                                        qtype=work.get("question_type")))
+            qkey = next((x["key"] for x in questions
+                         if x["type"] == work.get("question_type")
+                         and x["scope"] == work.get("scope", {})), None)
+            view = {"work.type": self._text(work.get("type")),
+                    "work.state": self._text(work.get("state")),
+                    "evaluation_instant": self.req["evaluation_instant"]}
+            qtype = self._text(work.get("question_type"))
+            outcome, ref = self._phase("carry", qtype, view, qkey, record=False)
+            spec = cast(Mapping[str, Any], outcome.get("obligation")
+                        or pol.FAIL_CLOSED["obligation"])
+            ob = self._obligation(str(pol.render(spec["type"], view)), None,
+                                  mode=str(spec["mode"]),
+                                  state=str(pol.render(spec["state"], view)),
+                                  queue=str(pol.render(spec["queue"], view)),
+                                  action=str(pol.render(spec["action"], view)),
+                                  work=work, scope=work.get("scope", {}),
+                                  qtype=work.get("question_type"), rule_ref=ref)
+            # Trace the carry decision under the obligation it decided (no question may
+            # exist for carried work, so the question key alone cannot identify it).
+            self._phase("carry", qtype, view, qkey, subject=ob["key"])
+            out.append(ob)
         unique: dict[str, Json] = {}
         for ob in out:
             unique.setdefault(ob["key"], ob)
         return [unique[k] for k in sorted(unique)]
 
-    def _open_obligation(self, q: Json, work: Mapping[str, Any] | None, kind: Any,
-                         by_type: Mapping[str, Json]) -> Json | None:
-        qtype = q["type"]
-        if qtype in _META_TYPES:
-            if qtype == "policy" and kind != "clarification":
-                return None
-            action = {"priority": "CLARIFY_PRIORITY"}.get(qtype, "CLARIFY_CATEGORY")
-            return self._obligation("clarification", q, mode="staff", state="ready",
-                                    queue="verification", action=action, work=work)
-        if q["finding"] == "conditional" and q["reason"].endswith("_unknown"):
-            dim = q["reason"][: -len("_unknown")].upper()
-            return self._obligation("clarification", q, mode="staff", state="ready",
-                                    queue="verification", action=f"CLARIFY_{dim}", work=work)
-        missing = q["adequacy"] == "missing"
-        if kind == "review_due":
-            if missing:
-                q["reason"] = "review_due"
-            ob = self._obligation("verification", q, mode="staff", state="ready",
-                                  queue="verification", action="REVIEW_REPLY", work=work)
-        elif work is not None and work.get("contact") == "awaiting_reply":
-            if missing:
-                q["reason"] = "awaiting_reply"
-            ob = self._obligation("verification", q, mode="staff", state="waiting",
-                                  queue="verification", action="WAIT_REPLY", work=work)
-        elif work is not None and work.get("recovery") == "pending":
-            if missing:
-                q["reason"] = "recovery_pending"
-            ob = self._obligation("verification", q, mode="system", state="waiting",
-                                  queue="system", action="WAIT_AUTO", work=work)
-        elif work is not None and work.get("recovery") == "exhausted":
-            if missing:
-                q["reason"] = "recovery_exhausted"
-            ob = self._obligation("verification", q, mode="staff", state="ready",
-                                  queue="verification", action="VERIFY", work=work)
-        elif q["adequacy"] == "conflicting":
-            ob = self._obligation("verification", q, mode="staff", state="ready",
-                                  queue="verification", action="RESOLVE_CONFLICT", work=work)
-        elif kind == "unresolved":
-            ob = self._obligation("verification", q, mode="staff", state="blocked",
-                                  queue="verification", action="VERIFY", work=work)
-        elif kind is None and self.routes.get(qtype) == "automatic_available":
-            ob = self._obligation("verification", q, mode="system", state="ready",
-                                  queue="system", action=f"CHECK_{qtype}", work=work)
-        else:
-            ob = self._obligation("verification", q, mode="staff", state="ready",
-                                  queue="verification", action="VERIFY", work=work)
+    @staticmethod
+    def _text(value: Any) -> str:
+        return value if isinstance(value, str) and value else pol.NONE
+
+    def _branch_view(self, q: Mapping[str, Any], work: Mapping[str, Any] | None,
+                     trigger: Mapping[str, Any]) -> Json:
+        """The complete policy view for one question (every path present: an absent value
+        is the explicit "none", never Unknown)."""
+        reason = q.get("reason") or ""
+        dimension = reason[: -len("_unknown")].upper() if (
+            q["finding"] == "conditional" and isinstance(reason, str)
+            and reason.endswith("_unknown")) else pol.NONE
+        route = self._route(q)
+        queue = trigger.get("queue")
+        w = work or {}
+        return {"question.type": q["type"], "question.finding": q["finding"],
+                "question.adequacy": q["adequacy"],
+                "question.applicability": q["applicability"],
+                "question.resolved": q["adequacy"] in _RESOLVED,
+                "question.unknown_dimension": dimension,
+                "obligation.kind": self._text(trigger.get("outcome")),
+                "trigger.queue": str(queue) if queue is not None else pol.NONE,
+                "route": self._text(route),
+                "work.present": work is not None,
+                "work.type": self._text(w.get("type")),
+                "work.state": self._text(w.get("state")),
+                "work.contact": self._text(w.get("contact")),
+                "work.recovery": self._text(w.get("recovery")),
+                "evaluation_instant": self.req["evaluation_instant"]}
+
+    def _block_on_dependencies(self, q: Mapping[str, Any], ob: Json,
+                               by_type: Mapping[str, Json]) -> None:
         for dep_type in q["_depends_on"]:
             dep = by_type.get(dep_type)
             if dep is not None and dep["requiredness"] == "required" and \
                     dep["adequacy"] not in _RESOLVED and ob["state"] != "waiting":
                 ob["state"] = "blocked"
                 ob["_dependency_blocked"] = True
-        return ob
 
     # ------------------------------------------------------------------ actions
 
     def _actions(self, obligations: list[Json]) -> list[Json]:
         outcome = self.criterion("action_priority", "*", {"obligation.type": "any"}, None)
         order = list((outcome or {}).get("order", []))
+        ranking, _ = self._phase("rank", None, {"obligation.type": "any"}, None)
+        prominent = [(p["mode"], p["state"]) for p in ranking.get("prominent", [])]
+        tie_break = list(ranking.get("tie_break", []))
         actions: list[Json] = []
         for ob in obligations:
             if ob["state"] == "closed":
@@ -758,12 +976,13 @@ class _Evaluation:
                             "queue": ob["queue"], "due": ob["due"], "review": ob["review"],
                             "obligation_key": ob["key"]})
 
-        def rank(a: Json) -> tuple[int, int, int, str, str, str]:
-            prominent = 0 if (a["mode"] == "staff" and a["state"] == "ready") else 1
+        def rank(a: Json) -> tuple[Any, ...]:
             index = order.index(a["code"]) if a["code"] in order else len(order)
-            due = a["due"]
-            return (prominent, index, 0 if due else 1, due or "", a["obligation_key"],
-                    a["code"])
+            keys: dict[str, Any] = {"due_present": 0 if a["due"] else 1,
+                                    "due": a["due"] or "",
+                                    "obligation_key": a["obligation_key"], "code": a["code"]}
+            return (0 if (a["mode"], a["state"]) in prominent else 1, index,
+                    *(keys[k] for k in tie_break))
 
         actions.sort(key=rank)
         return actions
