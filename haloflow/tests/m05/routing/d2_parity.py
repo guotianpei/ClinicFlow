@@ -46,7 +46,8 @@ def branch_choices(result: Mapping[str, Any], original_rule_ids: set[str]) -> di
 
 def rule_ref_problems(result: Mapping[str, Any], bundle: Mapping[str, Any]) -> list[str]:
     """Every obligation's rule_ref names an `obligation` rule of the governing bundle that
-    applies to its question type and fired (true/unknown) for its question."""
+    applies to its question type, fired (true/unknown) for its question and governs it among
+    the fired rules of its own policy phase."""
     rules = {(r["rule_id"], r["version"]): r for r in bundle["rules"]}
     criteria = result.get("trace", {}).get("criteria", [])
     keys = {(q["type"], repr(sorted(q["scope"].items()))): q["key"]
@@ -69,18 +70,28 @@ def rule_ref_problems(result: Mapping[str, Any], bundle: Mapping[str, Any]) -> l
             problems.append(f"{ob['key']}: {ref} does not apply to {qtype}")
             continue
         qkey = keys.get((qtype, repr(sorted(ob.get("scope", {}).items()))))
+        # A carried-over work item is traced under the obligation it decided (`subject`).
+        def same(c: Mapping[str, Any], carry: bool = rule.get("phase") == "carry",
+                 ob_key: Any = ob["key"], qkey: Any = qkey) -> bool:
+            if carry:
+                return bool(c.get("subject") == ob_key)
+            return bool(c["question_key"] == qkey and "subject" not in c)
+
         fired = [c for c in criteria if c["rule_id"] == ref[0]
                  and c["rule_version"] == ref[1] and c["criterion"] == "obligation"
-                 and c["branch"] in ("true", "unknown") and c["question_key"] == qkey]
+                 and c["branch"] in ("true", "unknown") and same(c)]
         if not fired:
             problems.append(f"{ob['key']}: {ref} did not fire for question {qkey}")
             continue
         # Governing = the fired obligation rule of highest precedence (lowest priority) for
-        # this question; a fired but outranked rule is the wrong reference (green M9).
+        # this question within the same policy phase (CFG-17 `phase`; the clinic's trigger
+        # rules carry none); a fired but outranked rule is the wrong reference (green M9).
         fired_all = [rules[(c["rule_id"], c["rule_version"])] for c in criteria
-                     if c["criterion"] == "obligation" and c["question_key"] == qkey
+                     if c["criterion"] == "obligation" and same(c)
                      and c["branch"] in ("true", "unknown")
-                     and (c["rule_id"], c["rule_version"]) in rules]
+                     and (c["rule_id"], c["rule_version"]) in rules
+                     and rules[(c["rule_id"], c["rule_version"])].get("phase")
+                     == rule.get("phase")]
         if rule["priority"] != min(r["priority"] for r in fired_all):
             problems.append(f"{ob['key']}: {ref} fired but does not govern question {qkey}")
     return problems

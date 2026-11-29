@@ -171,10 +171,10 @@ def test_r10_documented_but_not_ready() -> None:
 
 
 @pytest.mark.parametrize("label,entry,named", [
-    ("omitted", {"scope_validated": "VAL-1", "clinic_entitlement": True,
+    ("omitted", {"scope_validated": True, "clinic_entitlement": True,
                  "runtime_health": "healthy"}, "clinic_enablement"),
     ("unknown", s.ready(runtime_health="unknown"), "runtime_health"),
-    ("health-omitted", {"scope_validated": "VAL-1", "clinic_entitlement": True,
+    ("health-omitted", {"scope_validated": True, "clinic_entitlement": True,
                         "clinic_enablement": True}, "runtime_health"),
 ])
 def test_r11_readiness_fails_closed(label: str, entry: dict[str, Any], named: str) -> None:
@@ -186,6 +186,33 @@ def test_r11_readiness_fails_closed(label: str, entry: dict[str, Any], named: st
                   permissions=["CHECK_N"])
     assert d["q-N"]["availability"] != "automatic_available"
     assert named in d["q-N"]["missing_readiness"]
+
+
+@pytest.mark.parametrize("value", ["unknown", "VAL-1", "true", "yes", 1, [True],
+                                   {"ref": "VAL-1"}, False, None, "<omitted>"])
+def test_r11b_scope_validated_requires_literal_true(value: Any) -> None:
+    """Codex 2026-11-29: only literal True satisfies scope_validated. Every other value,
+    including a nonempty unknown string, fails closed by name with all other inputs ready."""
+    pkg = s.routing()
+    readiness = s.ready_all("SIM.portal_a.v1")
+    entry = s.ready()
+    if value == "<omitted>":
+        del entry["scope_validated"]
+    else:
+        entry["scope_validated"] = value
+    readiness["SIM.network.v1"] = entry
+    d = s.resolve(pkg, [s.instance("q-N", "N")], s.config_base(), readiness=readiness)
+    assert d["q-N"]["availability"] != "automatic_available"
+    assert d["q-N"]["operation_ref"] != "SIM.network.v1"
+    assert "scope_validated" in d["q-N"]["missing_readiness"]
+
+
+def test_r11b_control_literal_true_is_ready() -> None:
+    pkg = s.routing()
+    readiness = s.ready_all("SIM.portal_a.v1")
+    readiness["SIM.network.v1"] = s.ready(scope_validated=True)
+    d = s.resolve(pkg, [s.instance("q-N", "N")], s.config_base(), readiness=readiness)
+    s.assert_route(d["q-N"], "automatic_available", "SIM.network.v1", missing_readiness=[])
 
 
 def _primary_down() -> dict[str, Any]:

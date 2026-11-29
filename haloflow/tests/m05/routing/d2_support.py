@@ -204,7 +204,8 @@ PERMISSIONS = ["CHECK_M", "CHECK_B", "CHECK_N", "CHECK_A", "PORTAL"]
 
 
 def ready(**over: Any) -> dict[str, Any]:
-    entry: dict[str, Any] = {"scope_validated": "VAL-1", "clinic_entitlement": True,
+    entry: dict[str, Any] = {"scope_validated": True, "scope_validation_ref": "VAL-1",
+                             "clinic_entitlement": True,
                              "clinic_enablement": True, "runtime_health": "healthy"}
     entry.update(over)
     return entry

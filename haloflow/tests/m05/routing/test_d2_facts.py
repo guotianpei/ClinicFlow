@@ -367,3 +367,175 @@ def test_o04_missing_key_fails_closed() -> None:
     r = s.evaluate(req)
     assert s1.question(r, "B")["route"]["availability"] == "none"
     assert "CHECK_B" not in s1.codes(r)
+
+
+# ---------------------------------------------------------------- CFG-17 bundle ownership
+# Codex 2026-11-29 (D2 REVISE): obligation conditions, outputs and action ranking are rules
+# in the bundle; a bundle-only change must show in preview as obligation, ranking and trace.
+
+def _br(rule_id: str, priority: int, when: dict[str, Any], obligation: dict[str, Any] | None,
+        *, types: tuple[str, ...] = ("*",), version: int = 1) -> dict[str, Any]:
+    out = {"branch": rule_id.lower(), "obligation": obligation, "close_work": None}
+    return {"rule_id": rule_id, "version": version, "criterion": "obligation",
+            "phase": "branch", "question_types": list(types), "priority": priority,
+            "depends_on": [], "when": when, "then": out, "unknown": copy.deepcopy(out)}
+
+
+def _ob(action: str, *, mode: str = "staff", queue: str = "verification") -> dict[str, Any]:
+    return {"type": "verification", "mode": mode, "state": "ready", "queue": queue,
+            "action": action, "adopt_existing": False, "dependency_block": True}
+
+
+KIND_NONE = s1.expr("eq", left=s1.field("obligation.kind"), right=s1.lit("none"))
+N_STAFF = _br("OBL-BR-N-STAFF", 1_000_555, KIND_NONE, _ob("VERIFY"), types=("N",))
+
+
+def _rule(bundle: dict[str, Any], rule_id: str) -> dict[str, Any]:
+    return next(r for r in bundle["rules"] if r["rule_id"] == rule_id)
+
+
+def _policy_preview(policy: dict[str, Any]) -> dict[str, Any]:
+    rpkg, apkg = s.routing(), s.assessment()
+    import test_d2_publication as p
+    fx = s.v2_request(apkg, need("B"), need("N"))
+    d = {"revision": "r2", "base": "r1", "config": s.config_base(), "policy": policy}
+    _, rec = p.call(rpkg, "preview", p.state0(rpkg), d, p.DEPS, p.env(), [fx],
+                    actor=p.ACTOR, reason="policy", at=p.T0)
+    return cast(dict[str, Any], rec["appointments"][0])
+
+
+def _moved(*mutations: s1.Mutation) -> dict[str, Any]:
+    apkg = s.assessment()
+    req = s.v2_request(apkg, need("B"), need("N"), *mutations)
+    return cast(dict[str, Any], apkg.with_obligation_policy(req["snapshots"]["policy"]))
+
+
+def test_o05_policy_reference_rules_are_in_the_bundle() -> None:
+    """Every obligation condition and output and the ranking live in bundle rules: the
+    moved bundle carries the branch, carry and rank phases, each a validated rule."""
+    apkg = s.assessment()
+    bundle = _moved()
+    phases = {r.get("phase") for r in bundle["rules"]}
+    assert {"branch", "carry", "rank"} <= phases
+    apkg.validate_bundle(bundle)
+    again = apkg.with_obligation_policy(bundle)
+    assert again == bundle   # idempotent: a bundle's own rules are kept, never replaced
+    edited = copy.deepcopy(bundle)
+    _rule(edited, "OBL-BR-AUTOMATIC")["version"] = 2
+    assert _rule(apkg.with_obligation_policy(edited), "OBL-BR-AUTOMATIC")["version"] == 2
+
+
+def test_o05_bundle_only_change_shows_obligation_ranking_and_trace_in_preview() -> None:
+    base = _policy_preview(_moved())
+    assert base["changes"]["actions"]["before"] == ["CHECK_B", "CHECK_N"]
+    assert base["changes"]["obligations"] == []
+
+    draft = _moved()
+    draft["rules"].append(copy.deepcopy(N_STAFF))
+    a = _policy_preview(draft)
+    # obligation: N becomes a staff verification decided by the new rule
+    assert [c["change"] for c in a["changes"]["obligations"]] == ["changed"]
+    assert a["changes"]["actions"] == {"before": ["CHECK_B", "CHECK_N"],
+                                       "after": ["VERIFY", "CHECK_B"]}
+    refs = sorted(tuple(t["rule_ref"]) for t in a["trace"] if "rule_ref" in t)
+    assert refs == [("OBL-BR-AUTOMATIC", 1), ("OBL-BR-N-STAFF", 1)]
+
+    # ranking only: the rank rule (prominence) is edited, obligations stay as above
+    ranked = copy.deepcopy(draft)
+    rank = _rule(ranked, "ACT-RANK")
+    rank["version"] = 2
+    rank["then"] = dict(rank["then"], prominent=[{"mode": "system", "state": "ready"}])
+    b = _policy_preview(ranked)
+    assert b["changes"]["obligations"] == a["changes"]["obligations"]
+    assert b["changes"]["actions"]["after"] == ["CHECK_B", "VERIFY"]
+
+
+def test_o06_removing_a_reference_rule_changes_the_decision() -> None:
+    """No hidden evaluator branch: without OBL-BR-AUTOMATIC, an automatic route no longer
+    yields a system check; the next governing rule (staff verification) decides."""
+    pkg = s.assessment()
+    req = s.with_routes(s.v2_request(pkg, need("B")))
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    req["snapshots"]["policy"] = bundle
+    r = s.evaluate(req)
+    b_ob = next(o for o in r["obligations"] if o["question_type"] == "B")
+    assert (b_ob["mode"], b_ob["rule_ref"]) == ("system", ["OBL-BR-AUTOMATIC", 1])
+    assert "CHECK_B" in s1.codes(r)
+
+    trimmed = copy.deepcopy(bundle)
+    trimmed["rules"] = [x for x in trimmed["rules"] if x["rule_id"] != "OBL-BR-AUTOMATIC"]
+    req["snapshots"]["policy"] = trimmed
+    r = s.evaluate(req)
+    b_ob = next(o for o in r["obligations"] if o["question_type"] == "B")
+    assert (b_ob["mode"], b_ob["rule_ref"]) == ("staff", ["OBL-BR-STAFF-VERIFY", 1])
+    assert "CHECK_B" not in s1.codes(r)
+    assert par.rule_ref_problems(r, trimmed) == []
+
+
+def test_o07_equal_priority_branch_conflict_fails_closed() -> None:
+    pkg = s.assessment()
+    req = s.with_routes(s.v2_request(pkg, need("B")))
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    clash = _br("OBL-BR-CLASH", _rule(bundle, "OBL-BR-AUTOMATIC")["priority"], KIND_NONE,
+                _ob("REVIEW_REPLY"), types=("B",))
+    bundle["rules"].append(clash)
+    req["snapshots"]["policy"] = bundle
+    r = s.evaluate(req)
+    assert r["configuration_exception"] == {"criterion": "obligation",
+                                            "rule_ids": ["OBL-BR-AUTOMATIC", "OBL-BR-CLASH"]}
+    b_ob = next(o for o in r["obligations"] if o["question_type"] == "B")
+    assert b_ob["mode"] == "staff" and "rule_ref" not in b_ob
+    assert "CHECK_B" not in s1.codes(r)
+
+
+@pytest.mark.parametrize("label,edit", [
+    ("placeholder", lambda t: t["obligation"].update(action="CHECK_{context.member}")),
+    ("mode", lambda t: t["obligation"].update(mode="robot")),
+    ("state", lambda t: t["obligation"].update(state="sent")),
+    ("extra-field", lambda t: t["obligation"].update(url="https://x")),
+    ("missing-field", lambda t: t["obligation"].pop("queue")),
+    ("branch-name", lambda t: t.update(branch="")),
+])
+def test_o08_invalid_policy_output_is_rejected(label: str, edit: Any) -> None:
+    pkg = s.assessment()
+    req = s.with_routes(s.v2_request(pkg, need("B")))
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    edit(_rule(bundle, "OBL-BR-AUTOMATIC")["then"])
+    req["snapshots"]["policy"] = bundle
+    r = s.evaluate(req)
+    assert r["status"] == "rejected"
+    assert r["rejection"] == {"code": "invalid_policy_output"}
+
+
+def test_o08_invalid_rank_output_is_rejected() -> None:
+    pkg = s.assessment()
+    req = s.with_routes(s.v2_request(pkg, need("B")))
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    _rule(bundle, "ACT-RANK")["then"]["tie_break"] = ["random"]
+    req["snapshots"]["policy"] = bundle
+    assert s.evaluate(req)["rejection"] == {"code": "invalid_policy_output"}
+
+
+def test_o09_output_placeholder_defaults() -> None:
+    """`{trigger.queue|clinic}` and `{work.type|verification}` fall back to their declared
+    defaults when the trigger names no queue or the carried work names no type."""
+    pkg = s.assessment()
+
+    def disposition(req: dict[str, Any]) -> None:
+        req["snapshots"]["policy"]["rules"].append(s1.rule(
+            "OBL-DISPOSE-M", "obligation", s1.lit(True), {"outcome": "disposition"},
+            {"outcome": "disposition"}, types=("M",), priority=5))
+        req.setdefault("work", {}).setdefault("obligations", []).append(
+            {"question_type": "X", "scope": {"coverage_id": "V9"}, "state": "open"})
+
+    req = s.with_routes(s.v2_request(pkg, disposition))
+    bundle = pkg.with_obligation_policy(req["snapshots"]["policy"])
+    req["snapshots"]["policy"] = bundle
+    r = s.evaluate(req)
+    assert s1.question(r, "M")["adequacy"] in ("adequate", "justified")
+    disp = next(o for o in r["obligations"] if o["type"] == "disposition")
+    assert (disp["queue"], disp["rule_ref"]) == ("clinic", ["OBL-BR-RESOLVED-DISPOSITION", 1])
+    carried = next(o for o in r["obligations"] if o["question_type"] == "X")
+    assert (carried["type"], carried["queue"], carried["rule_ref"]) == (
+        "verification", "verification", ["OBL-CARRY-OTHER", 1])
+    assert par.rule_ref_problems(r, bundle) == []
