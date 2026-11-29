@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from .bundle import BundleRejected, validate_bundle
 from .canonical import CanonicalError, canonical_bytes, digest, parse_json
-from .evaluator import EVALUATOR_VERSION, evaluate
+from .evaluator import EVALUATOR_VERSION, evaluate, question_instances
 from .expressions import LIMITS, UNKNOWN, eval_expr
+from .policy import with_obligation_policy
 from .replay import ReplayError, replay
 from .zones import ZoneData
 
@@ -27,6 +28,8 @@ __all__ = [
     "eval_expr",
     "evaluate",
     "parse_json",
+    "question_instances",
     "replay",
     "validate_bundle",
+    "with_obligation_policy",
 ]

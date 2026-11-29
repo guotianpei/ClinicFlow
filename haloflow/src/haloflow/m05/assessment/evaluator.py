@@ -22,8 +22,12 @@ EVALUATOR_VERSION: Final = "d1.1"
 ZERO_EFFECTS: Final = {"sends": 0, "db_writes": 0, "staff_mutations": 0, "ehr_writes": 0}
 
 _INSTANT: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
-_COVERAGE_TYPES: Final = frozenset({"M", "B", "A", "N", "deductible", "utilization"})
-_SERVICE_TYPES: Final = frozenset({"B", "A", "deductible", "utilization"})
+_FACT_TYPES: Final = frozenset({"AS", "AP", "RQ", "RS", "H"})   # D2 QUE-04/05 (packet §4)
+_COVERAGE_TYPES: Final = frozenset({"M", "B", "A", "N", "deductible", "utilization"}) \
+    | _FACT_TYPES
+_SERVICE_TYPES: Final = frozenset({"B", "A", "deductible", "utilization"}) | _FACT_TYPES
+SCHEMA_V2: Final = "d1.request.v2"
+DEFAULT_OBLIGATION_RULE: Final = "OBL-DEFAULT"
 _META_TYPES: Final = frozenset({"category", "priority", "policy"})
 _ABSENT_REASON: Final = {"N": "participation_absent"}
 _STATUS_ACTIONS: Final = frozenset({"WAIT_AUTO", "WAIT_REPLY"})
@@ -75,6 +79,22 @@ def evaluate(request: Mapping[str, Any], *, zones: ZoneData) -> Json:
         return _rejected(exc.code, req)
 
 
+def question_instances(request: Mapping[str, Any]) -> list[Json]:
+    """The evaluator's question expansion with its keys (D2 architecture v2 §4a): exactly the
+    questions `evaluate` produces, in its order, each with a `route_scope` for routing."""
+    req = normalize(request)
+    ev = _Evaluation(req, None)  # type: ignore[arg-type]  # expansion reads no zone data
+    ev.coverages = {c["coverage_id"]: c for c in req["context"].get("coverages", [])}
+    applicability = ev._applicability()
+    questions, matched = ev._expand()
+    if not matched:
+        applicability = "unresolved"
+    if applicability == "unresolved" or not questions:
+        questions.append(ev._policy_question(applicability))
+    return [{"key": q["key"], "type": q["type"], "scope": q["scope"],
+             "route_scope": ev._route_scope(q)} for q in questions]
+
+
 class _Evaluation:
     def __init__(self, req: Json, zones: ZoneData) -> None:
         self.req = req
@@ -82,6 +102,8 @@ class _Evaluation:
         self.criteria: list[Json] = []
         self.conflicts: list[Json] = []
         self.bindings: list[Json] = []
+        self.winner: list[Any] | None = None
+        self._current_ref: list[Any] | None = None
 
     # ------------------------------------------------------------------ rules
 
@@ -97,7 +119,9 @@ class _Evaluation:
                  if r["criterion"] == criterion
                  and ("*" in r["question_types"] or qtype in r["question_types"])]
         rules.sort(key=lambda r: (r["priority"], r["rule_id"]))
+        self.winner = None
         matched: list[tuple[int, str, Json]] = []
+        versions: dict[str, int] = {}
         for rule in rules:
             truth = eval_expr(rule["when"], view)
             if truth is UNKNOWN:
@@ -115,6 +139,7 @@ class _Evaluation:
             })
             if outcome is not None:
                 matched.append((rule["priority"], rule["rule_id"], outcome))
+                versions[rule["rule_id"]] = rule["version"]
         if not matched:
             return None
         top = min(p for p, _, _ in matched)
@@ -124,6 +149,7 @@ class _Evaluation:
             self.conflicts.append({"criterion": criterion,
                                    "rule_ids": sorted(rid for rid, _ in winners)})
             return None
+        self.winner = [winners[0][0], versions[winners[0][0]]]
         return winners[0][1]
 
     # ------------------------------------------------------------------ run
@@ -153,8 +179,13 @@ class _Evaluation:
             raise _Reject("zone_unavailable") from exc
 
         self.coverages = {c["coverage_id"]: c for c in ctx.get("coverages", [])}
-        self.routes: Mapping[str, Any] = snapshots.get("routes", {})
+        self.v2 = req.get("schema") == SCHEMA_V2
+        self.routes: Mapping[str, Any] = {} if self.v2 else snapshots.get("routes", {})
+        self.route_map: Mapping[str, Any] | None = snapshots.get("route_decisions") \
+            if self.v2 else None
         self.permissions = set(snapshots.get("permissions", []))
+        self.moved_policy = any(r.get("rule_id") == DEFAULT_OBLIGATION_RULE
+                                for r in snapshots["policy"]["rules"])
 
         applicability = self._applicability()
         questions, templates_matched = self._expand()
@@ -165,6 +196,11 @@ class _Evaluation:
         for q in questions:
             if q["type"] not in _META_TYPES:
                 self._assess(q, questions)
+        self._referral_applicability(questions)
+        if self.v2:
+            for q in questions:
+                if q["type"] not in _META_TYPES:
+                    q["route"] = self._route_view(q)
         self._dependencies(questions)
         obligations = self._obligations(questions)
         exception = self.conflicts[0] if self.conflicts else None
@@ -214,6 +250,9 @@ class _Evaluation:
                 "suppressed": self._suppressed(),
                 "bindings": self.bindings,
                 "criteria": self.criteria,
+                **({"policy_bundle": {"digest": bundle_digest,
+                                      "version": snapshots["policy"].get("version")}}
+                   if self.moved_policy else {}),
             },
             "replay_record": {"request": req, "input_digest": input_digest,
                               "bundle_digest": bundle_digest, "tzdata": tz},
@@ -392,6 +431,8 @@ class _Evaluation:
         rejected: list[Json] = []
         for ev in sorted(candidates, key=lambda e: (e["evidence_id"], e.get("version", 0))):
             reason = self._mismatch(ev, q)
+            if reason is None and q["type"] == "N" and ev["value"].get("kind") == "tier_amount":
+                reason = "tier_not_participation"   # a benefit-tier fact (QUE-06, AT-45)
             if reason is None:
                 outcome = self.criterion("acceptance", q["type"], self._evidence_view(ev, q),
                                          q["key"])
@@ -408,6 +449,10 @@ class _Evaluation:
                                key=lambda e: (e["evidence_id"], e["reason"]))
 
         if not accepted:
+            if all(r["reason"] == "tier_not_participation" for r in rejected):
+                q.update(finding="unknown", adequacy="missing",
+                         reason=_ABSENT_REASON.get(q["type"], "answer_absent"))
+                return
             q.update(finding="unknown", adequacy="insufficient", reason=rejected[0]["reason"])
             return
 
@@ -457,6 +502,18 @@ class _Evaluation:
         q.update(finding=finding, adequacy=adequacy, reason=reason)
         if "amount" in ev:
             q["amount"] = ev["amount"]
+        value = ev["value"]
+        if finding == "mismatch":
+            q["accepted"] = []
+            q["rejected"] = sorted(q["rejected"] + [{"evidence_id": ev["evidence_id"],
+                                                     "reason": reason}],
+                                   key=lambda e: (e["evidence_id"], e["reason"]))
+        if value.get("kind") == "history":
+            q["history"] = {"period": value.get("period"),
+                            "limitations": list(value.get("limitations", []))}
+        if value.get("kind") == "calculation":
+            q["calculation"] = {"formula": value.get("formula"), "inputs": value.get("inputs"),
+                                "qualifications": list(value.get("qualifications", []))}
 
     def _service(self, service_id: Any) -> Json | None:
         for service in self.req["context"].get("services", []):
@@ -527,6 +584,12 @@ class _Evaluation:
         value = ev["value"]
         kind = value["kind"]
         ctx = self.req["context"]
+        qtype = q["type"]
+        if qtype in _FACT_TYPES or kind in ("history", "calculation", "tier_amount"):
+            return self._classify_fact(ev, q)
+        if kind == "covered" and qtype == "B" and ev.get("granularity") == "category" and \
+                self._procedure_code(q["scope"].get("service_id")) is not None:
+            return "covered", "insufficient", "scope_too_broad"
         if kind == "active":
             return "active", "adequate", "current_member"
         if kind == "inactive":
@@ -557,6 +620,68 @@ class _Evaluation:
             return "unavailable", "insufficient", f"attempt_{value.get('cause', 'failure')}"
         if kind == "generic_membership":
             return "unknown", "missing", "generic_return"
+        return "unknown", "missing", "answer_absent"
+
+    def _procedure_code(self, service_id: Any) -> str | None:
+        service = self._service(service_id) or {}
+        codes = [c.get("code") for c in service.get("codes", [])
+                 if isinstance(c, Mapping) and c.get("confirmed") is True]
+        return str(codes[0]) if len(codes) == 1 else None
+
+    def _classify_fact(self, ev: Mapping[str, Any], q: Mapping[str, Any]
+                       ) -> tuple[str, str, str]:
+        """QUE-04-06 fact semantics (D2 test packet v1r1 §4)."""
+        value = ev["value"]
+        kind = value["kind"]
+        qtype = q["type"]
+        ctx = self.req["context"]
+        if kind == "calculation":
+            return "calculated", "insufficient", "derived_value"
+        if qtype == "AS":
+            return {"on_file": ("on_file", "adequate", "authorization_on_file"),
+                    "submitted": ("submitted", "insufficient", "submitted_awaiting_decision"),
+                    "pending_decision": ("pending_decision", "insufficient",
+                                         "decision_pending"),
+                    }.get(kind, ("unknown", "missing", "answer_absent"))
+        if qtype == "AP":
+            if kind != "approved":
+                return "unknown", "missing", "answer_absent"
+            binding = value.get("binding") or {}
+            service = self._service(q["scope"].get("service_id")) or {}
+            checks = (("service", binding.get("service") == q["scope"].get("service_id")),
+                      ("provider", binding.get("provider") == ctx.get("provider")),
+                      ("site", binding.get("site") == ctx.get("site")),
+                      ("dates", str(binding.get("from", "")) <= str(ctx.get("service_date"))
+                       <= str(binding.get("to", ""))))
+            for dim, ok in checks:
+                if not ok:
+                    return "mismatch", "insufficient", f"approval_{dim}_mismatch"
+            required = service.get("units_required")
+            if not isinstance(required, int) or isinstance(required, bool):
+                return "unknown", "insufficient", "units_required_unknown"
+            remaining = int(binding.get("units_total", 0)) - int(binding.get("units_used", 0))
+            if remaining < required:
+                return "mismatch", "insufficient", "approval_units_insufficient"
+            return "approved", "adequate", "approval_applies"
+        if qtype == "RQ":
+            return {"required": ("required", "adequate", "referral_required"),
+                    "not_required": ("not_required", "adequate", "referral_not_required"),
+                    }.get(kind, ("unknown", "missing", "answer_absent"))
+        if qtype == "RS":
+            if kind != "on_file":
+                return "unknown", "missing", "answer_absent"
+            binding = value.get("binding") or {}
+            if binding.get("provider") not in (None, ctx.get("provider")):
+                return "mismatch", "insufficient", "referral_provider_mismatch"
+            return "on_file", "adequate", "referral_on_file"
+        if qtype == "H" and kind == "history":
+            coverage = self.coverages.get(q["scope"].get("coverage_id", ""), {})
+            if value.get("source") == "ffs_claims" and str(coverage.get("product", "")
+                                                           ).startswith("MA"):
+                return "unknown", "insufficient", "history_source_out_of_scope"
+            if q["scope"].get("service_id") not in value.get("services", []):
+                return "unknown", "insufficient", "history_absent_not_proof"
+            return "listed", "adequate", "history_lists_service"
         return "unknown", "missing", "answer_absent"
 
     def _dependencies(self, questions: list[Json]) -> None:
@@ -600,6 +725,8 @@ class _Evaluation:
                       "appointment_id": ctx["appointment_id"], "type": otype,
                       "question_type": otype_q, "scope": oscope})
         ob: Json = {"key": key, "type": otype, "question_type": otype_q, "scope": oscope,
+                    **({"rule_ref": self._current_ref}
+                       if self.moved_policy and self._current_ref else {}),
                     "state": state, "mode": mode, "queue": queue,
                     "due": (work or {}).get("due"), "review": (work or {}).get("review"),
                     "_action": action, "_question": q["key"] if q is not None else None}
@@ -607,12 +734,97 @@ class _Evaluation:
             ob["basis"] = "disposition" if self._closed_by_disposition(oscope) else "completed"
         return ob
 
+    # ------------------------------------------------------------------ D2 routes / policy
+
+    def _route(self, q: Mapping[str, Any]) -> Any:
+        """Route availability for one question: per type (schema v1) or per question
+        instance from `route_decisions` (schema v2; a missing map or key fails closed)."""
+        if not self.v2:
+            return self.routes.get(q["type"])
+        if self.route_map is None:
+            return "none"
+        decision = self.route_map.get(q["key"])
+        return "none" if not isinstance(decision, Mapping) else decision.get(
+            "availability", "none")
+
+    def _route_view(self, q: Mapping[str, Any]) -> Json:
+        if self.route_map is None:
+            return {"availability": "none", "operation_ref": None,
+                    "reason": "route_map_missing"}
+        decision = self.route_map.get(q["key"])
+        if not isinstance(decision, Mapping):
+            return {"availability": "none", "operation_ref": None, "reason": "route_missing"}
+        trace = decision.get("trace") or []
+        reason = trace[-1].get("reason") if trace and isinstance(trace[-1], Mapping) else None
+        return {"availability": decision.get("availability", "none"),
+                "operation_ref": decision.get("operation_ref"),
+                "reason": reason or "resolved"}
+
+    def _route_scope(self, q: Mapping[str, Any]) -> Json | None:
+        if q["type"] in _META_TYPES:
+            return None
+        ctx = self.req["context"]
+        scope = q["scope"]
+        coverage = self.coverages.get(scope.get("coverage_id", ""), {})
+        service = self._service(scope.get("service_id"))
+        if service is None:
+            confirmed = [s for s in ctx.get("services", []) if s.get("confirmed") is True]
+            category = confirmed[0].get("category") if confirmed else ctx.get(
+                "booked_category")
+            code = None
+        else:
+            category = service.get("category")
+            code = self._procedure_code(scope.get("service_id"))
+        if q["type"] == "M":
+            granularity = "coverage"
+        else:
+            granularity = "procedure" if code is not None else "category"
+        delegates = coverage.get("delegates") or {}
+        return {"tenant": ctx.get("tenant"), "environment": ctx.get("environment"),
+                "payer": coverage.get("payer"), "product": coverage.get("product"),
+                "category": category, "procedure_code": code, "granularity": granularity,
+                "delegate": delegates.get(code) if code is not None else None,
+                "provider": ctx.get("provider"), "site": ctx.get("site"),
+                "auth_ref": coverage.get("auth_ref")}
+
+    def _rule_ref(self, question_key: Any) -> list[Any] | None:
+        if not self.moved_policy:
+            return None
+        if self.winner is not None:
+            return list(self.winner)
+        return self._fire_default(question_key)
+
+    def _fire_default(self, question_key: Any) -> list[Any]:
+        """Record the moved-policy default rule's firing for an obligation that no other
+        rule decided (a conflict, or carried-over work without an evaluated question)."""
+        rule = next(r for r in self.req["snapshots"]["policy"]["rules"]
+                    if r["rule_id"] == DEFAULT_OBLIGATION_RULE)
+        if not any(c["rule_id"] == DEFAULT_OBLIGATION_RULE and c["question_key"] == question_key
+                   and c["branch"] == "true" for c in self.criteria):
+            self.criteria.append({"criterion": "obligation", "question_key": question_key,
+                                  "rule_id": DEFAULT_OBLIGATION_RULE,
+                                  "rule_version": rule["version"], "branch": "true",
+                                  "outcome": "default", "reason": None})
+        return [DEFAULT_OBLIGATION_RULE, rule["version"]]
+
+    def _referral_applicability(self, questions: list[Json]) -> None:
+        """RS is not applicable when the referral requirement is known not required."""
+        for rq in questions:
+            if rq["type"] != "RQ" or rq["finding"] != "not_required":
+                continue
+            for rs in questions:
+                if rs["type"] == "RS" and rs["scope"].get("coverage_id") == rq["scope"].get(
+                        "coverage_id") and rs["scope"].get("service_id") == rq["scope"].get(
+                        "service_id"):
+                    rs.update(applicability="not_applicable", finding="not_applicable",
+                              adequacy="justified", reason="referral_not_required")
+
     def _obligation_view(self, q: Mapping[str, Any], work: Mapping[str, Any] | None) -> Json:
         view: Json = {"question.finding": q["finding"], "question.adequacy": q["adequacy"],
                       "question.applicability": q["applicability"],
                       "question.type": q["type"],
                       "evaluation_instant": self.req["evaluation_instant"]}
-        route = self.routes.get(q["type"])
+        route = self._route(q)
         if route is not None:
             view["route"] = route
         if work is not None:
@@ -640,6 +852,9 @@ class _Evaluation:
             outcome = self.criterion("obligation", q["type"], self._obligation_view(q, work),
                                      q["key"]) or {}
             kind = outcome.get("outcome")
+            if kind == "default":
+                kind = None
+            self._current_ref = self._rule_ref(q["key"])
             if resolved:
                 if kind in ("disposition", "handoff_auth"):
                     otype = str(kind)
@@ -664,9 +879,15 @@ class _Evaluation:
             if ob is not None:
                 out.append(ob)
 
+        self._current_ref = None
         for work in self.req.get("work", {}).get("obligations", []):
             if canonical_bytes(work) in used:
                 continue
+            if self.moved_policy:
+                qkey = next((x["key"] for x in questions
+                             if x["type"] == work.get("question_type")
+                             and x["scope"] == work.get("scope", {})), None)
+                self._current_ref = self._fire_default(qkey)
             state = "closed" if work.get("state") == "closed" else (
                 "waiting" if work.get("state") == "waiting" else "ready")
             otype = work.get("type", "verification")
@@ -722,7 +943,7 @@ class _Evaluation:
         elif kind == "unresolved":
             ob = self._obligation("verification", q, mode="staff", state="blocked",
                                   queue="verification", action="VERIFY", work=work)
-        elif kind is None and self.routes.get(qtype) == "automatic_available":
+        elif kind is None and self._route(q) == "automatic_available":
             ob = self._obligation("verification", q, mode="system", state="ready",
                                   queue="system", action=f"CHECK_{qtype}", work=work)
         else:
