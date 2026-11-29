@@ -90,6 +90,13 @@ PERMISSIONS: Final = ('["CHECK_M", "CLARIFY_CATEGORY", "CLARIFY_PRIORITY", "DISP
                       ' "HANDOFF_AUTH", "RESOLVE_CONFLICT", "REVIEW_REPLY", "VERIFY",'
                       ' "WAIT_AUTO", "WAIT_REPLY"]')
 
+# Simulated readiness of the E2 clearinghouse membership operation (D2 section 4b: every
+# dimension explicit and positive; enablement additionally follows the E2 switch).
+READINESS: Final = ('{"SIM.membership.v1": {"scope_validated": true,'
+                    ' "scope_validation_ref": "SYN-E2-CLEARINGHOUSE-SIMULATED",'
+                    ' "clinic_entitlement": true, "clinic_enablement": true,'
+                    ' "runtime_health": "healthy"}}')
+
 # --- t154 migrator --------------------------------------------------------------------
 
 T154_SQL: Final = r"""
@@ -99,10 +106,12 @@ CREATE TABLE {schema}.m05_av_settings (
     policy jsonb NOT NULL,
     permissions jsonb NOT NULL,
     max_age_s integer NOT NULL CHECK (max_age_s > 0),
+    readiness jsonb NOT NULL CHECK (pg_catalog.jsonb_typeof(readiness) = 'object'),
     restrictions_version integer NOT NULL DEFAULT 0 CHECK (restrictions_version >= 0)
 );
-INSERT INTO {schema}.m05_av_settings (id, policy, permissions, max_age_s)
-VALUES (true, '__POLICY__'::jsonb, '__PERMISSIONS__'::jsonb, __MAX_AGE__);
+INSERT INTO {schema}.m05_av_settings (id, policy, permissions, max_age_s, readiness)
+VALUES (true, '__POLICY__'::jsonb, '__PERMISSIONS__'::jsonb, __MAX_AGE__,
+        '__READINESS__'::jsonb);
 CREATE TABLE {schema}.m05_av_intake (
     appointment_ref uuid PRIMARY KEY
         REFERENCES {schema}.m05_el_appointments (appointment_ref),
@@ -505,36 +514,29 @@ BEGIN
      WHERE x.appointment_ref = p_ref;
     SELECT COALESCE(max(e.seq), 0) INTO v_hw FROM {schema}.m05_av_evidence AS e
      WHERE e.appointment_ref = p_ref;
-    SELECT s.policy, s.restrictions_version INTO v_s FROM {schema}.m05_av_settings AS s;
+    SELECT s.policy, s.readiness, s.permissions, s.restrictions_version INTO v_s
+      FROM {schema}.m05_av_settings AS s;
     v_in := pg_catalog.jsonb_build_object('context_revision', v_rev,
-        'evidence_high_water', v_hw, 'config_digest', {schema}.av_digest(v_s.policy),
+        'evidence_high_water', v_hw, 'config_digest', {schema}.av_digest(
+            pg_catalog.jsonb_build_object('policy', v_s.policy, 'readiness', v_s.readiness,
+                                          'permissions', v_s.permissions)),
         'restrictions_version', v_s.restrictions_version,
         'evaluator_version', '__EVALUATOR__');
     RETURN v_in || pg_catalog.jsonb_build_object('fingerprint', {schema}.av_digest(v_in));
 END;
 $body$;
--- The D1 evaluator request for the current inputs (schema v1 per-type routes: the D2 route
--- map arrives with D2; membership routes automatically unless restricted).
+-- The D1 evaluator request for the current inputs (schema v2: the runner attaches the D2
+-- per-question-instance route map computed from `av_routing`).
 CREATE FUNCTION {schema}.av_request(p_ref uuid) RETURNS jsonb
     LANGUAGE plpgsql STABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
 DECLARE
     v_ctx jsonb := {schema}.av_current_context(p_ref);
-    v_q jsonb;
     v_s record;
     v_ev jsonb;
-    v_route text := 'automatic_available';
-    v_enabled boolean;
 BEGIN
-    SELECT s.policy, s.permissions INTO v_s FROM {schema}.m05_av_settings AS s;
-    v_q := {schema}.av_questions(v_ctx, v_s.policy);
-    SELECT e.enabled INTO v_enabled FROM {schema}.m05_el_settings AS e;
-    IF NOT COALESCE(v_enabled, false) OR EXISTS (
-            SELECT 1 FROM {schema}.m05_av_restrictions AS r
-             WHERE r.operation_ref = '__MEMBERSHIP__') THEN
-        v_route := 'none';
-    END IF;
+    SELECT s.policy INTO v_s FROM {schema}.m05_av_settings AS s;
     -- The latest source version of each lineage (a correction supersedes by reference).
     SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.jsonb_strip_nulls(
                pg_catalog.jsonb_build_object(
@@ -558,18 +560,96 @@ BEGIN
                         WHERE n.lineage_key = e.lineage_key
                           AND n.source_version > e.source_version);
     RETURN pg_catalog.jsonb_build_object(
-        'schema', 'd1.request.v1', 'evaluation_instant', NULL,
+        'schema', 'd1.request.v2', 'evaluation_instant', NULL,
         'trigger', pg_catalog.jsonb_build_object('kind', 'timer', 'reason', 'd3a reassessment'),
         'context', v_ctx, 'evidence', v_ev,
         'work', '{"obligations": [], "dispositions": []}'::jsonb,
         'snapshots', pg_catalog.jsonb_build_object(
             'policy', v_s.policy,
-            'routes', pg_catalog.jsonb_build_object('M', v_route, 'B', 'staff_only',
-                'N', 'staff_only', 'A', 'staff_only', 'category', 'staff_only',
-                'priority', 'staff_only', 'site', 'staff_only'),
-            'permissions', v_s.permissions,
+            'permissions', {schema}.av_permissions(),
             'reference', pg_catalog.jsonb_build_object('currency_scale',
                 pg_catalog.jsonb_build_object('USD', 2))));
+END;
+$body$;
+-- The effective permissions: configured minus revoked (restriction kind 'revocation').
+CREATE FUNCTION {schema}.av_permissions() RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT COALESCE(pg_catalog.jsonb_agg(p.value ORDER BY p.value #>> '{}' COLLATE "C"),
+                '[]'::jsonb)
+  FROM {schema}.m05_av_settings AS s
+ CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(s.permissions) AS p(value)
+ WHERE NOT EXISTS (SELECT 1 FROM {schema}.m05_av_restrictions AS r
+                    WHERE r.kind = 'revocation' AND r.operation_ref = p.value #>> '{}')
+$body$;
+-- The D2 routing inputs for the appointment: the effective synthetic configuration (the E2
+-- clearinghouse membership operation for the current payer, any product by recorded basis),
+-- simulated readiness (enablement follows the E2 switch), restrictions and permissions.
+CREATE FUNCTION {schema}.av_routing(p_ref uuid) RETURNS jsonb
+    LANGUAGE plpgsql STABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+DECLARE
+    v_ctx jsonb := {schema}.av_current_context(p_ref);
+    v_s record;
+    v_enabled boolean;
+    v_payers jsonb;
+    v_ready jsonb;
+BEGIN
+    SELECT s.readiness, s.restrictions_version INTO v_s FROM {schema}.m05_av_settings AS s;
+    SELECT e.enabled INTO v_enabled FROM {schema}.m05_el_settings AS e;
+    SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT c.value -> 'payer'), '[]'::jsonb)
+      INTO v_payers
+      FROM pg_catalog.jsonb_array_elements(COALESCE(v_ctx -> 'coverages', '[]'::jsonb)) AS c
+     WHERE c.value -> 'payer' <> 'null'::jsonb;
+    SELECT COALESCE(pg_catalog.jsonb_object_agg(r.key, r.value || pg_catalog.jsonb_build_object(
+               'clinic_enablement', COALESCE(v_enabled, false)
+                                    AND COALESCE((r.value ->> 'clinic_enablement')::boolean,
+                                                 false))), '{}'::jsonb)
+      INTO v_ready FROM pg_catalog.jsonb_each(v_s.readiness) AS r;
+    RETURN pg_catalog.jsonb_build_object(
+        'config', pg_catalog.jsonb_build_object(
+            'schema', 'd2.config.v1', 'tenant', v_ctx -> 'tenant',
+            'environment', 'simulated',
+            'capabilities', (SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+                    'payer', p.value, 'capability_key', 'membership',
+                    'operation_ref', '__MEMBERSHIP__',
+                    'documentation', pg_catalog.jsonb_build_object(
+                        'status', 'documented_available',
+                        'source', 'synthetic-e2-clearinghouse',
+                        'published', '2026-11-19', 'reviewed', '2026-11-29'))
+                    ORDER BY p.value #>> '{}' COLLATE "C"), '[]'::jsonb)
+                    FROM pg_catalog.jsonb_array_elements(v_payers) AS p),
+            'mappings', (SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+                    'mapping_id', 'MAP-M-' || (p.value #>> '{}'), 'version', 1,
+                    'capability_key', 'membership',
+                    'match', pg_catalog.jsonb_build_object(
+                        'tenant', pg_catalog.jsonb_build_object('exact',
+                            pg_catalog.jsonb_build_array(v_ctx -> 'tenant')),
+                        'environment', pg_catalog.jsonb_build_object('exact',
+                            pg_catalog.jsonb_build_array('simulated')),
+                        'payer', pg_catalog.jsonb_build_object('exact',
+                            pg_catalog.jsonb_build_array(p.value)),
+                        'product', pg_catalog.jsonb_build_object('explicit_all',
+                            pg_catalog.jsonb_build_object('basis',
+                                                          'SYN-D3A-E2-ANY-PRODUCT'))),
+                    'granularity', NULL, 'delegate', NULL,
+                    'operations', pg_catalog.jsonb_build_array('__MEMBERSHIP__'))
+                    ORDER BY p.value #>> '{}' COLLATE "C"), '[]'::jsonb)
+                    FROM pg_catalog.jsonb_array_elements(v_payers) AS p),
+            'exclusions', '[]'::jsonb),
+        'readiness', v_ready,
+        'restrictions', pg_catalog.jsonb_build_object('version', v_s.restrictions_version,
+            'paused_operations', (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT r.operation_ref),
+                                                  '[]'::jsonb)
+                                    FROM {schema}.m05_av_restrictions AS r
+                                   WHERE r.kind = 'pause'),
+            'revoked_permissions', (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT
+                                        r.operation_ref), '[]'::jsonb)
+                                      FROM {schema}.m05_av_restrictions AS r
+                                     WHERE r.kind = 'revocation')),
+        'permissions', {schema}.av_permissions());
 END;
 $body$;
 -- The current assessment's question with `p_key`, or NULL.
@@ -660,6 +740,62 @@ BEGIN
         RETURN '{"outcome": "skip", "reason": "awaiting_emr"}'::jsonb;
     END IF;
     RETURN '{"outcome": "proceed"}'::jsonb;
+END;
+$body$;
+-- The ONE authoritative per-question decision (both dispatch paths): NULL = authorized, else
+-- the refusal reason. Requires a current published assessment; the question present,
+-- required, applicable and open in it; the assessment's D2 per-instance route automatic for
+-- this operation; and, live, no pause of the operation, the permission held and E2 enabled.
+CREATE FUNCTION {schema}.av_gate(p_ref uuid, p_key text, p_op text, p_expected integer,
+                                 p_now timestamptz) RETURNS text
+    LANGUAGE plpgsql STABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+DECLARE
+    v_c record;
+    v_latest integer;
+    v_q jsonb;
+    v_adv jsonb;
+    v_enabled boolean;
+BEGIN
+    SELECT c.* INTO v_c FROM {schema}.m05_av_current AS c WHERE c.appointment_ref = p_ref;
+    IF NOT FOUND OR v_c.assessment_revision IS NULL THEN
+        RETURN 'assessment_absent';
+    END IF;
+    SELECT max(x.revision) INTO v_latest FROM {schema}.m05_av_contexts AS x
+     WHERE x.appointment_ref = p_ref;
+    IF v_c.stale OR v_latest IS DISTINCT FROM p_expected OR (
+            SELECT a.context_revision FROM {schema}.m05_av_assessments AS a
+             WHERE a.appointment_ref = p_ref AND a.revision = v_c.assessment_revision)
+            IS DISTINCT FROM v_latest THEN
+        RETURN 'reassessment_pending';
+    END IF;
+    v_q := {schema}.av_assessed(p_ref, p_key);
+    IF v_q IS NULL OR v_q ->> 'requiredness' IS DISTINCT FROM 'required'
+       OR v_q ->> 'applicability' IS DISTINCT FROM 'applicable' THEN
+        RETURN 'question_closed';
+    END IF;
+    v_adv := {schema}.av_advice(p_ref, p_key, p_now);
+    IF (v_adv ->> 'reason') IN ('adequate_evidence', 'premise_inactive') THEN
+        RETURN 'question_closed';
+    END IF;
+    IF (v_adv ->> 'reason') = 'awaiting_prerequisite' THEN
+        RETURN 'awaiting_prerequisite';
+    END IF;
+    SELECT e.enabled INTO v_enabled FROM {schema}.m05_el_settings AS e;
+    IF v_q #>> '{route,availability}' IS DISTINCT FROM 'automatic_available'
+       OR v_q #>> '{route,operation_ref}' IS DISTINCT FROM p_op
+       OR NOT COALESCE(v_enabled, false) THEN
+        RETURN 'route_unavailable';
+    END IF;
+    IF EXISTS (SELECT 1 FROM {schema}.m05_av_restrictions AS r
+                WHERE r.kind = 'pause' AND r.operation_ref = p_op) THEN
+        RETURN 'restricted';
+    END IF;
+    IF NOT ({schema}.av_permissions() @> '["CHECK_M"]'::jsonb) THEN
+        RETURN 'permission';
+    END IF;
+    RETURN NULL;
 END;
 $body$;
 -- Mark the appointment's current assessment stale (same transaction as the change).
@@ -782,7 +918,8 @@ REVOKE ALL ON FUNCTION {schema}.av_canon(jsonb), {schema}.av_digest(jsonb),
     {schema}.av_context(uuid), {schema}.av_current_context(uuid),
     {schema}.av_current_questions(uuid), {schema}.av_inputs(uuid), {schema}.av_request(uuid),
     {schema}.av_assessed(uuid, text), {schema}.av_advice(uuid, text, timestamptz),
-    {schema}.av_mark_stale(uuid),
+    {schema}.av_permissions(), {schema}.av_routing(uuid),
+    {schema}.av_gate(uuid, text, text, integer, timestamptz), {schema}.av_mark_stale(uuid),
     {schema}.av_append(uuid, integer, text, text, text, text, text, integer, jsonb, integer,
                        text),
     {schema}.av_project(uuid), {schema}.av_project_trigger() FROM PUBLIC;
@@ -813,11 +950,13 @@ GRANT EXECUTE ON FUNCTION {schema}.av_canon(jsonb), {schema}.av_digest(jsonb),
     {schema}.av_context(uuid), {schema}.av_current_context(uuid),
     {schema}.av_current_questions(uuid), {schema}.av_inputs(uuid), {schema}.av_request(uuid),
     {schema}.av_assessed(uuid, text), {schema}.av_advice(uuid, text, timestamptz),
-    {schema}.av_mark_stale(uuid),
+    {schema}.av_permissions(), {schema}.av_routing(uuid),
+    {schema}.av_gate(uuid, text, text, integer, timestamptz), {schema}.av_mark_stale(uuid),
     {schema}.av_append(uuid, integer, text, text, text, text, text, integer, jsonb, integer,
                        text),
     {schema}.av_project(uuid), {schema}.av_project_trigger() TO haloflow_m05_owner;
 """.replace("__POLICY__", DEFAULT_POLICY).replace("__PERMISSIONS__", PERMISSIONS) \
+    .replace("__READINESS__", READINESS) \
     .replace("__MAX_AGE__", str(MAX_AGE_S)).replace("__ALL__", _A) \
     .replace("__UNRESOLVED__", _U).replace("__EVALUATOR__", EVALUATOR_VERSION) \
     .replace("__MEMBERSHIP__", MEMBERSHIP_OPERATION)
@@ -983,6 +1122,7 @@ _SNAPSHOT: Final = _gateway(("appointment_ref",), """
     SELECT c.generation INTO v_gen FROM {schema}.m05_av_current AS c
      WHERE c.appointment_ref = v_ref;
     RETURN """ + _out(outcome="'ok'", request="{schema}.av_request(v_ref)",
+                      routing="{schema}.av_routing(v_ref)",
                       fingerprint="v_in OPERATOR(pg_catalog.->) 'fingerprint'",
                       generation="v_gen") + ";")
 
@@ -1248,11 +1388,7 @@ _AUTHORIZE: Final = _gateway(
     ("attempt_id", "expected_context_revision", "lease_epoch", "worker"),
     _ATTEMPT_DECLARE + """
     v_expected integer;
-    v_latest integer;
-    v_q jsonb;
-    v_adv jsonb;
     v_reason text;
-    v_enabled boolean;
 """, _ATTEMPT_PARSE + _int_field("expected_context_revision", "v_expected", 1, 1000000),
     _FENCE.replace("__CALL__", "authorize") + r"""
     IF v_a.state IN (__TERMINAL__) THEN
@@ -1261,30 +1397,11 @@ _AUTHORIZE: Final = _gateway(
     IF v_a.state <> 'claimed' THEN
         RETURN """ + _out(outcome="'already_dispatched'") + r""";
     END IF;
-    -- guards, stale first (D3 v2r1 section 4)
-    SELECT max(x.revision) INTO v_latest FROM {schema}.m05_av_contexts AS x
-     WHERE x.appointment_ref = v_ref;
-    v_reason := NULL;
-    IF v_c.stale OR v_latest <> v_expected OR v_a.context_revision <> v_latest THEN
+    -- the one authoritative per-question decision (stale first), plus the attempt's own
+    -- context revision
+    v_reason := {schema}.av_gate(v_ref, v_a.question_key, v_a.operation_ref, v_expected, v_now);
+    IF v_reason IS NULL AND v_a.context_revision <> v_expected THEN
         v_reason := 'reassessment_pending';
-    ELSE
-        SELECT q.value INTO v_q FROM pg_catalog.jsonb_array_elements(
-            {schema}.av_current_questions(v_ref)) AS q(value)
-         WHERE q.value OPERATOR(pg_catalog.->>) 'key' = v_a.question_key;
-        v_adv := {schema}.av_advice(v_ref, v_a.question_key, v_now);
-        SELECT e.enabled INTO v_enabled FROM {schema}.m05_el_settings AS e;
-        IF v_q IS NULL OR (v_adv OPERATOR(pg_catalog.->>) 'reason') IN ('adequate_evidence',
-                                                                         'premise_inactive') THEN
-            v_reason := 'question_closed';
-        ELSIF (v_adv OPERATOR(pg_catalog.->>) 'reason') = 'awaiting_prerequisite' THEN
-            v_reason := 'awaiting_prerequisite';
-        ELSIF v_q OPERATOR(pg_catalog.->>) 'type' <> 'M' OR v_a.operation_ref <> '__MEMBERSHIP__'
-              OR NOT COALESCE(v_enabled, false) THEN
-            v_reason := 'route_unavailable';
-        ELSIF EXISTS (SELECT 1 FROM {schema}.m05_av_restrictions AS r
-                       WHERE r.operation_ref = v_a.operation_ref) THEN
-            v_reason := 'restricted';
-        END IF;
     END IF;
     IF v_reason IS NOT NULL THEN
 """ + _terminal("cancelled", "v_reason") + r"""
@@ -1577,39 +1694,36 @@ _DISPATCH_V2: Final = _gateway(("epoch", "verification_id"), """
     v_vid uuid;
     v_epoch integer;
     v_v record;
-    v_c record;
-    v_q jsonb;
+    v_rev integer;
+    v_key text;
     v_reason text;
-    v_adv jsonb;
 """, _uuid_field("verification_id", "v_vid") + _int_field("epoch", "v_epoch", 0, 2000000000),
     r"""
-    SELECT v.appointment_ref INTO v_v FROM {schema}.m05_el_verifications AS v
-     WHERE v.verification_id = v_vid;
+    SELECT v.appointment_ref, v.coverage_version INTO v_v
+      FROM {schema}.m05_el_verifications AS v WHERE v.verification_id = v_vid;
     IF NOT FOUND THEN
         RETURN {schema}.m05_el_dispatch(p_command);
     END IF;
     PERFORM 1 FROM {schema}.m05_el_appointments AS k
      WHERE k.appointment_ref = v_v.appointment_ref FOR UPDATE;
-    SELECT c.* INTO v_c FROM {schema}.m05_av_current AS c
+    PERFORM 1 FROM {schema}.m05_av_current AS c
      WHERE c.appointment_ref = v_v.appointment_ref FOR UPDATE;
-    v_reason := NULL;
-    IF FOUND THEN
-        IF v_c.stale THEN
-            v_reason := 'reassessment_pending';
-        ELSIF EXISTS (SELECT 1 FROM {schema}.m05_av_restrictions AS r
-                       WHERE r.operation_ref = '__MEMBERSHIP__') THEN
-            v_reason := 'restricted';
-        ELSE
-            FOR v_q IN SELECT q.value FROM pg_catalog.jsonb_array_elements(
-                           {schema}.av_current_questions(v_v.appointment_ref)) AS q(value)
-                        WHERE q.value OPERATOR(pg_catalog.->>) 'type' = 'M' LOOP
-                v_adv := {schema}.av_advice(v_v.appointment_ref,
-                                            v_q OPERATOR(pg_catalog.->>) 'key', v_now);
-                IF (v_adv OPERATOR(pg_catalog.->>) 'reason') = 'adequate_evidence' THEN
-                    v_reason := 'question_closed';
-                END IF;
-            END LOOP;
-        END IF;
+    -- the same authoritative decision as m05_av_authorize, for the membership question of
+    -- the verification's coverage version in the current context (none -> not dispatched)
+    SELECT max(x.revision) INTO v_rev FROM {schema}.m05_av_contexts AS x
+     WHERE x.appointment_ref = v_v.appointment_ref;
+    SELECT q.value OPERATOR(pg_catalog.->>) 'key' INTO v_key
+      FROM pg_catalog.jsonb_array_elements(
+           {schema}.av_current_questions(v_v.appointment_ref)) AS q(value)
+     WHERE q.value OPERATOR(pg_catalog.->>) 'type' = 'M'
+       AND (q.value #>> '{scope,coverage_version}')::integer = v_v.coverage_version
+     LIMIT 1;
+    IF v_rev IS NULL THEN
+        v_reason := 'assessment_absent';
+    ELSIF v_key IS NULL THEN
+        v_reason := 'question_closed';
+    ELSE
+        v_reason := {schema}.av_gate(v_v.appointment_ref, v_key, 'SIM.membership.v1', v_rev, v_now);
     END IF;
     IF v_reason IS NOT NULL THEN
         PERFORM {schema}.av_audit('gate_suppressed_e2', v_actor, v_v.appointment_ref, NULL,
