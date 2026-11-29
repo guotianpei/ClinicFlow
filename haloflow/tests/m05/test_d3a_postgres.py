@@ -62,7 +62,14 @@ def claimed(inst: d.D3AInstall, ref: str, key: str, rev: int,
     return str(got["attempt_id"]), int(got["lease_epoch"])
 
 
+def assessed(inst: d.D3AInstall, ref: str) -> None:
+    """A current published assessment (Codex 2026-11-29: the gate authorizes nothing without
+    one; rows that authorize directly publish first)."""
+    assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+
+
 def dispatched(inst: d.D3AInstall, ref: str, key: str, rev: int) -> tuple[str, int]:
+    assessed(inst, ref)
     attempt, epoch = claimed(inst, ref, key, rev)
     assert d.outcome(d.authorize(inst, attempt, d.W1, epoch, rev)) == "authorized"
     return attempt, epoch
@@ -594,6 +601,7 @@ def test_d3a_a21_duplicate_work_needs_new_justified_need(install: d.D3AInstall) 
 
 def test_d3a_a34a_grant_lost_before_handoff(install: d.D3AInstall) -> None:
     inst, ref, key, rev = setup(install)
+    assessed(inst, ref)
     attempt, epoch = claimed(inst, ref, key, rev)
     assert d.outcome(d.authorize(inst, attempt, d.W1, epoch, rev)) == "authorized"
     # The response is discarded before anything reached the transport.
@@ -683,6 +691,7 @@ def _takeover(inst: d.D3AInstall, attempt: str) -> int:
 
 def test_d3a_a29_stale_authorize_does_not_touch_new_claim(install: d.D3AInstall) -> None:
     inst, ref, key, rev = setup(install)
+    assessed(inst, ref)
     attempt, e1 = claimed(inst, ref, key, rev)
     e2_ = _takeover(inst, attempt)
     assert e2_ == e1 + 1
@@ -693,6 +702,7 @@ def test_d3a_a29_stale_authorize_does_not_touch_new_claim(install: d.D3AInstall)
 
 def test_d3a_a30_stale_authorize_after_new_dispatch(install: d.D3AInstall) -> None:
     inst, ref, key, rev = setup(install)
+    assessed(inst, ref)
     attempt, e1 = claimed(inst, ref, key, rev)
     e2_ = _takeover(inst, attempt)
     assert d.outcome(d.authorize(inst, attempt, d.W2, e2_, rev)) == "authorized"
@@ -818,3 +828,139 @@ def test_d3a_a23_audit_correlates_actor_attempt_and_versions(install: d.D3AInsta
                    " WHERE appointment_ref = %s AND kind = 'evidence_appended'", (ref,))
     assert len(appended) == 1 and appended[0][0] == sa.W_TIMER
     assert appended[0][1]["source_version"] == 1
+
+
+# --- A37/A38 the one authoritative decision on both dispatch paths (Codex 2026-11-29) -------
+
+def _revoke(inst: d.D3AInstall, permission: str) -> None:
+    got = d.gw(inst, "m05_av_restrict", operation_ref=permission, kind="revocation")
+    assert d.outcome(got) == "applied", got
+
+
+def _no_m_policy(inst: d.D3AInstall) -> None:
+    import d1_support as s1
+    bundle = s1.base_bundle()
+    bundle["templates"][0]["questions"] = [{"type": "B", "requiredness": "required",
+                                            "depends_on": []}]
+    d.set_policy(inst, bundle)
+
+
+def _e2_claimed(inst: d.D3AInstall, ref: str) -> tuple[str, int]:
+    e2.make_due(inst, ref, "booking")
+    assert e2.due(inst)["created"] == 1
+    vid = e2.own_verification(inst, ref, "booking")
+    got = e2.claim(inst, vid)
+    assert got["outcome"] == "claimed", got
+    return vid, int(got["epoch"])
+
+
+def _dispatch_v2(inst: d.D3AInstall, vid: str, epoch: int) -> dict[str, Any]:
+    return d.gw(inst, "m05_el_dispatch_v2", verification_id=vid, epoch=epoch)
+
+
+def _e2_attempts(inst: d.D3AInstall, vid: str) -> int:
+    return int(d.q(inst, "SELECT count(*) FROM {s}.m05_el_attempts WHERE verification_id = %s",
+                   (vid,))[0][0])
+
+
+@pytest.mark.parametrize("case", ["absent_assessment", "stale", "absent_question",
+                                  "permission_loss", "route_change", "restricted"])
+def test_d3a_a37_dispatch_v2_refuses_without_authority(install: d.D3AInstall,
+                                                        case: str) -> None:
+    """The real E2 dispatch v2 gateway: no authority -> no dispatch, no E2 attempt row."""
+    inst = d.ready(install)
+    if case == "absent_question":
+        _no_m_policy(inst)
+    ref, _patient, _rev = d.appointment(inst, days=10)
+    if case != "absent_assessment":
+        assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+    vid, epoch = _e2_claimed(inst, ref)
+    expected = {"absent_assessment": "assessment_absent", "stale": "reassessment_pending",
+                "absent_question": "question_closed", "permission_loss": "permission",
+                "route_change": "route_unavailable", "restricted": "restricted"}[case]
+    if case == "stale":
+        d.append(inst, ref, question_key=d.membership_key(inst, ref), lineage_key="emr:A37",
+                 source_version=1, content={"value": {"kind": "inconclusive"},
+                                            "observed_at": at(-60), "source_class": "emr",
+                                            "environment": "simulated"})
+    elif case == "permission_loss":
+        _revoke(inst, "CHECK_M")
+    elif case in ("route_change", "restricted"):
+        d.restrict(inst, d.MEMBERSHIP_OP)
+        if case == "route_change":       # republished: the D2 route is no longer automatic
+            assert d.outcome(d.reassess(inst, ref, at(-1))) == "published"
+    got = _dispatch_v2(inst, vid, epoch)
+    assert (d.outcome(got), got.get("reason")) == ("suppressed", expected), got
+    assert _e2_attempts(inst, vid) == 0
+
+
+def test_d3a_a37_dispatch_v2_permitted_control(install: d.D3AInstall) -> None:
+    inst = d.ready(install)
+    ref, _patient, _rev = d.appointment(inst, days=10)
+    assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+    vid, epoch = _e2_claimed(inst, ref)
+    got = _dispatch_v2(inst, vid, epoch)
+    assert d.outcome(got) == "dispatched", got
+    assert _e2_attempts(inst, vid) == 1
+
+
+@pytest.mark.parametrize("case", ["absent_assessment", "inapplicable", "permission_loss",
+                                  "route_change"])
+def test_d3a_a38_authorize_refuses_without_authority(install: d.D3AInstall,
+                                                      case: str) -> None:
+    """m05_av_authorize uses the same decision: refused after claim, attempt cancelled."""
+    inst = d.ready(install)
+    if case == "inapplicable":
+        _policy_with_b(inst)
+    ref, _patient, rev = d.appointment(inst)
+    key = d.membership_key(inst, ref)
+    if case == "inapplicable":
+        today = datetime.now(UTC).date()
+        inactive = {"value": {"kind": "inactive"}, "observed_at": at(-60),
+                    "source_class": "emr", "environment": "simulated",
+                    "valid_from": str(today - timedelta(days=30)),
+                    "valid_to": str(today + timedelta(days=60))}
+        d.append(inst, ref, question_key=key, lineage_key=f"emr:{ref}:M", source_version=1,
+                 content=inactive)
+        key = _key(inst, ref, "B")
+    if case != "absent_assessment":
+        assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+    if case == "inapplicable":
+        assert _assessed_question(inst, ref, key)["applicability"] != "applicable"
+    attempt, epoch = claimed(inst, ref, key, rev)
+    expected = {"absent_assessment": "assessment_absent", "inapplicable": "question_closed",
+                "permission_loss": "permission", "route_change": "route_unavailable"}[case]
+    if case == "permission_loss":
+        _revoke(inst, "CHECK_M")
+    elif case == "route_change":
+        d.restrict(inst, d.MEMBERSHIP_OP)
+        assert d.outcome(d.reassess(inst, ref, at(-1))) == "published"
+    got = d.authorize(inst, attempt, d.W1, epoch, rev)
+    assert (d.outcome(got), got["reason"]) == ("cancelled", expected), got
+    assert d.attempt_row(inst, attempt)[0] == "cancelled"
+
+
+def test_d3a_a38_assessed_route_is_the_d2_instance_decision(install: d.D3AInstall) -> None:
+    """The published question carries D2's per-instance route (schema v2 route map)."""
+    inst, ref, key, _rev = setup(install)
+    assessed(inst, ref)
+    q = _assessed_question(inst, ref, key)
+    assert q["route"]["availability"] == "automatic_available"
+    assert q["route"]["operation_ref"] == d.MEMBERSHIP_OP
+
+
+@pytest.mark.parametrize("with_b", [False, True])
+def test_d3a_a39_sql_question_keys_match_d1(install: d.D3AInstall, with_b: bool) -> None:
+    """Parity: the SQL question set (m05_av_questions) equals D1 question_instances over the
+    snapshot request (keys, types, scopes)."""
+    from haloflow.m05.assessment import question_instances
+    inst = d.ready(install)
+    if with_b:
+        _policy_with_b(inst)
+    ref, _patient, _rev = d.appointment(inst)
+    sql = d.gw(inst, "m05_av_questions", appointment_ref=ref)["questions"]
+    snap = d.snapshot(inst, ref)
+    py = question_instances(dict(snap["request"], evaluation_instant=at(0)))
+    def norm(items: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+        return sorted((i["key"], i["type"], repr(sorted(i["scope"].items()))) for i in items)
+    assert norm(sql) == norm(py)
