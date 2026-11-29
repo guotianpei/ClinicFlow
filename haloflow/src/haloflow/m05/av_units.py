@@ -1343,6 +1343,9 @@ _FENCE: Final = r"""
     PERFORM 1 FROM {schema}.m05_el_appointments AS k WHERE k.appointment_ref = v_ref FOR UPDATE;
     SELECT c.* INTO v_c FROM {schema}.m05_av_current AS c WHERE c.appointment_ref = v_ref
        FOR UPDATE;
+    -- restrictions (share): serialises against m05_av_restrict, which holds the settings row
+    -- FOR UPDATE; held to commit, so an in-flight revocation wins once its writer is first.
+    PERFORM 1 FROM {schema}.m05_av_settings AS s FOR SHARE;
     SELECT a.* INTO v_a FROM {schema}.m05_av_attempts AS a WHERE a.attempt_id = v_attempt
        FOR UPDATE;
     IF v_a.state IN (__TERMINAL__) THEN
@@ -1708,6 +1711,8 @@ _DISPATCH_V2: Final = _gateway(("epoch", "verification_id"), """
      WHERE k.appointment_ref = v_v.appointment_ref FOR UPDATE;
     PERFORM 1 FROM {schema}.m05_av_current AS c
      WHERE c.appointment_ref = v_v.appointment_ref FOR UPDATE;
+    -- restrictions (share), as in m05_av_authorize: serialised against m05_av_restrict
+    PERFORM 1 FROM {schema}.m05_av_settings AS s FOR SHARE;
     -- the same authoritative decision as m05_av_authorize, for the membership question of
     -- the verification's coverage version in the current context (none -> not dispatched)
     SELECT max(x.revision) INTO v_rev FROM {schema}.m05_av_contexts AS x
