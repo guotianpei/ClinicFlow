@@ -397,8 +397,9 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     oth = d.ready(other)
     a_ref, a_key, _ = appt(inst, payer=ANTHEM)           # will be denied
     b_ref, b_key, b_rev = appt(inst, payer=ANTHEM)       # another question, same binding
-    c_ref, c_key, c_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (v3b)
+    c_ref, c_key, c_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (v2)
     e_ref, e_key, e_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (D3a)
+    f_ref, f_key, f_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (t179)
     x1_ref, x1_key, x1_rev = appt(inst, payer=ANTHEM)    # alternate operation, before
     x2_ref, x2_key, x2_rev = appt(inst, payer=ANTHEM)    # alternate operation, after
     s_ref, s_key, _ = appt(inst, payer=SENTARA)          # another payer
@@ -411,6 +412,7 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
 
     c_attempt, c_epoch = claimed_v2(inst, c_ref, c_key, c_rev)
     e_attempt, e_epoch = claimed_v2(inst, e_ref, e_key, e_rev)
+    f_attempt, f_epoch = claimed_v2(inst, f_ref, f_key, f_rev)
     # the eligible alternate operation on the same payer, BEFORE the denial: exact outcome
     published(inst, x1_ref)
     before = b.claim_v2(inst, x1_ref, x1_key, x1_rev, b.W2, operation_ref=ALT_OP)
@@ -429,12 +431,15 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
         d.claim(inst, b_ref, b_key, b_rev, b.W3)
     # claimed before the denial, authorized after it, through BOTH paths: never dispatched
     # (the insertion guard cannot cover an already claimed attempt)
-    got = b.authorize_send(inst, c_attempt, d.W1, c_epoch, c_rev)
+    got = b.authorize_send_v2(inst, c_attempt, d.W1, c_epoch, c_rev)
     assert (d.outcome(got), got["reason"]) == ("cancelled", "connection_issue")
     with pytest.raises(psycopg.Error, match="CONNECTION_ISSUE"):
-        d.authorize(inst, e_attempt, d.W1, e_epoch, e_rev)
+        d.authorize(inst, e_attempt, d.W1, e_epoch, e_rev)          # D3a path: shared guard
+    with pytest.raises(psycopg.Error, match="CONNECTION_ISSUE"):
+        b.authorize_send(inst, f_attempt, d.W1, f_epoch, f_rev)     # merged t179: shared guard
     assert d.attempt_row(inst, e_attempt)[0] == "claimed"
-    assert c_attempt not in payer.submits and e_attempt not in payer.submits
+    assert d.attempt_row(inst, f_attempt)[0] == "claimed"
+    assert not {c_attempt, e_attempt, f_attempt} & set(payer.submits)
     # the same eligible alternate operation AFTER the denial, on an equivalent fixture:
     # the same exact outcome
     published(inst, x2_ref)
@@ -540,3 +545,138 @@ def test_d3b_b14_classified_error_recovered_after_lost_reply(install: b.D3BInsta
     b.advance(inst, payer, 60)
     assert run(inst, payer, ref, key, b.W1) == "settled"
     assert len(ids(inst, ref)) == 2 and len(payer.receipts) == 2
+
+
+# --- r1 (Codex 2026-11-30T18:52:08Z): deadline at dispatch, settings, slice-1 baseline ------
+
+def test_d3b_b10_retry_claimed_in_time_authorized_too_late(install: b.D3BInstall) -> None:
+    """A retry claimed before the deadline but authorized after it never dispatches, on any
+    path (checked in the order D3a, t179, v2). The D3a authorize and the merged t179 raise
+    RETRY_DEADLINE_PASSED and leave their attempts claimed; v2 cancels it
+    (`retry_deadline_passed`; budget exhausted `deadline`; one staff item for that attempt,
+    unchanged by a repeated authorize). Zero submits."""
+    inst = d.ready(install)
+    rows = []
+    for _path in ("v2", "t179", "d3a"):
+        ref, key, rev = deadline_appt(inst)
+        payer = b.SimPayer({(OP, 1): "transient"})
+        assert run(inst, payer, ref, key, b.W1) == "failed:transient"
+        rows.append((ref, key, rev, payer))
+    shared = rows[0][3].clock
+    for _ref, _key, _rev, p in rows:
+        p.clock = shared
+    b.advance(inst, rows[0][3], 62)                     # due: the retry may be claimed
+    claimed = []
+    for ref, key, rev, _p in rows:
+        got = b.claim_v2(inst, ref, key, rev, d.W2)
+        assert d.outcome(got) == "inserted", got
+        claimed.append((str(got["attempt_id"]), int(got["lease_epoch"])))
+    b.advance(inst, rows[0][3], 40)                     # T+102: past the T+90 deadline
+
+    (_a, _k, a_rev, _p), (a_attempt, a_epoch) = rows[2], claimed[2]
+    with pytest.raises(psycopg.Error, match="RETRY_DEADLINE_PASSED"):
+        d.authorize(inst, a_attempt, d.W2, a_epoch, a_rev)
+    (_t, _k, t_rev, _p), (t_attempt, t_epoch) = rows[1], claimed[1]
+    with pytest.raises(psycopg.Error, match="RETRY_DEADLINE_PASSED"):
+        b.authorize_send(inst, t_attempt, d.W2, t_epoch, t_rev)
+    assert d.attempt_row(inst, t_attempt)[0] == "claimed"
+    assert d.attempt_row(inst, a_attempt)[0] == "claimed"
+    (v_ref, _k, v_rev, _p), (v_attempt, v_epoch) = rows[0], claimed[0]
+    got = b.authorize_send_v2(inst, v_attempt, d.W2, v_epoch, v_rev)
+    assert (d.outcome(got), got["reason"]) == ("cancelled", "retry_deadline_passed")
+    assert d.outcome(b.authorize_send_v2(inst, v_attempt, d.W2, v_epoch, v_rev)) \
+        != "authorized"
+    assert b.budget(inst, v_ref)["exhausted_reason"] == "deadline"
+    assert [w for w in b.staff_work(inst, v_ref) if w[0] == v_attempt] == [
+        (v_attempt, "deadline", True)]
+
+    for (_r, _k, _v, p), (attempt, _e) in zip(rows, claimed, strict=True):
+        assert attempt not in p.submits
+
+
+@pytest.mark.parametrize(("label", "assignment"), [
+    ("short_array", "retry_backoff_s = '[60, 300]'::jsonb"),
+    ("string_element", "retry_backoff_s = '[60, \"300\", 900]'::jsonb"),
+    ("null_element", "retry_backoff_s = '[60, null, 900]'::jsonb"),
+    ("negative_element", "retry_backoff_s = '[60, -1, 900]'::jsonb"),
+    ("too_large_element", "retry_backoff_s = '[60, 300, 604801]'::jsonb"),
+    ("not_array", "retry_backoff_s = pg_catalog.jsonb_build_object('a', 60)"),
+    ("max_above_array", "max_retries = 4"),
+    ("max_too_high", "max_retries = 11, retry_backoff_s = '[1,1,1,1,1,1,1,1,1,1,1]'::jsonb"),
+])
+def test_d3b_settings_invalid_write_keeps_last_valid(install: b.D3BInstall, label: str,
+                                                     assignment: str) -> None:
+    inst = d.ready(install)
+    before = b.retry_settings(inst)
+    with pytest.raises(psycopg.Error, match="RETRY_SETTINGS_INVALID"):
+        d.q(inst, "UPDATE {s}.m05_av_settings SET " + assignment)
+    assert b.retry_settings(inst) == before, label
+
+
+def test_d3b_settings_nondefault_valid_configuration_is_used(install: b.D3BInstall) -> None:
+    """backoff [10, 20], max 2: gaps 10 then 20, the third transient exhausts the budget
+    with no next due; three receipts."""
+    inst, ref, key, rev = setup(install)
+    d.q(inst, "UPDATE {s}.m05_av_settings SET retry_backoff_s = '[10, 20]'::jsonb,"
+        " max_retries = 2")
+    assert b.retry_settings(inst)["max_retries"] == 2
+    payer = b.SimPayer({(OP, n): "transient" for n in (1, 2, 3)})
+    assert run(inst, payer, ref, key, b.W1) == "failed:transient"
+    b.advance(inst, payer, 10)
+    assert run(inst, payer, ref, key, b.W1) == "failed:transient"
+    b.advance(inst, payer, 20)
+    assert run(inst, payer, ref, key, b.W1) == "failed:transient"
+    attempts = ids(inst, ref)
+    assert [gap(b.failure(inst, a)) for a in attempts[:2]] == [10, 20]
+    assert b.budget(inst, ref) == {"used": 2, "next_due_at": None, "exhausted": True,
+                                   "exhausted_reason": "budget"}
+    guard_refuses(inst, ref, key, rev)
+    assert len(payer.receipts) == 3
+
+
+@pytest.fixture
+def baseline(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
+             m05_reset: Any) -> Iterator[b.D3B1Install]:
+    yield from b.module_install_baseline(request, m02_ids, m05_reset,
+                                         f"d3bs1base:{request.node.name}")
+
+
+def test_d3b_slice1_baseline_upgrades_with_t179_unchanged(baseline: b.D3B1Install) -> None:
+    """t179 is byte-identical to the definition merged in #125 in both registries; a tenant
+    at the slice-1 baseline (t180) holding a bound dispatched attempt upgrades to the full
+    registry with that attempt and the installed t179 function unchanged, and then
+    classifies and recovers through the slice-2 path."""
+    import hashlib
+
+    from haloflow.m05.av_recovery_units import D3B_TENANT_MIGRATIONS
+
+    unit = D3B_TENANT_MIGRATIONS["t179_m05_av_authorize_send"]
+    assert hashlib.sha256(unit.template.encode()).hexdigest() == b.T179_MERGED_SHA256
+    full, base = b.d3b_registry(), b.d3b1_registry()
+    assert int(base.target_version) == 180 and int(full.target_version) > 180
+
+    inst = d.ready(baseline)
+    ref, key, rev = appt(inst)
+    published(inst, ref)
+    got = d.claim(inst, ref, key, rev, d.W1)
+    attempt, epoch = str(got["attempt_id"]), int(got["lease_epoch"])
+    assert d.outcome(b.authorize_send(inst, attempt, d.W1, epoch, rev)) == "authorized"
+    fn = ("SELECT pg_catalog.pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc AS p"
+          " JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace"
+          " WHERE n.nspname = %s AND p.proname = 'm05_av_authorize_send'")
+    before_fn = d.q(inst, fn, (inst.schema,))
+    before_row = d.q(inst, "SELECT state, owner, lease_epoch, submit_by, send_transport,"
+                     " send_guarantees FROM {s}.m05_av_attempts WHERE attempt_id = %s",
+                     (attempt,))
+
+    b.upgrade_to_d3b(inst)
+
+    assert d.q(inst, fn, (inst.schema,)) == before_fn
+    assert d.q(inst, "SELECT state, owner, lease_epoch, submit_by, send_transport,"
+               " send_guarantees FROM {s}.m05_av_attempts WHERE attempt_id = %s",
+               (attempt,)) == before_row
+    ref2, key2, _rev2 = appt(inst)
+    payer = b.SimPayer({(OP, 1): "transient"})
+    assert run(inst, payer, ref2, key2, b.W1) == "failed:transient"
+    b.advance(inst, payer, 60)
+    assert run(inst, payer, ref2, key2, b.W1) == "settled"

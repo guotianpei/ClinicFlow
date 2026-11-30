@@ -182,6 +182,21 @@ additions in `codex_d3b-slice2-interface-review.md`). Rows in test_d3b_classify_
   record per (payer, operation) (traced by B13).
 - `m05_av_resume({operation_ref})` (existing restriction authority, kind `resume`): clears
   an earlier pause of that operation only; never a revocation or a connection issue.
+- SLICE 2 r1 (Codex 2026-11-30T18:52:08Z, `codex_d3b-slice1-final-slice2-green-review.md`):
+  t179 `m05_av_authorize_send` stays exactly as merged in #125 (template sha256 pinned
+  below). A new versioned gateway `m05_av_authorize_send_v2` (after t181) has the same
+  command, outcomes and binding, and additionally cancels a claimed attempt - `cancelled`
+  with reason `connection_issue` or `retry_deadline_passed` (a retry whose deadline passed
+  between claim and authorize: budget exhausted `deadline`, staff work for that attempt,
+  once). The worker uses v2. The shared claimed -> dispatched guard covers every earlier
+  caller (t179 and D3a authorize): it raises CONNECTION_ISSUE or RETRY_DEADLINE_PASSED and
+  the attempt stays claimed.
+  Settings are validated atomically at write (a BEFORE INSERT/UPDATE guard on
+  m05_av_settings raising RETRY_SETTINGS_INVALID): retry_backoff_s an array of at least
+  max_retries elements, every element a JSON number with 0 <= value <= 604800;
+  max_retries 0..10. A refused write leaves the last valid settings.
+  `build_synthetic_registry(..., include_d3b=True, include_d3b2=False)` is the slice-1
+  baseline (target t180) from which a tenant upgrades to the full D3b registry.
 - Worker: claim through claim_v2 (a refusal is returned as its outcome string); an INT-02
   `{status: error, error: {class, code}}` from submit or from a received lookup -> fail(class,
   code), never receive; a known class only, else fail(malformed, error_class); a result
@@ -228,6 +243,17 @@ def d3b_registry() -> Any:
 
     return build_synthetic_registry(include_el1=True, include_el2=True, include_d3a=True,
                                     include_d3b=True)
+
+
+def d3b1_registry() -> Any:
+    """The slice-1 baseline (t174..t180), as merged in #125."""
+    from haloflow.synthetic.composition import build_synthetic_registry
+
+    return build_synthetic_registry(include_el1=True, include_el2=True, include_d3a=True,
+                                    include_d3b=True, include_d3b2=False)
+
+
+T179_MERGED_SHA256: Final = "f0b3a47db289b4632aa14a30c4a36a7f70e134dd42a7bfde8e1df26c7ed95bf6"
 
 
 def d3b_catalog() -> Any:
@@ -282,6 +308,42 @@ def module_install(request: Any, ids: m02_support.Identities,
     reset(tenant)
     try:
         yield D3BInstall(ids, tenant)
+    finally:
+        reset(tenant)
+
+
+class D3B1Install(D3BInstall):
+    """A synthetic tenant provisioned at the slice-1 baseline (t180), for upgrade rows."""
+
+    def require(self) -> None:
+        if not self._attempted:
+            self._attempted = True
+            try:
+                import sh2_support as sh2
+                import si_support as si
+                from staff_support import staff_manifest
+
+                registry = d3b1_registry()
+                m02_support.provision_sync(self.ids, registry, self.tenant,
+                                           supported=frozenset({int(registry.target_version)}),
+                                           manifest=staff_manifest())
+                sa.admin(self, sa.SA_TEST_PROFILE_SQL.format(schema=self.schema))
+                sa.admin(self, si.si_test_profile_sql().format(schema=self.schema))
+                sh2.settings_raw(self, clinic_display_name=sh2.CLINIC, clinic_tz=e2.NY)
+            except Exception as error:  # noqa: BLE001 - reported in each row's body
+                self._error = error
+        if self._error is not None:
+            raise AssertionError(f"D3b slice-1 baseline installation failed: "
+                                 f"{type(self._error).__name__}") from self._error
+
+
+def module_install_baseline(request: Any, ids: m02_support.Identities,
+                            reset: Callable[[tuple[str, str]], None],
+                            label: str) -> Iterator[D3B1Install]:
+    tenant = m02_support.tenant_for(f"{request.module.__name__}:{label}")
+    reset(tenant)
+    try:
+        yield D3B1Install(ids, tenant)
     finally:
         reset(tenant)
 
@@ -350,6 +412,23 @@ def fail(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int, failur
          failure_code: str = "sim_code") -> dict[str, Any]:
     return d.gw(install, "m05_av_fail", attempt_id=attempt_id, worker=worker,
                 lease_epoch=epoch, failure_class=failure_class, failure_code=failure_code)
+
+
+def authorize_send_v2(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int,
+                      context_revision: int) -> dict[str, Any]:
+    return d.gw(install, "m05_av_authorize_send_v2", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, expected_context_revision=context_revision,
+                send_transport=SIM_TRANSPORT, send_guarantees=list(GUARANTEES))
+
+
+SETTINGS_COLUMNS: Final = ("retry_backoff_s", "max_retries", "deadline_lead_s")
+
+
+def retry_settings(install: d.D3AInstall) -> dict[str, Any]:
+    got = d.q(install, "SELECT retry_backoff_s, max_retries, deadline_lead_s"
+              " FROM {s}.m05_av_settings")
+    assert len(got) == 1, got
+    return dict(zip(SETTINGS_COLUMNS, got[0], strict=True))
 
 
 def claim_v2(install: d.D3AInstall, ref: str, key: str, rev: int, worker: str, *,
