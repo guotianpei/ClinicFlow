@@ -22,10 +22,13 @@ PINS (new `haloflow.m01.provisioning.upgrader`):
   reason_code="tenant_upgraded")` (the provisioning request's shape).
 - `UpgradeOutcome(tenant_id, from_version, to_version, applied_migrations, published)`.
 - Refusals raise `TenantUpgradeFailed(reason_code)`; migration failures propagate as the
-  runner's `TenantMigrationFailed`. Codes: SCHEMA_VERSION_UNSUPPORTED (target not supported;
-  before any I/O), TENANT_NOT_FOUND, REGISTRY_TENANT_MISMATCH, UPGRADE_STATE_INVALID (not
-  active), UPGRADE_STALE_TARGET (recorded version above the target, or applied ledger units
-  beyond the target registry), VERIFICATION_FAILED, UPGRADE_CONFLICT (compare-and-set lost).
+  runner's `TenantMigrationFailed`. A database error during publication raises
+  `TenantUpgradeFailed("REGISTRY_WRITE_FAILED")` chained `from` the database error
+  (`__cause__`), as provisioning's activation does. Codes:
+  SCHEMA_VERSION_UNSUPPORTED (target not supported; before any I/O), TENANT_NOT_FOUND,
+  REGISTRY_TENANT_MISMATCH, UPGRADE_STATE_INVALID (not active), UPGRADE_STALE_TARGET
+  (recorded version above the target, or applied ledger units beyond the target registry),
+  VERIFICATION_FAILED, UPGRADE_CONFLICT (compare-and-set lost), REGISTRY_WRITE_FAILED.
 - Order: validate -> role safety -> under the runner's tenant advisory lock: read the row ->
   apply -> verify (ledger exactly the registry at its checksums + the installed-state
   comparator) -> publish the version and one `active -> active` history row in ONE
@@ -341,11 +344,34 @@ def test_m01_u06b_ledger_ahead_of_a_lagging_record_refuses_the_stale_target(
 
 # --- U07 unsupported target; U08 non-active tenant ------------------------------------------
 
-def test_m01_u07_unsupported_target_refused_before_any_change(old_tenant: d.D3AInstall) -> None:
+def test_m01_u07_unsupported_target_refused_before_any_io(old_tenant: d.D3AInstall) -> None:
+    """The upgrader's two connection factories and the runner's fail if called at all: the
+    refusal happens before any I/O."""
+    from staff_support import staff_manifest
+
+    from haloflow.m01.provisioning import TenantMigrationRunner
+    from haloflow.m01.provisioning.upgrader import TenantUpgradeFailed, TenantUpgrader
+
     inst = d.ready(old_tenant)
     before = applied(inst)
-    assert failure_code(inst, new_registry(), supported=frozenset({OLD})) \
-        == "SCHEMA_VERSION_UNSUPPORTED"
+    calls: list[str] = []
+
+    def refusing(name: str) -> Any:
+        async def connect() -> Any:
+            calls.append(name)
+            raise AssertionError(f"{name} connection factory called before refusal")
+
+        return connect
+
+    runner = TenantMigrationRunner(refusing("runner"), new_registry(),
+                                   manifest=staff_manifest())
+    upgrader = TenantUpgrader(refusing("provisioner"), refusing("migrator"), runner,
+                              supported_schema_versions=frozenset({OLD}),
+                              manifest=staff_manifest())
+    with pytest.raises(TenantUpgradeFailed) as raised:
+        asyncio.run(upgrader.upgrade(request_for(inst)))
+    assert raised.value.reason_code == "SCHEMA_VERSION_UNSUPPORTED"
+    assert calls == []
     assert applied(inst) == before and recorded(inst) == ("active", OLD)
 
 
@@ -367,29 +393,42 @@ def test_m01_u08_non_active_tenant_is_not_upgraded(old_tenant: d.D3AInstall) -> 
 
 def test_m01_u09_failed_publication_leaves_neither_version_nor_history(
         old_tenant: d.D3AInstall) -> None:
-    """A history write that fails (test trigger on a dedicated reason code) rolls back the
-    version update in the same transaction; a clean retry publishes once."""
+    """With the ordinary upgrade reason, a history write for THIS tenant fails with a
+    distinctive SQLSTATE and marker (test trigger). The upgrade fails with
+    REGISTRY_WRITE_FAILED whose cause is exactly that fault, and the version update in the
+    same transaction is rolled back: neither a version-only nor a history-only change
+    survives. Without the fault the retry publishes once."""
+    from haloflow.m01.provisioning.upgrader import TenantUpgradeFailed
+
     inst = d.ready(old_tenant)
     before_history = history(inst)
     trig = f"m01up_fail_{inst.schema}"
     sa.admin(inst, f"""
         CREATE FUNCTION shared.{trig}() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF NEW.reason_code = 'upgrade_publication_fault' THEN
-                RAISE EXCEPTION 'injected publication fault';
+            IF NEW.tenant_id = '{inst.tenant_id}' THEN
+                RAISE EXCEPTION USING ERRCODE = 'P0B09',
+                    MESSAGE = 'M01UP_INJECTED_PUBLICATION_FAULT';
             END IF;
             RETURN NEW;
         END $$;
         CREATE TRIGGER {trig} BEFORE INSERT ON shared.tenant_state_history
             FOR EACH ROW EXECUTE FUNCTION shared.{trig}();""")
     try:
-        with pytest.raises((psycopg.Error, Exception)):
-            upgrade(inst, new_registry(), reason="upgrade_publication_fault")
+        with pytest.raises(TenantUpgradeFailed) as raised:
+            upgrade(inst, new_registry())
+        assert raised.value.reason_code == "REGISTRY_WRITE_FAILED"
+        cause = raised.value.__cause__
+        assert isinstance(cause, psycopg.Error), cause
+        assert cause.sqlstate == "P0B09"
+        assert "M01UP_INJECTED_PUBLICATION_FAULT" in str(cause)
         assert recorded(inst) == ("active", OLD)          # no version-only update
         assert history(inst) == before_history            # no history-only row
+        assert max(applied(inst)) == "t180_m05_av_test_clock_offset"   # migration stood
     finally:
         sa.admin(inst, f"DROP TRIGGER {trig} ON shared.tenant_state_history;"
                        f" DROP FUNCTION shared.{trig}()")
     outcome = upgrade(inst, new_registry())
-    assert outcome.published and recorded(inst) == ("active", NEW)
-    assert len(history(inst)) == len(before_history) + 1
+    assert (outcome.published, outcome.applied_migrations) == (True, ())
+    assert recorded(inst) == ("active", NEW)
+    assert history(inst) == [*before_history, ("active", "active", "tenant_upgraded")]
