@@ -178,19 +178,18 @@ def test_d3b_b02_one_state_constant_and_reconcile_transitions(install: b.D3BInst
 # --- B03-B06 recovery and reconciliation (P1) ----------------------------------------------
 
 def test_d3b_b03_crash_before_handoff_reconciles_not_received(install: b.D3BInstall) -> None:
-    """A20a extended: W1 commits `dispatched` and dies before hand-off; after the lease
-    expires W2 takes over, reconciles by the original id (lookup: not_received) and never
-    submits it; the next run claims a fresh attempt id: one receipt for the identity."""
-    inst, ref, key, _rev = setup(install)
-    payer = b.SimPayer({(b.MEMBERSHIP_OP, 1): "crash_before"})
-    assert run(inst, payer, ref, key, b.W1) == "crashed"
-    original = only_attempt(inst, ref)
-    assert d.attempt_row(inst, original)[0] == "dispatched"
-    assert payer.receipts == {} and payer.submits == [original]
+    """A20a extended (Codex 2026-11-30T02:33:39Z): the original attempt is committed
+    `dispatched` by real claim and authorize transactions and the worker dies BEFORE
+    invoking submit, so the payer never sees it. After the lease expires W2 takes over and
+    reconciles by the original id (lookup: not_received), never submitting it; the next run
+    claims a fresh attempt id: exactly one submit and one receipt for the identity."""
+    inst, ref, key, rev = setup(install)
+    original, _epoch = dispatched(inst, ref, key, rev)          # committed; no port call
+    payer = b.SimPayer()
     d.expire_lease(inst, original)
 
     assert run(inst, payer, ref, key, b.W2) == "not_received"
-    assert payer.submits == [original]                       # never re-submitted
+    assert payer.submits == [] and payer.receipts == {}       # never submitted
     assert payer.lookups == [original]
     assert d.attempt_row(inst, original)[:4] == ("failed", b.W2, 2, "not_received")
     assert b.recovery(inst, original)["reconcile_outcome"] == "not_received"
@@ -201,9 +200,9 @@ def test_d3b_b03_crash_before_handoff_reconciles_not_received(install: b.D3BInst
     assert [r[1] for r in rows] == ["failed", "settled"]
     fresh = str(rows[1][0])
     assert fresh != original
-    assert list(payer.receipts) == [fresh]                    # one receipt overall
-    assert payer.submits == [original, fresh]
-    assert original not in payer.receipts
+    assert payer.submits == [fresh]                           # exactly one submit
+    assert list(payer.receipts) == [fresh]                    # exactly one receipt
+    assert payer.lookups == [original]
     assert [(r[0], r[1]) for r in b.evidence_for(inst, fresh)] == [
         (key, int(d.q(inst, "SELECT context_revision FROM {s}.m05_av_attempts"
                       " WHERE attempt_id = %s", (fresh,))[0][0]))]

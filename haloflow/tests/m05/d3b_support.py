@@ -92,10 +92,11 @@ Worker
   A run that finds the question answered after reassessment returns the D3a advisory
   `skip:adequate_evidence` and makes no port call.
 
-Deviation from packet v1 section 2, disclosed: the scripted payer is a TEST FIXTURE
-(`SimPayer` below) so the receipt oracle is not written by the implementation; the source
-need not ship `av_sim_payer.py` for these rows. Slice 1 has the payer return INT-02 results
-directly; adapter normalization is pinned with B29.
+Deviation from packet v1 section 2, accepted by Codex 2026-11-30T02:33:39Z: the scripted
+payer used as the effect oracle is a TEST FIXTURE (`SimPayer` below), so the oracle is not
+written by the implementation. The runnable synthetic payer (`m05/av_sim_payer.py`) remains
+a D3b deliverable. Slice 1 has the fixture return INT-02 results directly; adapter
+normalization is pinned with B29.
 """
 
 from __future__ import annotations
@@ -347,8 +348,9 @@ class SimPayer:
     `script[(operation_ref, n)]` (n = 1-based submit ordinal for that operation) is one of:
     `ok` (default: receipt, INT-02 answered result echoing the request's question key),
     `timeout_before_send` (no receipt; raises NotSent), `timeout_after_accept` (receipt;
-    raises TimeoutError), `timeout_not_received` (no receipt; raises TimeoutError),
-    `crash_before` (no receipt; the worker process dies: e2.Crash).
+    raises TimeoutError), `timeout_not_received` (no receipt; raises TimeoutError).
+    A crash before the port is NOT a payer fault: B03 commits `dispatched` through the real
+    claim/authorize gateways and never invokes submit (Codex 2026-11-30T02:33:39Z).
     `lookup_script` is consumed one entry per lookup (`unknown` forces an unknown answer);
     when it is exhausted lookup answers truthfully from the receipt log.
     `submits` counts every submit invocation; `receipts` maps accepted attempt ids to the
@@ -368,8 +370,6 @@ class SimPayer:
         op = str(request["operation_ref"])
         self._per_op[op] = self._per_op.get(op, 0) + 1
         kind = self.script.get((op, self._per_op[op]), "ok")
-        if kind == "crash_before":
-            raise e2.Crash()
         if kind == "timeout_before_send":
             raise recovery_module().NotSent()
         if kind == "timeout_not_received":
