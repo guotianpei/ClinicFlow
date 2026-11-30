@@ -675,8 +675,19 @@ def test_d3b_slice1_baseline_upgrades_with_t179_unchanged(baseline: b.D3B1Instal
     assert d.q(inst, "SELECT state, owner, lease_epoch, submit_by, send_transport,"
                " send_guarantees FROM {s}.m05_av_attempts WHERE attempt_id = %s",
                (attempt,)) == before_row
-    ref2, key2, _rev2 = appt(inst)
-    payer = b.SimPayer({(OP, 1): "transient"})
-    assert run(inst, payer, ref2, key2, b.W1) == "failed:transient"
-    b.advance(inst, payer, 60)
-    assert run(inst, payer, ref2, key2, b.W1) == "settled"
+    # After the upgrade, through the gateways (as the FX4/FX5 upgrade rows do; the worker
+    # runtime is not re-activated for an upgraded test tenant): classify, then recover.
+    ref2, key2, rev2 = appt(inst)
+    a1, e1 = claimed_v2(inst, ref2, key2, rev2)
+    assert d.outcome(b.authorize_send_v2(inst, a1, d.W1, e1, rev2)) == "authorized"
+    assert d.outcome(b.fail(inst, a1, d.W1, e1, "transient", "sim_transient")) == "failed"
+    assert gap(b.failure(inst, a1)) == 60
+    assert d.outcome(b.claim_v2(inst, ref2, key2, rev2, d.W1)) == "retry_not_due"
+    b.set_db_offset(inst, 61)
+    a2 = b.claim_v2(inst, ref2, key2, rev2, d.W1)
+    assert d.outcome(a2) == "inserted"
+    granted = b.authorize_send_v2(inst, str(a2["attempt_id"]), d.W1, int(a2["lease_epoch"]),
+                                  rev2)
+    assert d.outcome(granted) == "authorized"
+    assert d.outcome(b.receive(inst, str(a2["attempt_id"]), d.W1, int(a2["lease_epoch"]),
+                               b.answered(key2))) == "settled"

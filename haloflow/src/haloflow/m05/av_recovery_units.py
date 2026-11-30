@@ -475,19 +475,7 @@ _SEND_PARSE: Final = (_text_field("send_transport", "v_transport", _TRANSPORT_RE
 """).replace("@@GUARANTEES@@", sql_list(SEND_GUARANTEES))
 _D3A_DISPATCH: Final = ("    UPDATE {schema}.m05_av_attempts SET state = 'dispatched',"
                         " updated_at = v_now\n")
-# Slice 2 (Codex 2026-11-30T14:53:44Z): an attempt claimed before a connection denial on its
-# payer/operation is cancelled here, never dispatched (av_connection_open is created by the
-# slice-2 migrator t181; every D3b tenant is at a target that includes it).
-_SEND_CONNECTION: Final = r"""    IF {schema}.av_connection_open(v_ref, v_a.context_revision,
-                                   v_a.operation_ref) THEN
-""" + _terminal("cancelled", "'connection_issue'").replace("\n    ", "\n        ") + r"""
-        PERFORM {schema}.av_audit('gate_cancelled', v_worker, v_ref, v_attempt,
-            v_a.context_revision, v_c.generation, pg_catalog.jsonb_build_object(
-                'reason', 'connection_issue', 'lease_epoch', v_epoch));
-        RETURN """ + _out(outcome="'cancelled'", reason="'connection_issue'") + r""";
-    END IF;
-"""
-_SEND_DISPATCH: Final = _SEND_CONNECTION + (
+_SEND_DISPATCH: Final = (
     "    v_submit_by := {schema}.av_now() OPERATOR(pg_catalog.+) make_interval(secs => "
     + str(SEND_WINDOW_S) + ");\n"
     "    UPDATE {schema}.m05_av_attempts SET state = 'dispatched', updated_at = v_now,\n"

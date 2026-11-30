@@ -14,6 +14,13 @@ pins v1 (31bb53d2) as accepted by Codex 2026-11-30T14:37:30Z with his additions
   guard (CONNECTION_ISSUE) so an attempt claimed before a denial cannot be dispatched by the
   unchanged D3a authorize either.
 - t182 `m05_av_fail` (T15/T16), t183 `m05_av_claim_v2`, t184 `m05_av_resume`.
+- t185 `m05_av_authorize_send_v2` (Codex 2026-11-30T18:52:08Z): t179 - unchanged, as merged
+  in #125 - plus a clean cancel for `connection_issue` and `retry_deadline_passed` (a retry
+  claimed in time and authorized after the deadline: budget exhausted, staff work once).
+  Earlier callers (t179, D3a authorize) are covered by the shared dispatch guard, which
+  raises CONNECTION_ISSUE or RETRY_DEADLINE_PASSED.
+- Settings are validated at write by a guard on `m05_av_settings` (RETRY_SETTINGS_INVALID):
+  retry_backoff_s an array of at least max_retries numbers in [0, 604800]; max_retries 0..10.
 
 Time: eligibility and the retry arithmetic read av_now() (the slice-1 test seam); `failed_at`
 is that anchored instant. Audit and every other timestamp keep clock_timestamp().
@@ -28,6 +35,7 @@ from typing import Final
 
 from haloflow.m01.provisioning.roles import RUNTIME_ROLE
 from haloflow.m01.provisioning.units import UnitDefinition, UnitDefinitions
+from haloflow.m05.av_recovery_units import _AUTHORIZE_SEND
 from haloflow.m05.av_states import TERMINAL, UNRESOLVED, sql_list
 from haloflow.m05.av_units import (
     _ATTEMPT_DECLARE,
@@ -166,6 +174,35 @@ BEGIN
     RETURN NULL;
 END;
 $body$;
+-- A RETRY (the identity's budget has been used) whose deadline has passed.
+CREATE FUNCTION {schema}.av_retry_late(p_ref uuid, p_identity text) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT EXISTS (SELECT 1 FROM {schema}.m05_av_retry_budget AS b
+                WHERE b.operation_identity = p_identity AND b.used > 0)
+       AND {schema}.av_now() > {schema}.av_deadline(p_ref)
+$body$;
+CREATE FUNCTION {schema}.av_settings_guard() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+BEGIN
+    IF NEW.max_retries IS NULL OR NEW.max_retries NOT BETWEEN 0 AND 10
+       OR NEW.deadline_lead_s IS NULL OR NEW.deadline_lead_s < 0
+       OR pg_catalog.jsonb_typeof(NEW.retry_backoff_s) IS DISTINCT FROM 'array'
+       OR pg_catalog.jsonb_array_length(NEW.retry_backoff_s) < NEW.max_retries
+       OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(NEW.retry_backoff_s) AS e(v)
+                   WHERE pg_catalog.jsonb_typeof(e.v) IS DISTINCT FROM 'number'
+                      OR (e.v #>> '{}')::numeric NOT BETWEEN 0 AND 604800) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'RETRY_SETTINGS_INVALID';
+    END IF;
+    RETURN NEW;
+END;
+$body$;
+CREATE TRIGGER m05_av_settings_retry_guard
+    BEFORE INSERT OR UPDATE ON {schema}.m05_av_settings
+    FOR EACH ROW EXECUTE FUNCTION {schema}.av_settings_guard();
 CREATE FUNCTION {schema}.av_insert_guard() RETURNS trigger
     LANGUAGE plpgsql SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
@@ -192,10 +229,14 @@ CREATE FUNCTION {schema}.av_dispatch_guard() RETURNS trigger
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
 BEGIN
-    IF OLD.state = 'claimed' AND NEW.state = 'dispatched'
-       AND {schema}.av_connection_open(NEW.appointment_ref, NEW.context_revision,
+    IF OLD.state = 'claimed' AND NEW.state = 'dispatched' THEN
+        IF {schema}.av_connection_open(NEW.appointment_ref, NEW.context_revision,
                                        NEW.operation_ref) THEN
-        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'CONNECTION_ISSUE';
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'CONNECTION_ISSUE';
+        END IF;
+        IF {schema}.av_retry_late(NEW.appointment_ref, NEW.operation_identity) THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'RETRY_DEADLINE_PASSED';
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -218,7 +259,8 @@ $body$;
 REVOKE ALL ON FUNCTION {schema}.av_context_payer(uuid, integer),
     {schema}.av_connection_open(uuid, integer, text), {schema}.av_deadline(uuid),
     {schema}.av_eligibility(uuid, integer, text, text), {schema}.av_insert_guard(),
-    {schema}.av_dispatch_guard(), {schema}.av_staff_work(uuid, text, timestamptz)
+    {schema}.av_dispatch_guard(), {schema}.av_staff_work(uuid, text, timestamptz),
+    {schema}.av_retry_late(uuid, text), {schema}.av_settings_guard()
     FROM PUBLIC;
 
 -- t181:step:grants
@@ -230,7 +272,8 @@ GRANT DELETE ON {schema}.m05_av_restrictions TO haloflow_m05_owner;
 GRANT EXECUTE ON FUNCTION {schema}.av_context_payer(uuid, integer),
     {schema}.av_connection_open(uuid, integer, text), {schema}.av_deadline(uuid),
     {schema}.av_eligibility(uuid, integer, text, text),
-    {schema}.av_staff_work(uuid, text, timestamptz) TO haloflow_m05_owner;
+    {schema}.av_staff_work(uuid, text, timestamptz), {schema}.av_retry_late(uuid, text)
+    TO haloflow_m05_owner;
 """.replace("@@REASONS@@", sql_list(WORK_REASONS)).replace("@@UNRESOLVED@@", _U)
 
 # --- t182 fail (T15/T16) -----------------------------------------------------------------
@@ -387,12 +430,46 @@ _RESUME: Final = _gateway(("operation_ref",), """
     RETURN """ + _out(outcome="'resumed'", pauses_cleared="v_cleared",
                       restrictions_version="v_version OPERATOR(pg_catalog.+) 1") + ";")
 
+# --- t185 authorize_send_v2 -------------------------------------------------------------
+# t179 (unchanged, as merged in #125) with two clean cancels before the dispatch UPDATE.
+
+_SEND_ANCHOR: Final = "    v_submit_by := {schema}.av_now()"
+_V2_CANCELS: Final = r"""    IF {schema}.av_connection_open(v_ref, v_a.context_revision,
+                                   v_a.operation_ref) THEN
+""" + _terminal("cancelled", "'connection_issue'") + r"""
+        PERFORM {schema}.av_audit('gate_cancelled', v_worker, v_ref, v_attempt,
+            v_a.context_revision, v_c.generation, pg_catalog.jsonb_build_object(
+                'reason', 'connection_issue', 'lease_epoch', v_epoch));
+        RETURN """ + _out(outcome="'cancelled'", reason="'connection_issue'") + r""";
+    END IF;
+    IF {schema}.av_retry_late(v_ref, v_a.operation_identity) THEN
+""" + _terminal("cancelled", "'retry_deadline_passed'") + r"""
+        UPDATE {schema}.m05_av_retry_budget
+           SET exhausted = true, exhausted_reason = 'deadline', updated_at = v_now
+         WHERE operation_identity = v_a.operation_identity;
+        PERFORM {schema}.av_staff_work(v_attempt, 'deadline', v_now);
+        PERFORM {schema}.av_audit('gate_cancelled', v_worker, v_ref, v_attempt,
+            v_a.context_revision, v_c.generation, pg_catalog.jsonb_build_object(
+                'reason', 'retry_deadline_passed', 'lease_epoch', v_epoch));
+        RETURN """ + _out(outcome="'cancelled'", reason="'retry_deadline_passed'") + r""";
+    END IF;
+"""
+
+
+def _derive_v2(source: str) -> str:
+    assert source.count(_SEND_ANCHOR) == 1
+    return source.replace(_SEND_ANCHOR, _V2_CANCELS + _SEND_ANCHOR)
+
+
+_AUTHORIZE_SEND_V2: Final = _derive_v2(_AUTHORIZE_SEND)
+
 # --- registration -------------------------------------------------------------------------
 
 GATEWAYS: Final = (
     ("t182_m05_av_fail", "m05_av_fail", _FAIL),
     ("t183_m05_av_claim_v2", "m05_av_claim_v2", _CLAIM_V2),
     ("t184_m05_av_resume", "m05_av_resume", _RESUME),
+    ("t185_m05_av_authorize_send_v2", "m05_av_authorize_send_v2", _AUTHORIZE_SEND_V2),
 )
 
 _ALL: Final[dict[str, str | UnitDefinition]] = {

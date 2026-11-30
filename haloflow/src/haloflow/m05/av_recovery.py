@@ -35,6 +35,8 @@ Slice-1 corrections (Codex REVISE 2026-11-30T03:14:30Z; red 22a8a1d accepted 13:
 
 Slice 2 (classified recovery; red ca99b6a accepted 2026-11-30T14:56:22Z):
 
+- Authorization goes through `authorize_send_v2` (t185): t179's binding plus a clean
+  cancel when a connection issue or the retry deadline arrived after the claim.
 - Claims go through `claim_v2`; a refusal (route_blocked, connection_issue,
   retry_exhausted, retry_deadline_passed, retry_not_due) is the run's outcome, with no row.
 - An INT-02 `{status: "error", error: {class, code}}` - from submit, or from a received
@@ -140,7 +142,7 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             epoch = int(taken["lease_epoch"])
             if taken.get("state") != "claimed":
                 return await self._reconcile(context, attempt, epoch)
-        granted = await svc.call(context, "authorize_send", attempt_id=attempt,
+        granted = await svc.call(context, "authorize_send_v2", attempt_id=attempt,
                                  worker=self._worker, lease_epoch=epoch,
                                  expected_context_revision=revision,
                                  send_transport=self._transport,
