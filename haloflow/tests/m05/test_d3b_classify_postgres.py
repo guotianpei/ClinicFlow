@@ -37,6 +37,7 @@ pytestmark = pytest.mark.postgres
 PAST_WINDOW = b.SEND_WINDOW_S + b.SKEW_S + 1
 OP = b.MEMBERSHIP_OP
 ANTHEM, SENTARA = "SYN-ANTHEM", "SYN-SENTARA"
+ALT_OP = "SIM.generic_elig.v1"
 
 
 @pytest.fixture
@@ -98,6 +99,69 @@ def guard_refuses(inst: d.D3AInstall, ref: str, key: str, rev: int) -> None:
     assert len(ids(inst, ref)) == before
 
 
+class Holder:
+    """Two real sessions with OBSERVED contention (Codex 14:53Z): session 1 runs `hold`
+    inside an open transaction and records its backend pid; session 2 runs `wait`. Before
+    release the main thread observes, within 5 s, a database session whose
+    pg_blocking_pids contains session 1's pid. Thread exceptions are re-raised; release and
+    join always happen."""
+
+    def __init__(self, inst: d.D3AInstall) -> None:
+        self.inst = inst
+        self.held, self.release = threading.Event(), threading.Event()
+        self.pid: int | None = None
+        self.results: dict[str, Any] = {}
+        self.errors: list[BaseException] = []
+
+    def run(self, hold: Any, wait: Any) -> dict[str, Any]:
+        def first() -> None:
+            try:
+                with sa.runtime_conn(self.inst) as conn, conn.transaction():
+                    self.pid = int(conn.info.backend_pid)
+                    self.results["first"] = hold(conn)
+                    self.held.set()
+                    self.release.wait(10)
+            except BaseException as error:  # noqa: BLE001 - re-raised in the main thread
+                self.errors.append(error)
+                self.held.set()
+
+        def second() -> None:
+            try:
+                self.held.wait(10)
+                if not self.errors:
+                    self.results["second"] = wait()
+            except BaseException as error:  # noqa: BLE001 - re-raised in the main thread
+                self.errors.append(error)
+
+        t1, t2 = threading.Thread(target=first), threading.Thread(target=second)
+        t1.start()
+        t2.start()
+        try:
+            assert self.held.wait(10), "session 1 never held its transaction"
+            if self.errors:
+                raise self.errors[0]
+            assert self.blocked_within(5.0), "session 2 never waited on session 1"
+            assert "second" not in self.results
+        finally:
+            self.release.set()
+            t1.join(15)
+            t2.join(15)
+        if self.errors:
+            raise self.errors[0]
+        assert not t1.is_alive() and not t2.is_alive()
+        return self.results
+
+    def blocked_within(self, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            got = d.q(self.inst, "SELECT count(*) FROM pg_catalog.pg_stat_activity AS a"
+                      " WHERE %s = ANY (pg_catalog.pg_blocking_pids(a.pid))", (self.pid,))
+            if int(got[0][0]) >= 1:
+                return True
+            time.sleep(0.05)
+        return False
+
+
 # --- B07 joins in every unresolved state, and a real two-session race ----------------------
 
 @pytest.mark.parametrize("state", ["acknowledged", "reconciling", "response_received",
@@ -127,37 +191,16 @@ def test_d3b_b07_equivalent_claims_join_every_unresolved_state(install: b.D3BIns
 
 
 def test_d3b_b07_two_session_claim_v2_race_joins_one_id(install: b.D3BInstall) -> None:
-    """Session 1 holds claim_v2 open inside its transaction; session 2's claim_v2 blocks on
-    the key row and, once session 1 commits, joins the same attempt id (5 s bounds)."""
+    """Session 1 holds claim_v2 open inside its transaction; session 2's claim_v2 is observed
+    waiting on session 1 (pg_blocking_pids), and once session 1 commits it joins the same
+    attempt id."""
     inst, ref, key, rev = setup(install)
     published(inst, ref)
-    held, release = threading.Event(), threading.Event()
-    results: dict[str, dict[str, Any]] = {}
-    second_done: list[float] = []
-
-    def first() -> None:
-        with sa.runtime_conn(inst) as conn, conn.transaction():
-            results["first"] = d.gw_in(conn, inst, "m05_av_claim_v2", appointment_ref=ref,
-                                       question_key=key, context_revision=rev,
-                                       operation_ref=OP, request_digest="0" * 64,
-                                       worker=d.W1)
-            held.set()
-            release.wait(5)
-
-    def second() -> None:
-        held.wait(5)
-        results["second"] = b.claim_v2(inst, ref, key, rev, d.W2)
-        second_done.append(time.monotonic())
-
-    t1, t2 = threading.Thread(target=first), threading.Thread(target=second)
-    t1.start()
-    t2.start()
-    assert held.wait(5)
-    time.sleep(1.0)
-    assert not second_done, "session 2 did not block on session 1's uncommitted claim"
-    release.set()
-    t1.join(5)
-    t2.join(5)
+    results = Holder(inst).run(
+        lambda conn: d.gw_in(conn, inst, "m05_av_claim_v2", appointment_ref=ref,
+                             question_key=key, context_revision=rev, operation_ref=OP,
+                             request_digest="0" * 64, worker=d.W1),
+        lambda: b.claim_v2(inst, ref, key, rev, d.W2))
     assert d.outcome(results["first"]) == "inserted"
     assert d.outcome(results["second"]) == "joined"
     assert results["second"]["attempt_id"] == results["first"]["attempt_id"]
@@ -208,37 +251,18 @@ def test_d3b_b08_transient_twice_then_ok(install: b.D3BInstall) -> None:
 
 
 def test_d3b_b08_failure_and_claim_serialise(install: b.D3BInstall) -> None:
-    """A transient classification held open in session 1 blocks a competing claim_v2, which
-    then sees the committed schedule (retry_not_due) and creates no row."""
+    """A transient classification held open in session 1; a competing claim_v2 is observed
+    waiting on it (pg_blocking_pids), then sees the committed schedule (retry_not_due) and
+    creates no row."""
     inst, ref, key, rev = setup(install)
     attempt, epoch = claimed_v2(inst, ref, key, rev)
     assert d.outcome(b.authorize_send(inst, attempt, d.W1, epoch, rev)) == "authorized"
-    held, release = threading.Event(), threading.Event()
-    results: dict[str, dict[str, Any]] = {}
-    claim_done: list[float] = []
-
-    def failer() -> None:
-        with sa.runtime_conn(inst) as conn, conn.transaction():
-            results["fail"] = d.gw_in(conn, inst, "m05_av_fail", attempt_id=attempt,
-                                      worker=d.W1, lease_epoch=epoch,
-                                      failure_class="transient", failure_code="sim_transient")
-            held.set()
-            release.wait(5)
-
-    def claimer() -> None:
-        held.wait(5)
-        results["claim"] = b.claim_v2(inst, ref, key, rev, d.W2)
-        claim_done.append(time.monotonic())
-
-    t1, t2 = threading.Thread(target=failer), threading.Thread(target=claimer)
-    t1.start()
-    t2.start()
-    assert held.wait(5)
-    time.sleep(1.0)
-    assert not claim_done, "claim_v2 did not wait for the uncommitted classification"
-    release.set()
-    t1.join(5)
-    t2.join(5)
+    held = Holder(inst).run(
+        lambda conn: d.gw_in(conn, inst, "m05_av_fail", attempt_id=attempt, worker=d.W1,
+                             lease_epoch=epoch, failure_class="transient",
+                             failure_code="sim_transient"),
+        lambda: b.claim_v2(inst, ref, key, rev, d.W2))
+    results = {"fail": held["first"], "claim": held["second"]}
     assert (d.outcome(results["fail"]), results["fail"]["retry"]) == ("failed", "scheduled")
     assert d.outcome(results["claim"]) == "retry_not_due"
     assert ids(inst, ref) == [attempt]
@@ -373,7 +397,10 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     oth = d.ready(other)
     a_ref, a_key, _ = appt(inst, payer=ANTHEM)           # will be denied
     b_ref, b_key, b_rev = appt(inst, payer=ANTHEM)       # another question, same binding
-    c_ref, c_key, c_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial
+    c_ref, c_key, c_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (v3b)
+    e_ref, e_key, e_rev = appt(inst, payer=ANTHEM)       # claimed BEFORE the denial (D3a)
+    x1_ref, x1_key, x1_rev = appt(inst, payer=ANTHEM)    # alternate operation, before
+    x2_ref, x2_key, x2_rev = appt(inst, payer=ANTHEM)    # alternate operation, after
     s_ref, s_key, _ = appt(inst, payer=SENTARA)          # another payer
     o_ref, o_key, _ = appt(oth, payer=ANTHEM)            # another tenant
 
@@ -383,6 +410,11 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     assert len(pairs) == len(set(pairs)) and (ANTHEM, OP) in pairs
 
     c_attempt, c_epoch = claimed_v2(inst, c_ref, c_key, c_rev)
+    e_attempt, e_epoch = claimed_v2(inst, e_ref, e_key, e_rev)
+    # the eligible alternate operation on the same payer, BEFORE the denial: exact outcome
+    published(inst, x1_ref)
+    before = b.claim_v2(inst, x1_ref, x1_key, x1_rev, b.W2, operation_ref=ALT_OP)
+    assert d.outcome(before) == "inserted", before
 
     payer = b.SimPayer({(OP, 1): "access_denied"})
     assert run(inst, payer, a_ref, a_key, b.W1) == "failed:access_denied"
@@ -395,13 +427,19 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     assert ids(inst, b_ref) == []
     with pytest.raises(psycopg.Error, match="RETRY_NOT_ELIGIBLE"):
         d.claim(inst, b_ref, b_key, b_rev, b.W3)
-    # claimed before the denial, authorized after it: cancelled, nothing sent
+    # claimed before the denial, authorized after it, through BOTH paths: never dispatched
+    # (the insertion guard cannot cover an already claimed attempt)
     got = b.authorize_send(inst, c_attempt, d.W1, c_epoch, c_rev)
     assert (d.outcome(got), got["reason"]) == ("cancelled", "connection_issue")
-    assert c_attempt not in payer.submits
-    # an unaffected operation on the same payer is not refused for the connection issue
-    other_op = b.claim_v2(inst, b_ref, b_key, b_rev, b.W2, operation_ref="SIM.generic_elig.v1")
-    assert d.outcome(other_op) != "connection_issue"
+    with pytest.raises(psycopg.Error, match="CONNECTION_ISSUE"):
+        d.authorize(inst, e_attempt, d.W1, e_epoch, e_rev)
+    assert d.attempt_row(inst, e_attempt)[0] == "claimed"
+    assert c_attempt not in payer.submits and e_attempt not in payer.submits
+    # the same eligible alternate operation AFTER the denial, on an equivalent fixture:
+    # the same exact outcome
+    published(inst, x2_ref)
+    after = b.claim_v2(inst, x2_ref, x2_key, x2_rev, b.W2, operation_ref=ALT_OP)
+    assert d.outcome(after) == d.outcome(before) == "inserted", after
 
     # another payer: proceeds, same transport and guarantees, no credential substitution
     assert run(inst, payer, s_ref, s_key, b.W1) == "settled"

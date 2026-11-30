@@ -170,7 +170,10 @@ additions in `codex_d3b-slice2-interface-review.md`). Rows in test_d3b_classify_
   m05_av_attempts raises RETRY_NOT_ELIGIBLE on the same conditions (D3a claim included).
   Competing claims and failure updates serialise on the appointment key row.
 - `m05_av_authorize_send` also cancels (`cancelled`, reason connection_issue) a claimed
-  attempt whose payer/operation gained a connection issue after the claim.
+  attempt whose payer/operation gained a connection issue after the claim. The unchanged
+  D3a `m05_av_authorize` cannot return that outcome, so a guard on the claimed ->
+  dispatched transition raises CONNECTION_ISSUE and the attempt stays claimed (Codex
+  14:53Z: the insertion guard cannot cover an already claimed attempt).
 - `m05_av_staff_work` (work_id, appointment_ref, question_key, context_revision,
   attempt_id UNIQUE, reason, created_at, open); `m05_av_route_blocks`
   (appointment_ref, context_revision, operation_ref, attempt_id); `m05_av_connection_issues`
