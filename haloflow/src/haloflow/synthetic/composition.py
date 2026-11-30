@@ -392,14 +392,20 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         fx1_units = (*fx1_units, D3A_TENANT_MIGRATIONS)
         fx1_profiles.update(D3A_INSTALLED_STATE_PROFILES)
     if include_d3b:  # D3b: t174..t180 (recovery columns + send binding, T13/T14/T17-T20,
-        # authorize_send, the owner-only clock seam)
+        # authorize_send, the owner-only clock seam) and slice 2 t181..t184 (classified
+        # recovery: settings/budget/staff work/blocks/issues, fail, claim_v2, resume)
+        from haloflow.m05.av_classify_units import (
+            D3B2_INSTALLED_STATE_PROFILES,
+            D3B2_TENANT_MIGRATIONS,
+        )
         from haloflow.m05.av_recovery_units import (
             D3B_INSTALLED_STATE_PROFILES,
             D3B_TENANT_MIGRATIONS,
         )
 
-        fx1_units = (*fx1_units, D3B_TENANT_MIGRATIONS)
+        fx1_units = (*fx1_units, D3B_TENANT_MIGRATIONS, D3B2_TENANT_MIGRATIONS)
         fx1_profiles.update(D3B_INSTALLED_STATE_PROFILES)
+        fx1_profiles.update(D3B2_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()

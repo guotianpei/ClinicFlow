@@ -459,7 +459,11 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     d.restrict(inst, OP)
     p_ref, p_key, _ = appt(inst, payer=SENTARA)
     paused = run(inst, payer, p_ref, p_key, b.W1)
-    assert paused.endswith("restricted"), paused
+    # The pause bumps restrictions_version, so the run reassesses first and D3a's route for
+    # the paused operation is no longer automatic: av_gate answers route_unavailable (its
+    # route check precedes its pause check). Green-time correction of a red guess.
+    assert paused == "cancelled:route_unavailable", paused
+    assert not any(a in payer.receipts for a in ids(inst, p_ref))
     assert d.outcome(b.resume(inst, OP)) == "resumed"
     r_ref, r_key, _ = appt(inst, payer=SENTARA)
     assert run(inst, payer, r_ref, r_key, b.W1) == "settled"
@@ -468,10 +472,15 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
 
     # resume never clears a revocation
     assert d.outcome(b.revoke(inst, "CHECK_M")) == "applied"
-    b.resume(inst, "CHECK_M")
+    assert d.outcome(b.resume(inst, "CHECK_M")) == "resumed"
+    assert d.q(inst, "SELECT count(*) FROM {s}.m05_av_restrictions"
+               " WHERE kind = 'revocation' AND operation_ref = 'CHECK_M'")[0][0] == 1
+    assert "CHECK_M" not in d.q(inst, "SELECT {s}.av_permissions()")[0][0]
     v_ref, v_key, _ = appt(inst, payer=SENTARA)
     revoked = run(inst, payer, v_ref, v_key, b.W1)
-    assert revoked.endswith("permission"), revoked
+    # As for the pause: the reassessed route is no longer automatic once CHECK_M is revoked,
+    # so D3a's gate answers route_unavailable; the revocation itself is asserted above.
+    assert revoked == "cancelled:route_unavailable", revoked
     assert not any(a in payer.receipts for a in ids(inst, v_ref))
 
 
