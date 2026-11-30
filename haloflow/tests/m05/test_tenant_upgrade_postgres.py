@@ -12,7 +12,8 @@ provisioning does. The tenant resolver therefore refuses an upgraded tenant with
 SCHEMA_VERSION_INCOMPATIBLE. Admission is correct and is not changed here.
 
 Registries (both on main): the D3a synthetic registry (target 173) is the "old" version and
-the D3b slice-1 registry (target 180) the "new" one. These rows live under tests/m05 because
+the D3b registry (target 180 on main; measured, so the slice-2 target once #126 lands)
+the "new" one. These rows live under tests/m05 because
 they use the synthetic tenant fixtures; nothing here imports unmerged slice-2 code.
 
 PINS (new `haloflow.m01.provisioning.upgrader`):
@@ -57,7 +58,11 @@ import sa_support as sa
 
 pytestmark = pytest.mark.postgres
 
-OLD, NEW = 173, 180
+OLD = 173
+# The "new" version and its last unit are measured from the D3b registry: 180 (slice 1) on
+# main, the slice-2 target once #126 is on top. Rows never hard-code either.
+NEW = int(b.d3b_registry().target_version)
+NEW_LAST = max(str(u.migration_id) for u in b.d3b_registry())
 HISTORY_SQL = ("SELECT prior_state, new_state, reason_code FROM shared.tenant_state_history"
                " WHERE tenant_id = %s ORDER BY event_id")
 
@@ -72,7 +77,7 @@ def old_tenant(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
 @pytest.fixture
 def new_tenant(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
                m05_reset: Any) -> Iterator[b.D3BInstall]:
-    """A tenant provisioned at the D3b slice-1 target (180)."""
+    """A tenant provisioned at the D3b target (NEW)."""
     yield from b.module_install(request, m02_ids, m05_reset, f"m01up-n:{request.node.name}")
 
 
@@ -154,7 +159,7 @@ def applied(inst: sa.SAInstall) -> list[str]:
 
 
 def worker_settles(inst: d.D3AInstall) -> str:
-    """The D3b slice-1 worker (supported = {180}) on this tenant: one membership question."""
+    """The D3b worker (supported = {NEW}) on this tenant: one membership question."""
     ref, _patient, _rev = d.appointment(inst)
     return asyncio.run(b.run_once(inst, b.SimPayer(), ref, d.membership_key(inst, ref), b.W1))
 
@@ -174,7 +179,7 @@ def test_m01_u01_apply_alone_leaves_the_record_upgrade_publishes_it(
     before_history = history(inst)
     asyncio.run(runner_for(inst, new_registry()).apply(tenant_id=inst.tenant_id,
                                                       schema_key=inst.schema))
-    assert max(applied(inst)) == "t180_m05_av_test_clock_offset"
+    assert max(applied(inst)) == NEW_LAST
     assert recorded(inst) == ("active", OLD)              # the gap: apply never publishes
     from haloflow.m01.errors import TenantUnavailable
 
@@ -216,7 +221,7 @@ def test_m01_u02_u03_failed_migration_keeps_the_record_and_retry_publishes(
 
 def test_m01_u03_interrupted_after_migration_before_publication(
         old_tenant: d.D3AInstall) -> None:
-    """The state a crash between apply and publication leaves (ledger 180, record 173) is
+    """The state a crash between apply and publication leaves (ledger NEW, record 173) is
     completed by the next upgrade: nothing re-applied, verified, published once."""
     inst = d.ready(old_tenant)
     asyncio.run(runner_for(inst, new_registry()).apply(tenant_id=inst.tenant_id,
@@ -331,7 +336,7 @@ def test_m01_u06_stale_target_cannot_overwrite_a_newer_record(new_tenant: b.D3BI
 
 def test_m01_u06b_ledger_ahead_of_a_lagging_record_refuses_the_stale_target(
         old_tenant: d.D3AInstall) -> None:
-    """An interrupted newer upgrade left the ledger at 180 and the record at 173; a stale
+    """An interrupted newer upgrade left the ledger at NEW and the record at 173; a stale
     caller with the 173 registry must not publish (or verify) 173 as current."""
     inst = d.ready(old_tenant)
     asyncio.run(runner_for(inst, new_registry()).apply(tenant_id=inst.tenant_id,
@@ -426,7 +431,7 @@ def test_m01_u09_failed_publication_leaves_neither_version_nor_history(
         assert "M01UP_INJECTED_PUBLICATION_FAULT" not in str(cause)
         assert recorded(inst) == ("active", OLD)          # no version-only update
         assert history(inst) == before_history            # no history-only row
-        assert max(applied(inst)) == "t180_m05_av_test_clock_offset"   # migration stood
+        assert max(applied(inst)) == NEW_LAST   # migration stood
     finally:
         sa.admin(inst, f"DROP TRIGGER {trig} ON shared.tenant_state_history;"
                        f" DROP FUNCTION shared.{trig}()")
