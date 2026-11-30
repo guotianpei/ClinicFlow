@@ -675,8 +675,12 @@ def test_d3b_slice1_baseline_upgrades_with_t179_unchanged(baseline: b.D3B1Instal
     assert d.q(inst, "SELECT state, owner, lease_epoch, submit_by, send_transport,"
                " send_guarantees FROM {s}.m05_av_attempts WHERE attempt_id = %s",
                (attempt,)) == before_row
-    # After the upgrade, through the gateways (as the FX4/FX5 upgrade rows do; the worker
-    # runtime is not re-activated for an upgraded test tenant): classify, then recover.
+    # After the upgrade, through the gateways (as the FX4/FX5 upgrade rows do): classify,
+    # then recover. Measured 2026-11-30: TenantMigrationRunner.apply brings the schema and
+    # its migration ledger to t185, but shared.tenants.schema_version stays 180 (only
+    # provisioning writes it), so the worker's tenant resolver refuses the tenant with
+    # SCHEMA_VERSION_INCOMPATIBLE against supported={185}. M01 has no upgrade step that
+    # advances the recorded version; admission is correct as it stands and is not bypassed.
     ref2, key2, rev2 = appt(inst)
     a1, e1 = claimed_v2(inst, ref2, key2, rev2)
     assert d.outcome(b.authorize_send_v2(inst, a1, d.W1, e1, rev2)) == "authorized"
