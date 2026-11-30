@@ -23,8 +23,8 @@ PINS (new `haloflow.m01.provisioning.upgrader`):
 - `UpgradeOutcome(tenant_id, from_version, to_version, applied_migrations, published)`.
 - Refusals raise `TenantUpgradeFailed(reason_code)`; migration failures propagate as the
   runner's `TenantMigrationFailed`. A database error during publication raises
-  `TenantUpgradeFailed("REGISTRY_WRITE_FAILED")` chained `from` the database error
-  (`__cause__`), as provisioning's activation does. Codes:
+  `TenantUpgradeFailed("REGISTRY_WRITE_FAILED")` chained `from` a sanitized error naming
+  only the SQLSTATE (no driver text), as provisioning's activation does. Codes:
   SCHEMA_VERSION_UNSUPPORTED (target not supported; before any I/O), TENANT_NOT_FOUND,
   REGISTRY_TENANT_MISMATCH, UPGRADE_STATE_INVALID (not active), UPGRADE_STALE_TARGET
   (recorded version above the target, or applied ledger units beyond the target registry),
@@ -418,10 +418,12 @@ def test_m01_u09_failed_publication_leaves_neither_version_nor_history(
         with pytest.raises(TenantUpgradeFailed) as raised:
             upgrade(inst, new_registry())
         assert raised.value.reason_code == "REGISTRY_WRITE_FAILED"
+        # M01 never carries driver text: the cause is the sanitized error naming only the
+        # SQLSTATE (as provisioning's activation); P0B09 is the injected fault's own code.
         cause = raised.value.__cause__
-        assert isinstance(cause, psycopg.Error), cause
-        assert cause.sqlstate == "P0B09"
-        assert "M01UP_INJECTED_PUBLICATION_FAULT" in str(cause)
+        assert isinstance(cause, RuntimeError), cause
+        assert str(cause) == "database error, sqlstate P0B09"
+        assert "M01UP_INJECTED_PUBLICATION_FAULT" not in str(cause)
         assert recorded(inst) == ("active", OLD)          # no version-only update
         assert history(inst) == before_history            # no history-only row
         assert max(applied(inst)) == "t180_m05_av_test_clock_offset"   # migration stood
