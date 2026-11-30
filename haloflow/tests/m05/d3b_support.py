@@ -97,14 +97,56 @@ payer used as the effect oracle is a TEST FIXTURE (`SimPayer` below), so the ora
 written by the implementation. The runnable synthetic payer (`m05/av_sim_payer.py`) remains
 a D3b deliverable. Slice 1 has the fixture return INT-02 results directly; adapter
 normalization is pinned with B29.
+
+FIX v1r1 PINS (slice-1 REVISE, Codex 2026-11-30T03:14:30Z; design v1 13a1e491 as amended
+by the v1r1 delta ebdc589e and Codex's review 2026-11-30T13:21:03Z). Rows B31-B40 in
+test_d3b_fence_postgres.py.
+- t179 (additive migrator): `m05_av_attempts` gains `submit_by timestamptz`,
+  `send_transport text`, `send_guarantees jsonb` (array); a BEFORE UPDATE trigger REJECTS
+  any change to them once set (it never sets them). `m05_av_test_hooks` gains the clock
+  offset read by `av_now()` (= clock_timestamp() + offset); owner-only seam
+  `m05_av_test_clock_offset(ms int8)`. D3a gateways keep clock_timestamp().
+- `m05_av_authorize_send({attempt_id, worker, lease_epoch, expected_context_revision,
+  send_transport, send_guarantees})`: D3a authorize outcomes and precedence; on
+  `authorized` it also binds submit_by = av_now() + SEND_WINDOW_S, send_transport and
+  send_guarantees in the same transaction and returns `submit_by`. send_guarantees is a
+  closed set (`deadline_at_acceptance`, `authoritative_absence`).
+- `m05_av_begin_reconcile`: on a BOUND row while av_now() <= submit_by + SKEW_S ->
+  `send_window_open`, no change, audit `reconcile_deferred`.
+- `m05_av_reconciled` adds `send_transport` and `authoritative` (boolean) to its closed key
+  sets. `not_received` becomes failed(not_received) only if the row is bound, holds both
+  guarantees, the caller names the same transport with authoritative = true, and
+  av_now() > submit_by + SKEW_S. Otherwise it is recorded exactly as `unknown` (outcome
+  `reconciling`, reconcile_outcome `unknown`) plus audit `absence_not_authoritative` with
+  versions.cause in {unbound, guarantee_missing, transport_changed, lookup_not_authoritative,
+  window_open}, first match in that order. `received` settles whether or not the row is
+  bound.
+- Closed INT-02 settle (T14 and T18): top keys exactly {status, answers}; each answer keys
+  {question_key, finding, value} plus optional conditions; value keys exactly {kind};
+  kind and finding strings; conditions an array of 1-16 strings of 1-128 characters.
+  Existing refusals keep their reasons (`shape` for status/answers, `answer_key` for a
+  non-object answer, a non-string finding or a wrong/duplicate key); every other closed-shape
+  refusal is reason `closed_shape` with `level` in {top, answer, value}. Audit versions of a
+  refusal carry only reason (and level): no field names or values. The stored `result` is
+  constructed from the validated fields; the digest is over that constructed form.
+- Worker: `RecoveringVerificationWorker(service, port, worker_id=..., clock=...,
+  before_submit=...)`. It calls authorize_send with the port's `transport_ref` and
+  `guarantees`; after `authorized` it awaits `before_submit(attempt_id)` (if given), then
+  calls the port only if clock() < submit_by, else returns `send_window_closed` (attempt
+  left dispatched). The request carries `submit_by`. A begin_reconcile answer of
+  `send_window_open` returns `in_flight` with no lookup. `reconciled` is called with the
+  port's transport_ref and authoritative = ('authoritative_absence' in guarantees). A
+  lookup whose `found` is not one of the three strings returns `reconciling` (no exception).
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import d3a_support as d
@@ -117,6 +159,13 @@ TERMINAL: Final = d.TERMINAL
 RECOVERY_COLUMNS: Final = ("retry_count", "next_due_at", "failure_class", "failure_code",
                            "reconcile_outcome", "answered_question_keys")
 FIRST_D3B_VERSION: Final = 174
+# FIX v1r1 (Codex 2026-11-30T13:21Z accepted 20/5/60 for the synthetic payer)
+SEND_WINDOW_S: Final = 20
+SKEW_S: Final = 5
+SIM_TRANSPORT: Final = "sim.payer.v1"
+GUARANTEES: Final = ("authoritative_absence", "deadline_at_acceptance")
+BOUND_COLUMNS: Final = ("submit_by", "send_transport", "send_guarantees")
+SENTINEL: Final = "D3B-RAW-SENTINEL-7f3a"
 
 
 def d3b_registry() -> Any:
@@ -217,12 +266,67 @@ def begin_reconcile(install: d.D3AInstall, attempt_id: str, worker: str,
 
 
 def reconciled(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int, found: str,
-               result: dict[str, Any] | None = None) -> dict[str, Any]:
+               result: dict[str, Any] | None = None, *, send_transport: str | None = None,
+               authoritative: bool = True) -> dict[str, Any]:
+    """T18-T20. FIX v1r1 A.4: the caller names the transport it looked up through and
+    whether that lookup is authoritative for absence (closed key set)."""
     fields: dict[str, Any] = {"attempt_id": attempt_id, "worker": worker,
-                              "lease_epoch": epoch, "found": found}
+                              "lease_epoch": epoch, "found": found,
+                              "send_transport": send_transport or SIM_TRANSPORT,
+                              "authoritative": authoritative}
     if result is not None:
         fields["result"] = result
     return d.gw(install, "m05_av_reconciled", **fields)
+
+
+def authorize_send(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int,
+                   context_revision: int, *, send_transport: str | None = None,
+                   send_guarantees: tuple[str, ...] = GUARANTEES) -> dict[str, Any]:
+    """FIX v1r1 A.1 (t179): D3a authorize semantics plus, atomically on `authorized`, the
+    sender binding (submit_by = av_now() + SEND_WINDOW_S, send_transport, send_guarantees).
+    `authorized` results carry `submit_by` (ISO-8601 UTC)."""
+    return d.gw(install, "m05_av_authorize_send", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, expected_context_revision=context_revision,
+                send_transport=send_transport or SIM_TRANSPORT,
+                send_guarantees=list(send_guarantees))
+
+
+def set_db_offset(install: d.D3AInstall, seconds: float) -> None:
+    """TEST seam (owner-only, FIX v1r1 C): the D3b gateways read av_now() =
+    clock_timestamp() + this offset. The D3a gateways are untouched; no deadline is ever
+    rewritten."""
+    d.q(install, "SELECT {s}.m05_av_test_clock_offset(%s)", (round(seconds * 1000),))
+
+
+def advance(install: d.D3AInstall, payer: SimPayer, seconds: float) -> None:
+    """Move database time and the fixture clock's database time together."""
+    payer.clock.db_offset += seconds
+    set_db_offset(install, payer.clock.db_offset)
+
+
+def binding(install: d.D3AInstall, attempt_id: str) -> dict[str, Any]:
+    got = d.q(install, "SELECT submit_by, send_transport, send_guarantees"
+              " FROM {s}.m05_av_attempts WHERE attempt_id = %s", (attempt_id,))
+    assert len(got) == 1, got
+    return dict(zip(BOUND_COLUMNS, got[0], strict=True))
+
+
+def audit_rows(install: d.D3AInstall, attempt_id: str) -> list[tuple[str, Any]]:
+    """(kind, versions) in order."""
+    return [(str(r[0]), r[1]) for r in d.q(install, "SELECT kind, versions FROM"
+                                           " {s}.m05_av_audit WHERE attempt_id = %s"
+                                           " ORDER BY seq", (attempt_id,))]
+
+
+def mentions(install: d.D3AInstall, needle: str) -> list[str]:
+    """Tables among attempts, audit, evidence and alerts whose rows contain `needle`."""
+    found = []
+    for table in ("m05_av_attempts", "m05_av_audit", "m05_av_evidence", "m05_av_alerts"):
+        got = d.q(install, "SELECT count(*) FROM {s}." + table
+                  + " AS t WHERE pg_catalog.to_jsonb(t)::text LIKE %s", (f"%{needle}%",))
+        if int(got[0][0]):
+            found.append(table)
+    return found
 
 
 def answered(question_key: str, kind: str = "active") -> dict[str, Any]:
@@ -330,16 +434,43 @@ async def worker_runtime(install: d.D3AInstall) -> AsyncIterator[tuple[Any, Any]
 
 
 async def run_once(install: d.D3AInstall, payer: SimPayer, ref: str, key: str,
-                   worker_id: str) -> str:
+                   worker_id: str, *,
+                   before_submit: Callable[[str], Awaitable[None]] | None = None) -> str:
     """One run on a FRESH worker and runtime (a worker restart between runs); the payer
-    object persists, so its receipts and submit count span restarts (P1)."""
+    object persists, so its receipts and submit count span restarts (P1).
+
+    FIX v1r1: the worker reads the fixture clock's database time (`clock=`), and
+    `before_submit` (TEST seam) is awaited after `authorized` is committed and before the
+    worker's deadline check and `port.submit` (B31/B32)."""
     mod = recovery_module()
     async with worker_runtime(install) as (service, context):
-        worker = mod.RecoveringVerificationWorker(service, payer, worker_id=worker_id)
+        worker = mod.RecoveringVerificationWorker(service, payer, worker_id=worker_id,
+                                                  clock=payer.clock.worker_now,
+                                                  before_submit=before_submit)
         try:
             return str(await worker.run_question(context, ref, key))
         except e2.Crash:
             return "crashed"
+
+
+class FixtureClock:
+    """FIXTURE time. `db_offset` mirrors the database test offset (set together by
+    `advance`); the payer may run `payer_skew` seconds ahead of (+) or behind (-) the
+    database, within SKEW_S (skew is defined relative to the database, Codex 13:21Z).
+    `payer_pinned`, when set, fixes the payer's clock to an absolute instant (B39)."""
+
+    def __init__(self) -> None:
+        self.db_offset = 0.0
+        self.payer_skew = 0.0
+        self.payer_pinned: datetime | None = None
+
+    def worker_now(self) -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=self.db_offset)
+
+    def payer_now(self) -> datetime:
+        if self.payer_pinned is not None:
+            return self.payer_pinned
+        return datetime.now(UTC) + timedelta(seconds=self.db_offset + self.payer_skew)
 
 
 class SimPayer:
@@ -351,19 +482,37 @@ class SimPayer:
     raises TimeoutError), `timeout_not_received` (no receipt; raises TimeoutError).
     A crash before the port is NOT a payer fault: B03 commits `dispatched` through the real
     claim/authorize gateways and never invokes submit (Codex 2026-11-30T02:33:39Z).
-    `lookup_script` is consumed one entry per lookup (`unknown` forces an unknown answer);
-    when it is exhausted lookup answers truthfully from the receipt log.
+    `lookup_script` is consumed one entry per lookup (`unknown` forces an unknown answer; a
+    dict is returned as-is, B38); when it is exhausted lookup answers truthfully from the
+    receipt log.
     `submits` counts every submit invocation; `receipts` maps accepted attempt ids to the
-    result the payer produced; `lookups` lists every looked-up attempt id."""
+    result the payer produced; `lookups` lists every looked-up attempt id.
+
+    FIX v1r1 (Codex 2026-11-30T13:21Z):
+    - declares `transport_ref` and `guarantees` (the port side of the sender binding);
+    - with `deadline_at_acceptance`, the deadline check and the receipt write happen under
+      ONE lock, against the payer's clock: a request whose `submit_by` is missing or has
+      passed is refused (NotSent, no receipt); equality is accepted;
+    - `lookup` takes the same lock, so an absence answer observes every acceptance that
+      preceded it;
+    - `before_accept` (TEST seam) is awaited immediately before the locked check (B32b)."""
 
     def __init__(self, script: dict[tuple[str, int], str] | None = None,
-                 lookup_script: list[str] | None = None) -> None:
+                 lookup_script: list[Any] | None = None, *,
+                 clock: FixtureClock | None = None, transport_ref: str | None = None,
+                 guarantees: tuple[str, ...] = GUARANTEES) -> None:
         self.script = dict(script or {})
         self.lookup_script = list(lookup_script or [])
         self.submits: list[str] = []
         self.receipts: dict[str, dict[str, Any]] = {}
+        self.refused: list[str] = []
         self.lookups: list[str] = []
+        self.clock = clock or FixtureClock()
+        self.transport_ref = transport_ref or SIM_TRANSPORT
+        self.guarantees = frozenset(guarantees)
+        self.before_accept: Callable[[str], Awaitable[None]] | None = None
         self._per_op: dict[str, int] = {}
+        self._lock = asyncio.Lock()
 
     async def submit(self, attempt_id: str, request: Any) -> Any:
         self.submits.append(str(attempt_id))
@@ -372,24 +521,39 @@ class SimPayer:
         kind = self.script.get((op, self._per_op[op]), "ok")
         if kind == "timeout_before_send":
             raise recovery_module().NotSent()
-        if kind == "timeout_not_received":
-            raise TimeoutError()
-        result = answered(str(request["question_key"]))
-        self.receipts[str(attempt_id)] = result
+        if self.before_accept is not None:
+            await self.before_accept(str(attempt_id))
+        async with self._lock:
+            if "deadline_at_acceptance" in self.guarantees:
+                raw = request.get("submit_by") if isinstance(request, dict) else None
+                if not isinstance(raw, str) or self.clock.payer_now() > _instant(raw):
+                    self.refused.append(str(attempt_id))
+                    raise recovery_module().NotSent()
+            if kind == "timeout_not_received":
+                raise TimeoutError()
+            result = answered(str(request["question_key"]))
+            self.receipts[str(attempt_id)] = result
         if kind == "timeout_after_accept":
             raise TimeoutError()
         assert kind == "ok", kind
         return dict(result)
 
     async def lookup(self, attempt_id: str) -> Any:
-        self.lookups.append(str(attempt_id))
-        if self.lookup_script:
-            forced = self.lookup_script.pop(0)
-            assert forced == "unknown", forced
-            return {"found": "unknown"}
-        if str(attempt_id) in self.receipts:
-            return {"found": "received", "result": dict(self.receipts[str(attempt_id)])}
-        return {"found": "not_received"}
+        async with self._lock:
+            self.lookups.append(str(attempt_id))
+            if self.lookup_script:
+                forced = self.lookup_script.pop(0)
+                if isinstance(forced, dict):
+                    return forced
+                assert forced == "unknown", forced
+                return {"found": "unknown"}
+            if str(attempt_id) in self.receipts:
+                return {"found": "received", "result": dict(self.receipts[str(attempt_id)])}
+            return {"found": "not_received"}
+
+
+def _instant(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 MEMBERSHIP_OP: Final = d.MEMBERSHIP_OP

@@ -48,13 +48,17 @@ def setup(install: d.D3AInstall) -> tuple[d.D3AInstall, str, str, int]:
 
 
 def dispatched(inst: d.D3AInstall, ref: str, key: str, rev: int,
-               worker: str = d.W1) -> tuple[str, int]:
-    """Publish an assessment, claim and authorize: the attempt is committed `dispatched`."""
+               worker: str = d.W1, *, bound: bool = False) -> tuple[str, int]:
+    """Publish an assessment, claim and authorize: the attempt is committed `dispatched`.
+    `bound` uses the D3b sender path (authorize_send, FIX v1r1 A.1); otherwise D3a
+    authorize (an unbound row)."""
     assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
     got = d.claim(inst, ref, key, rev, worker)
     assert d.outcome(got) == "inserted", got
     attempt, epoch = str(got["attempt_id"]), int(got["lease_epoch"])
-    assert d.outcome(d.authorize(inst, attempt, worker, epoch, rev)) == "authorized"
+    granted = (b.authorize_send(inst, attempt, worker, epoch, rev) if bound
+               else d.authorize(inst, attempt, worker, epoch, rev))
+    assert d.outcome(granted) == "authorized", granted
     return attempt, epoch
 
 
@@ -184,9 +188,10 @@ def test_d3b_b03_crash_before_handoff_reconciles_not_received(install: b.D3BInst
     reconciles by the original id (lookup: not_received), never submitting it; the next run
     claims a fresh attempt id: exactly one submit and one receipt for the identity."""
     inst, ref, key, rev = setup(install)
-    original, _epoch = dispatched(inst, ref, key, rev)          # committed; no port call
+    original, _epoch = dispatched(inst, ref, key, rev, bound=True)  # committed; no port call
     payer = b.SimPayer()
     d.expire_lease(inst, original)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)     # FIX v1r1: window closed
 
     assert run(inst, payer, ref, key, b.W2) == "not_received"
     assert payer.submits == [] and payer.receipts == {}       # never submitted
@@ -221,6 +226,14 @@ def test_d3b_b04_reply_lost_reconciles_by_original_id(install: b.D3BInstall) -> 
     assert d.attempt_row(inst, attempt)[0] == "dispatched"
     assert list(payer.receipts) == [attempt]
 
+    # FIX v1r1 (Codex 03:14Z finding 1): a restarted W1 inside the send window cannot tell
+    # a live sender from a dead one, so it neither looks up nor reconciles.
+    assert run(inst, payer, ref, key, b.W1) == "in_flight"
+    assert payer.lookups == [] and d.attempt_row(inst, attempt)[0] == "dispatched"
+    assert "reconcile_begun" not in b.audit_kinds(inst, attempt)
+    assert "reconcile_deferred" in b.audit_kinds(inst, attempt)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
+
     assert run(inst, payer, ref, key, b.W1) == "settled"     # a restarted W1, same lease
     assert payer.submits == [attempt]                        # exactly one submit
     assert payer.lookups == [attempt]
@@ -248,6 +261,7 @@ def test_d3b_b05_unknown_keeps_reconciling_and_joins(install: b.D3BInstall) -> N
     assert run(inst, payer, ref, key, b.W1) == "ambiguous"
     attempt = only_attempt(inst, ref)
     d.expire_lease(inst, attempt)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)     # FIX v1r1: window closed
 
     assert run(inst, payer, ref, key, b.W2) == "reconciling"
     assert d.attempt_row(inst, attempt)[:3] == ("reconciling", b.W2, 2)
