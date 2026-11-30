@@ -16,11 +16,13 @@ supported, so an upgraded tenant stayed unadmittable. Admission itself is NOT ch
 3. Under the runner's per-tenant advisory lock (the same lock provisioning and `apply` use):
    a. Read the registry row: TENANT_NOT_FOUND, REGISTRY_TENANT_MISMATCH,
       UPGRADE_STATE_INVALID (not active), UPGRADE_STALE_TARGET (recorded version above the
-      target, or applied ledger units outside the target registry - an interrupted newer
-      upgrade).
-   b. `runner.apply_within_lock` (a migration failure propagates as TenantMigrationFailed).
+      target, or ledger units in ANY state outside the target registry - an interrupted or
+      failed newer upgrade).
+   b. `runner.apply_within_lock`, only when the recorded version is below the target (a
+      migration failure propagates as TenantMigrationFailed). Already current never applies.
    c. Verify, on a migrator connection in one REPEATABLE READ, READ ONLY transaction: the
-      ledger holds exactly the registry's units, applied, at the registry checksums, and
+      tenant's WHOLE ledger (every row, every state) is exactly the registry's units, each
+      applied, at the registry checksums, and
       every typed unit's installed function matches its frozen declaration (the shared
       installed-state comparator). Otherwise VERIFICATION_FAILED.
    d. Already current (recorded == target): return published=False after verification.
@@ -136,10 +138,12 @@ class TenantUpgrader:
             async with self._runner.tenant_lock(request.tenant_id):
                 recorded = await self._read_row(connection, request, target)
                 await self._refuse_ledger_ahead(request, expected_ledger)
-                applied = await self._runner.apply_within_lock(
-                    tenant_id=request.tenant_id, schema_key=request.schema_key)
-                await self._verify(request, expected_ledger, checks)
                 published = recorded < target
+                # Already current is verification only: never apply (r2, Codex eee2f16).
+                applied = (await self._runner.apply_within_lock(
+                    tenant_id=request.tenant_id, schema_key=request.schema_key)
+                    if published else ())
+                await self._verify(request, expected_ledger, checks)
                 if published:
                     await self._publish(connection, request, recorded, target)
         finally:
@@ -185,7 +189,9 @@ class TenantUpgrader:
                 ledger = await self._ledger(connection, request.tenant_id)
         finally:
             await connection.close()
-        if any(state == "applied" and mid not in expected for mid, state, _c in ledger):
+        # Any unit outside the target registry, whatever its state (r2): an interrupted or
+        # failed newer upgrade must not be verified past or published over.
+        if any(mid not in expected for mid, _state, _c in ledger):
             raise TenantUpgradeFailed(reason_code=STALE_TARGET)
 
     async def _verify(self, request: UpgradeRequest, expected: dict[str, str],
@@ -195,10 +201,13 @@ class TenantUpgrader:
             await _assume_migrator(connection)
             await connection.execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             try:
+                # Exact tenant ledger (r2): every row, every state. The membership must be
+                # the registry's units, each applied, at its registry checksum; nothing is
+                # filtered away before comparing.
                 ledger = await self._ledger(connection, request.tenant_id)
-                applied = {mid: checksum for mid, state, checksum in ledger
-                           if state == "applied"}
-                if applied != expected:
+                exact = {mid: (state, checksum) for mid, state, checksum in ledger}
+                if len(exact) != len(ledger) or exact != {
+                        mid: ("applied", checksum) for mid, checksum in expected.items()}:
                     raise TenantUpgradeFailed(reason_code=VERIFICATION_FAILED)
                 for check in checks:
                     profile = check.profile

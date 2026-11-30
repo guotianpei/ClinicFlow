@@ -164,6 +164,50 @@ def worker_settles(inst: d.D3AInstall) -> str:
     return asyncio.run(b.run_once(inst, b.SimPayer(), ref, d.membership_key(inst, ref), b.W1))
 
 
+def ledger(inst: sa.SAInstall) -> list[tuple[Any, ...]]:
+    """The tenant's whole ledger, every state (r2: exact-membership rows)."""
+    return [tuple(r) for r in sa.admin(
+        inst, "SELECT migration_id, state, checksum, attempt, completed_at"
+              " FROM shared.schema_migrations WHERE tenant_id = %s ORDER BY migration_id",
+        (inst.tenant_id,))]
+
+
+def counted_upgrader(inst: sa.SAInstall, registry: Any,
+                     during_apply: Any = None) -> tuple[Any, list[int]]:
+    """An upgrader whose runner counts `apply_within_lock` calls; `during_apply(inst)` runs
+    inside the lock before the real apply (r2: a unit appearing during the upgrade)."""
+    upgrader = upgrader_for(inst, registry)
+    runner = upgrader._runner  # noqa: SLF001 - the counted seam is the upgrader's runner
+    calls: list[int] = []
+    real = runner.apply_within_lock
+
+    async def counting(**kw: Any) -> Any:
+        calls.append(1)
+        if during_apply is not None:
+            during_apply(inst)
+        return await real(**kw)
+
+    runner.apply_within_lock = counting
+    return upgrader, calls
+
+
+def refused(upgrader: Any, inst: sa.SAInstall) -> str:
+    from haloflow.m01.provisioning.upgrader import TenantUpgradeFailed
+
+    with pytest.raises(TenantUpgradeFailed) as raised:
+        asyncio.run(upgrader.upgrade(request_for(inst)))
+    return str(raised.value.reason_code)
+
+
+UNEXPECTED = "t999_unexpected_unit"
+
+
+def add_unexpected_failed_unit(inst: sa.SAInstall) -> None:
+    sa.admin(inst, "INSERT INTO shared.schema_migrations (tenant_id, migration_id, checksum,"
+                   " state, sanitized_error_code) VALUES (%s, %s, %s, 'failed', 'X')",
+             (inst.tenant_id, UNEXPECTED, "0" * 64))
+
+
 def tamper(inst: sa.SAInstall) -> None:
     """Redefine one typed slice-1 gateway's body as the admin (installed-state drift)."""
     sa.admin(inst, f"CREATE OR REPLACE FUNCTION {inst.schema}.m05_av_test_clock_offset"
@@ -257,6 +301,61 @@ def test_m01_u10_already_current_is_verified_before_success(new_tenant: b.D3BIns
     tamper(inst)
     assert failure_code(inst, new_registry()) == "VERIFICATION_FAILED"
     assert recorded(inst) == ("active", NEW)
+
+
+# --- r2 (Codex eee2f16 review): already-current is verify-only; exact ledger ---------------
+
+@pytest.mark.parametrize("damage", ["missing_last_unit", "last_unit_failed"])
+def test_m01_u10b_already_current_with_incomplete_ledger_is_refused_without_apply(
+        new_tenant: b.D3BInstall, damage: str) -> None:
+    """recorded == target never calls apply_within_lock: an incomplete current ledger is
+    refused by verification, and no migration SQL runs (ledger and history unchanged)."""
+    inst = d.ready(new_tenant)
+    assert recorded(inst) == ("active", NEW)
+    if damage == "missing_last_unit":
+        sa.admin(inst, "DELETE FROM shared.schema_migrations WHERE tenant_id = %s"
+                       " AND migration_id = %s", (inst.tenant_id, NEW_LAST))
+    else:
+        sa.admin(inst, "UPDATE shared.schema_migrations SET state = 'failed',"
+                       " sanitized_error_code = 'X' WHERE tenant_id = %s AND migration_id = %s",
+                 (inst.tenant_id, NEW_LAST))
+    before_ledger, before_history = ledger(inst), history(inst)
+    upgrader, calls = counted_upgrader(inst, new_registry())
+    assert refused(upgrader, inst) == "VERIFICATION_FAILED"
+    assert calls == []
+    assert ledger(inst) == before_ledger
+    assert history(inst) == before_history
+    assert recorded(inst) == ("active", NEW)
+
+
+def test_m01_u06c_unexpected_non_applied_unit_refused_before_apply(
+        old_tenant: d.D3AInstall) -> None:
+    """A failed unit outside the target registry (an interrupted newer upgrade) is refused
+    before any apply, whatever its state."""
+    inst = d.ready(old_tenant)
+    add_unexpected_failed_unit(inst)
+    before_ledger, before_history = ledger(inst), history(inst)
+    upgrader, calls = counted_upgrader(inst, new_registry())
+    assert refused(upgrader, inst) == "UPGRADE_STALE_TARGET"
+    assert calls == []
+    assert ledger(inst) == before_ledger
+    assert history(inst) == before_history
+    assert recorded(inst) == ("active", OLD)
+
+
+def test_m01_u06d_unexpected_unit_appearing_during_apply_fails_verification(
+        old_tenant: d.D3AInstall) -> None:
+    """Verification compares the WHOLE tenant ledger (every state) with the registry: a
+    failed unit outside it that appears during the upgrade is not filtered away."""
+    inst = d.ready(old_tenant)
+    before_history = history(inst)
+    upgrader, calls = counted_upgrader(inst, new_registry(),
+                                       during_apply=add_unexpected_failed_unit)
+    assert refused(upgrader, inst) == "VERIFICATION_FAILED"
+    assert calls == [1]
+    assert recorded(inst) == ("active", OLD)
+    assert history(inst) == before_history
+    assert (UNEXPECTED, "failed") in [(r[0], r[1]) for r in ledger(inst)]
 
 
 # --- U05 competing upgrades ----------------------------------------------------------------
