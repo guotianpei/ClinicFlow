@@ -216,7 +216,7 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
                             include_el5: bool = False, include_fx1: bool = False,
                             include_fx2: bool = False, include_fx3: bool = False,
                             include_fx4: bool = False, include_fx5: bool = False,
-                            include_d3a: bool = False) -> Any:
+                            include_d3a: bool = False, include_d3b: bool = False) -> Any:
     """The synthetic statement catalogue: the S-I TEST catalogue plus (by default) the three
     B5 keys. `include_b5=False` is the S-I TEST catalogue alone, as the M05 S-I/S-J test
     harness uses it (`tests/m05/si_support.si_catalog`). Pinned by B1-E2 / B5-E2.
@@ -249,6 +249,8 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         raise ValueError("fax FX5 composes on FX4")
     if include_d3a and not include_el2:
         raise ValueError("appointment verification D3a composes on eligibility E2")
+    if include_d3b and not include_d3a:
+        raise ValueError("appointment verification D3b composes on D3a")
     # FX1/FX2 add no statement key: their gateways are reached by test rows and, from FX3, by
     # the fax services (FX3's five keys, below).
     extra = (B5_STATEMENTS,) if include_b5 else ()
@@ -296,6 +298,10 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         from haloflow.m05.av_statements import D3A_STATEMENTS
 
         extra = (*extra, D3A_STATEMENTS)
+    if include_d3b:                       # D3b: recovery transitions (synthetic only)
+        from haloflow.m05.av_statements import D3B_STATEMENTS
+
+        extra = (*extra, D3B_STATEMENTS)
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
                                    activation_protected=_protected())
 
@@ -305,7 +311,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_el3b: bool = False, include_el4: bool = False,
                              include_el5: bool = False, include_fx1: bool = False,
                              include_fx2: bool = False, include_fx4: bool = False,
-                             include_fx5: bool = False, include_d3a: bool = False) -> Any:
+                             include_fx5: bool = False, include_d3a: bool = False,
+                             include_d3b: bool = False) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -333,6 +340,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         raise ValueError("fax FX5 composes on FX4")
     if include_d3a and not include_el2:
         raise ValueError("appointment verification D3a composes on eligibility E2")
+    if include_d3b and not include_d3a:
+        raise ValueError("appointment verification D3b composes on D3a")
     from haloflow.m05.eligibility_doc_units import (
         EL5_INSTALLED_STATE_PROFILES,
         EL5_TENANT_MIGRATIONS,
@@ -382,6 +391,14 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
 
         fx1_units = (*fx1_units, D3A_TENANT_MIGRATIONS)
         fx1_profiles.update(D3A_INSTALLED_STATE_PROFILES)
+    if include_d3b:  # D3b: t174..t178 (recovery columns + T13/T14/T17-T20 gateways)
+        from haloflow.m05.av_recovery_units import (
+            D3B_INSTALLED_STATE_PROFILES,
+            D3B_TENANT_MIGRATIONS,
+        )
+
+        fx1_units = (*fx1_units, D3B_TENANT_MIGRATIONS)
+        fx1_profiles.update(D3B_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()
