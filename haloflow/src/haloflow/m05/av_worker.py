@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 from haloflow.m01.context import PrincipalKind, TenantContext
 from haloflow.m02.observation import EventFoundation, TransactionBinding
 from haloflow.m05.av_runner import evaluate_snapshot
-from haloflow.m05.av_statements import KEYS, WORKER_CAPABILITY
+from haloflow.m05.av_statements import ALL_KEYS, WORKER_CAPABILITY
 from haloflow.m05.av_states import MEMBERSHIP_OPERATION
 from haloflow.m05.intake import _attribution, _code
 
@@ -68,14 +68,14 @@ class AppointmentVerificationService:
         return "AppointmentVerificationService()"
 
     async def call(self, context: TenantContext, name: str, **fields: Any) -> dict[str, Any]:
-        """One gateway transaction for the D3a function `name` (a closed key set)."""
-        if name not in KEYS:
+        """One gateway transaction for the D3a/D3b function `name` (a closed key set)."""
+        if name not in ALL_KEYS:
             raise VerificationRefused("FUNCTION_UNKNOWN")
         if context.principal.kind is not PrincipalKind.WORKLOAD:
             raise VerificationRefused("PRINCIPAL_NOT_WORKLOAD")
         if context.capabilities != CAPABILITIES:
             raise VerificationRefused("CAPABILITIES_INVALID")
-        key = KEYS[name]
+        key = ALL_KEYS[name]
 
         async def body(binding: TransactionBinding) -> dict[str, Any]:
             payload = {"schema_version": 1, **fields, "attribution": _attribution(context)}
