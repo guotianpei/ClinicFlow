@@ -391,7 +391,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
 
         fx1_units = (*fx1_units, D3A_TENANT_MIGRATIONS)
         fx1_profiles.update(D3A_INSTALLED_STATE_PROFILES)
-    if include_d3b:  # D3b: t174..t178 (recovery columns + T13/T14/T17-T20 gateways)
+    if include_d3b:  # D3b: t174..t180 (recovery columns + send binding, T13/T14/T17-T20,
+        # authorize_send, the owner-only clock seam)
         from haloflow.m05.av_recovery_units import (
             D3B_INSTALLED_STATE_PROFILES,
             D3B_TENANT_MIGRATIONS,

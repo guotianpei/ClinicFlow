@@ -16,8 +16,10 @@ _FUNCTIONS: Final = ("context_sync", "evidence_append", "inputs", "publish", "ad
                      "authorize", "complete", "fail_not_sent", "take_over", "restrict",
                      "questions", "snapshot", "backfill", "services_put")
 KEYS: Final = MappingProxyType({name: f"m05.verification.{name}" for name in _FUNCTIONS})
-# D3b (behind `include_d3b`): the recovery transitions T13, T14, T17-T20, same capability.
-_D3B_FUNCTIONS: Final = ("acknowledge", "receive", "begin_reconcile", "reconciled")
+# D3b (behind `include_d3b`): the recovery transitions T13, T14, T17-T20 and authorize_send
+# (D3a authorize plus the durable sender binding), same capability.
+_D3B_FUNCTIONS: Final = ("acknowledge", "receive", "begin_reconcile", "reconciled",
+                         "authorize_send")
 D3B_KEYS: Final = MappingProxyType({name: f"m05.verification.{name}" for name in _D3B_FUNCTIONS})
 ALL_KEYS: Final = MappingProxyType({**KEYS, **D3B_KEYS})
 DUE_V2_KEY: Final = "m05.eligibility.due_v2"

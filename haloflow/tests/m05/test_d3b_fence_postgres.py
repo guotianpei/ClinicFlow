@@ -187,7 +187,8 @@ def test_d3b_b32b_sender_paused_immediately_before_acceptance(install: b.D3BInst
     """Run 1 passes its deadline check and is paused inside the port, immediately before
     the payer's locked deadline check and receipt write. Runs 2 and 3 as B32. On release
     the payer refuses (its clock is past A's submit_by): no receipt for A. Exactly one
-    durable receipt across both attempt ids; run 1's not-sent report finds A terminal."""
+    durable receipt across both attempt ids; run 1's not-sent report finds A already
+    failed (D3a fail_not_sent answers `already_failed`)."""
     inst, ref, key, _rev = setup(install)
     payer = b.SimPayer()
 
@@ -201,7 +202,7 @@ def test_d3b_b32b_sender_paused_immediately_before_acceptance(install: b.D3BInst
                                                  pause="before_accept", middle=later))
     a_id, b_id = attempts(inst, ref)
     assert (second, third) == ("not_received", "settled")
-    assert first == "already_terminal"
+    assert first == "already_failed"                    # D3a fail_not_sent on a failed row
     assert payer.submits == [a_id, b_id]
     assert payer.refused == [a_id]
     assert list(payer.receipts) == [b_id]               # one durable receipt in total

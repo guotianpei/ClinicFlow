@@ -156,7 +156,10 @@ def test_d3b_b02_one_state_constant_and_reconcile_transitions(install: b.D3BInst
     attempt, epoch = str(got["attempt_id"]), int(got["lease_epoch"])
     assert d.outcome(b.begin_reconcile(inst, attempt, d.W1, epoch)) == "not_dispatched"
     assert d.outcome(b.acknowledge(inst, attempt, d.W1, epoch)) == "not_dispatched"
-    assert d.outcome(d.authorize(inst, attempt, d.W1, epoch, rev)) == "authorized"
+    # FIX v1r1: the D3b sender path, so the T19 close below is reachable (a D3a-authorized,
+    # unbound row stays open on absence: B40); then database time passes the window.
+    assert d.outcome(b.authorize_send(inst, attempt, d.W1, epoch, rev)) == "authorized"
+    b.set_db_offset(inst, b.SEND_WINDOW_S + b.SKEW_S + 1)
     assert d.outcome(b.acknowledge(inst, attempt, d.W1, epoch)) == "acknowledged"
     assert d.outcome(b.acknowledge(inst, attempt, d.W1, epoch)) == "already_acknowledged"
     assert d.attempt_row(inst, attempt)[0] == "acknowledged"

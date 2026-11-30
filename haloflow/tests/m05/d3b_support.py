@@ -105,7 +105,10 @@ test_d3b_fence_postgres.py.
   `send_transport text`, `send_guarantees jsonb` (array); a BEFORE UPDATE trigger REJECTS
   any change to them once set (it never sets them). `m05_av_test_hooks` gains the clock
   offset read by `av_now()` (= clock_timestamp() + offset); owner-only seam
-  `m05_av_test_clock_offset(ms int8)`. D3a gateways keep clock_timestamp().
+  `m05_av_test_clock_offset(ms int8)`. av_now() is read only for the send-window decisions
+  (submit_by, the begin_reconcile deferral, the absence rule); leases, evidence and every
+  other timestamp keep clock_timestamp(), as D3a (green finding: an offset `v_now` stamped
+  evidence in the future and D3a's advisory then ignored it).
 - `m05_av_authorize_send({attempt_id, worker, lease_epoch, expected_context_revision,
   send_transport, send_guarantees})`: D3a authorize outcomes and precedence; on
   `authorized` it also binds submit_by = av_now() + SEND_WINDOW_S, send_transport and
