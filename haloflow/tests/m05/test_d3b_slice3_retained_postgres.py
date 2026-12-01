@@ -205,3 +205,61 @@ def test_u14_additive_migration_keeps_installed_unit_checksums(
                  " shared.tenant_state_history WHERE tenant_id = %s ORDER BY event_id DESC"
                  " LIMIT 1", (inst.tenant_id,))
     assert tuple(row) == ("active", "active", "tenant_upgraded")
+
+
+# --- Codex review ba3ce9f (2026-12-01), finding 1: retained claimed rows carry no request ---
+
+def test_u15_retained_claimed_row_is_bound_to_its_own_question_before_any_send(
+        retained: b3.D3B2Install) -> None:
+    """A slice-2 attempt claimed (not yet authorized) before t186 has `request` NULL. The v3
+    run joins it and binds, atomically and before any submission, the compatible payload:
+    the attempt's OWN question only, on the row's operation - the gate then sees a stored
+    request and settlement accepts the original key. One submission, that payload sent."""
+    inst = d.ready(retained)
+    ref, _p, rev = d.appointment(inst)
+    key = d.membership_key(inst, ref)
+    assert d.outcome(d.reassess(inst, ref, at(-5))) in ("published", "already_current")
+    got = b.claim_v2(inst, ref, key, rev, b.W1)
+    assert d.outcome(got) == "inserted", got
+    a1 = str(got["attempt_id"])
+    upgrade(inst)
+    (row,) = d.q(inst, "SELECT request, requested_keys, state FROM {s}.m05_av_attempts"
+                 " WHERE attempt_id = %s", (a1,))
+    assert (row[0], row[1], row[2]) == (None, None, "claimed")
+    payer = b3.SimPayer3()
+    assert run(inst, payer, ref, key, b.W1) == "settled"                 # the claiming worker
+    rows = b.attempts_of(inst, ref)
+    assert [(str(r[0]), r[1]) for r in rows] == [(a1, "settled")]        # the SAME id
+    assert payer.submits == [a1]
+    sent = dict(payer.requests)[a1]["request"]
+    assert [q["question_key"] for q in sent["questions"]] == [key]
+    assert sent["operation_ref"] == OP
+    (row,) = d.q(inst, "SELECT request, requested_keys FROM {s}.m05_av_attempts"
+                 " WHERE attempt_id = %s", (a1,))
+    assert row[0] == sent and row[1] == [key]
+    kinds = [k for (k, _v) in b.audit_rows(inst, a1)]
+    assert kinds.index("request_bound") < kinds.index("settled")   # bound before the send
+    assert len(b.evidence_for(inst, a1)) == 1
+
+
+def test_u15b_retained_claimed_row_whose_inputs_are_missing_is_cancelled_not_sent(
+        retained: b3.D3B2Install) -> None:
+    """The same retained row when its inputs cannot be built at the v3 claim (no member id
+    on the coverage): the row is cancelled (`missing_input`) before any submission, one
+    staff-work item without an attempt, zero submissions, no replacement attempt."""
+    inst = d.ready(retained)
+    ref, _p, rev = d.appointment(inst, member_id=None)
+    key = d.membership_key(inst, ref)
+    assert d.outcome(d.reassess(inst, ref, at(-5))) in ("published", "already_current")
+    got = b.claim_v2(inst, ref, key, rev, b.W1)
+    assert d.outcome(got) == "inserted", got
+    a1 = str(got["attempt_id"])
+    upgrade(inst)
+    payer = b3.SimPayer3()
+    assert run(inst, payer, ref, key, b.W1) == "missing_input"
+    assert [(str(r[0]), r[1]) for r in b.attempts_of(inst, ref)] == [(a1, "cancelled")]
+    assert d.attempt_row(inst, a1)[3] == "missing_input"
+    assert payer.submits == []
+    assert [(r[0], r[1], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, key, "missing_input")]
+    assert run(inst, payer, ref, key, b.W1) == "missing_input"            # idempotent
+    assert len(b.attempts_of(inst, ref)) == 1 and len(b3.staff_rows(inst, ref)) == 1

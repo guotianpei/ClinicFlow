@@ -918,3 +918,192 @@ def test_d3b_b30d_deadline_passage_ends_waiting_without_a_new_attempt(
     assert ob["rule_ref"][0] == "OBL-BR-RECOVERY-EXHAUSTED"
     assert d.outcome(b3.claim_v3(inst, ref, b1, rev)) == "retry_deadline_passed"
     assert len(b.attempts_of(inst, ref)) == 1 and len(b.staff_work(inst, ref)) == 1
+
+
+# --- Codex review ba3ce9f (2026-12-01): corrections 1-3 -----------------------------------------
+
+def routing_benefit_switched(inst: d.D3AInstall) -> dict[str, Any]:
+    """The benefit capability moved from SIM.benefit.v1 to SIM.generic_elig.v1; N unchanged."""
+    return b3.routing_put(inst, [
+        {"capability_key": "membership", "operation_ref": M_OP},
+        {"capability_key": "service_benefit", "operation_ref": b3.G_OP},
+        {"capability_key": "network_participation", "operation_ref": b3.N_OP}],
+        permissions=b3.ALL_PERMISSIONS, readiness=b3.readiness_for(b3.G_OP, b3.N_OP))
+
+
+def test_d3b_c1_withdrawn_route_still_reconciles_the_dispatched_attempt(
+        install: b.D3BInstall) -> None:
+    """Finding 1 (withdrawn): a dispatched B attempt with an uncertain outcome (receipt
+    retained at the payer), then the route is paused and republished. The v3 run resolves
+    the attempt by its durable id on its original operation: exactly one submission, one
+    lookup, durable settlement - no new submission decision while the outcome is unknown."""
+    inst, ref, _p, rev = setup3(install)
+    b1 = b3.key_of(inst, ref, "B", "S1")
+    payer = b3.SimPayer3({(b3.B_OP, 1): "timeout_after_accept"})
+    assert run(inst, payer, ref, b1) == "ambiguous"
+    (row,) = b.attempts_of(inst, ref)
+    a1 = str(row[0])
+    assert d.attempt_row(inst, a1)[0] == "dispatched" and list(payer.receipts) == [a1]
+    assert d.outcome(d.restrict(inst, b3.B_OP)) == "applied"            # route withdrawn
+    published(inst, ref)
+    assert b3.assessed(inst, ref, b1)["route"]["availability"] != "automatic_available"
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
+    d.expire_lease(inst, a1)
+    assert run(inst, payer, ref, b1, d.W2) == "settled"
+    rows = b.attempts_of(inst, ref)
+    assert [(str(r[0]), r[1]) for r in rows] == [(a1, "settled")]        # the SAME attempt
+    assert payer.submits == [a1] and payer.lookups == [a1] and list(payer.receipts) == [a1]
+    assert b3.evidence_kinds(inst, ref, b1) == [(rev, "covered", "covered")]
+    # and a fresh claim after the settlement is the route's answer, not a replacement
+    assert d.outcome(b3.claim_v3(inst, ref, b1, rev)) == "route_unavailable"
+
+
+def test_d3b_c1_switched_route_still_reconciles_the_dispatched_attempt(
+        install: b.D3BInstall) -> None:
+    """Finding 1 (switched): as above, but the benefit route moves to another operation
+    before the second run. The dispatched attempt is reconciled on ITS operation; the new
+    operation receives no submission while the old outcome is unknown."""
+    inst, ref, _p, rev = setup3(install)
+    b1 = b3.key_of(inst, ref, "B", "S1")
+    payer = b3.SimPayer3({(b3.B_OP, 1): "timeout_after_accept"})
+    assert run(inst, payer, ref, b1) == "ambiguous"
+    (row,) = b.attempts_of(inst, ref)
+    a1 = str(row[0])
+    assert d.outcome(routing_benefit_switched(inst)) == "applied"
+    published(inst, ref)
+    assert b3.assessed(inst, ref, b1)["route"]["operation_ref"] == b3.G_OP
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
+    d.expire_lease(inst, a1)
+    assert run(inst, payer, ref, b1, d.W2) == "settled"
+    rows = b.attempts_of(inst, ref)
+    assert [(str(r[0]), r[1]) for r in rows] == [(a1, "settled")]
+    assert payer.submits == [a1] and payer.lookups == [a1]
+    assert [r["operation_ref"] for (_a, r) in payer.requests] == [b3.B_OP]        # nothing on G_OP
+    assert b3.evidence_kinds(inst, ref, b1) == [(rev, "covered", "covered")]
+
+
+def test_d3b_c1_claimed_attempt_under_a_withdrawn_or_switched_route_never_submits(
+        install: b.D3BInstall) -> None:
+    """Finding 1 (claimed, not yet sent): a claimed B attempt is joined first and the gate,
+    authoritative at dispatch, cancels it (route_unavailable) - zero submissions, no second
+    attempt beside it. After a route switch the next run claims on the NEW operation."""
+    inst, ref, _p, rev = setup3(install)
+    b1 = b3.key_of(inst, ref, "B", "S1")
+    got = b3.claim_v3(inst, ref, b1, rev)
+    assert d.outcome(got) == "inserted"
+    a1 = str(got["attempt_id"])
+    assert d.outcome(d.restrict(inst, b3.B_OP)) == "applied"
+    published(inst, ref)
+    payer = b3.SimPayer3()
+    assert run(inst, payer, ref, b1, d.W1) == "cancelled:route_unavailable"   # joins its own
+    assert [(str(r[0]), r[1]) for r in b.attempts_of(inst, ref)] == [(a1, "cancelled")]
+    assert payer.submits == []
+    # switched: a second claimed attempt on the old operation, then the route moves
+    assert d.outcome(b.resume(inst, b3.B_OP)) == "resumed"
+    published(inst, ref)
+    got2 = b3.claim_v3(inst, ref, b1, rev)
+    assert d.outcome(got2) == "inserted"
+    a2 = str(got2["attempt_id"])
+    assert d.outcome(routing_benefit_switched(inst)) == "applied"
+    published(inst, ref)
+    assert run(inst, payer, ref, b1, d.W1) == "cancelled:route_unavailable"
+    assert d.attempt_row(inst, a2)[0] == "cancelled" and payer.submits == []
+    assert run(inst, payer, ref, b1, d.W1) == "settled"                 # now on G_OP
+    rows = b.attempts_of(inst, ref)
+    assert [r[1] for r in rows] == ["cancelled", "cancelled", "settled"]
+    assert [r["operation_ref"] for (_a, r) in payer.requests] == [b3.G_OP]
+    assert payer.submits == [str(rows[2][0])]
+
+
+def _bound_request(inst: d.D3AInstall, ref: str, rev: int, op: str, key: str) -> dict[str, Any]:
+    (row,) = d.q(inst, "SELECT missing, request, requested_keys FROM"
+                 " {s}.av_bound_request(%s, %s, %s, %s, {s}.av_now())", (ref, rev, op, key))
+    return {"missing": row[0], "request": row[1], "requested_keys": row[2]}
+
+
+@pytest.mark.parametrize("codes", [("99213", "99214"), ("99214", "99213")])
+def test_d3b_c2_two_confirmed_codes_bind_nothing(install: b.D3BInstall,
+                                                 codes: tuple[str, str]) -> None:
+    """Finding 2: a service with two different confirmed codes, in both orders. D1 leaves
+    the question's procedure code unknown, D2 needs the input (staff_only), claim_v3 refuses
+    without a row, and `av_bound_request` itself reports `procedure_code` missing - it never
+    picks one of the codes. Zero submissions; staff VERIFY from the evaluator."""
+    s1 = {**S1, "codes": [{"code": c, "confirmed": True} for c in codes]}
+    inst, ref, _p, rev = setup3(install, services=[s1], routing=routing_benefit_proc)
+    b1 = b3.key_of(inst, ref, "B", "S1")
+    q = b3.assessed(inst, ref, b1)
+    assert q["scope"].get("procedure_code") in (None, "unknown"), q["scope"]
+    assert q["route"]["availability"] == "staff_only", q["route"]
+    bound = _bound_request(inst, ref, rev, "SIM.benefit_proc.v1", b1)
+    assert bound["missing"] == "procedure_code" and bound["request"] is None
+    assert d.outcome(b3.claim_v3(inst, ref, b1, rev)) == "route_unavailable"
+    payer = b3.SimPayer3()
+    assert run(inst, payer, ref, b1) == "route_unavailable"
+    assert b.attempts_of(inst, ref) == [] and payer.submits == []
+    ob = obligation_for(inst, ref, b1)
+    assert (ob["mode"], ob["state"], ob["action"]) == ("staff", "ready", "VERIFY")
+
+
+def test_d3b_c2_the_single_confirmed_code_is_the_one_sent(install: b.D3BInstall) -> None:
+    """Finding 2 control: one confirmed code (another unconfirmed) -> exactly that code is
+    bound and appears in the outbound request's inputs."""
+    s1 = {**S1, "codes": [{"code": "99213", "confirmed": True},
+                          {"code": "99215", "confirmed": False}]}
+    inst, ref, _p, rev = setup3(install, services=[s1], routing=routing_benefit_proc)
+    b1 = b3.key_of(inst, ref, "B", "S1")
+    assert b3.assessed(inst, ref, b1)["route"]["operation_ref"] == "SIM.benefit_proc.v1"
+    bound = _bound_request(inst, ref, rev, "SIM.benefit_proc.v1", b1)
+    assert bound["missing"] is None and bound["request"]["inputs"]["procedure_code"] == "99213"
+    payer = b3.SimPayer3()
+    assert run(inst, payer, ref, b1) == "settled"
+    (row,) = b.attempts_of(inst, ref)
+    sent = dict(payer.requests)[str(row[0])]["request"]
+    assert sent["inputs"]["procedure_code"] == "99213"
+
+
+def test_d3b_c3_inconclusive_escalation_is_the_negative_network_case_only(
+        install: b.D3BInstall) -> None:
+    """Finding 3: (a) an ORDINARY inconclusive own-question answer (finding `inconclusive`,
+    accepted for every type) settles as evidence only - no staff item, no budget row, the
+    question stays open and its automatic route stays eligible (a second run is a fresh
+    attempt that settles): the slice-2 disposition, unchanged. (b) The negative-N escalation
+    stands (B29) and is the case where no further automatic route remains - pinned from the
+    operation catalog."""
+    inst, ref, _p, rev = setup3(install)
+    b1, n = b3.key_of(inst, ref, "B", "S1"), b3.key_of(inst, ref, "N")
+    got = b3.claim_v3(inst, ref, b1, rev)
+    a1, epoch = str(got["attempt_id"]), int(got["lease_epoch"])
+    assert d.outcome(b.authorize_send_v2(inst, a1, d.W1, epoch, rev)) == "authorized"
+    odd = {"status": "answered", "answers": [{"question_key": b1, "finding": "inconclusive",
+                                               "value": {"kind": "inconclusive"}}]}
+    assert d.outcome(b3.receive_v2(inst, a1, d.W1, epoch, odd)) == "settled"
+    assert b3.evidence_kinds(inst, ref, b1) == [(rev, "inconclusive", "inconclusive")]
+    assert b3.staff_rows(inst, ref) == []
+    assert d.q(inst, "SELECT count(*) FROM {s}.m05_av_retry_budget WHERE appointment_ref = %s",
+               (ref,))[0][0] == 0
+    published(inst, ref)
+    assert b3.assessed(inst, ref, b1)["adequacy"] != "adequate"
+    assert b3.assessed(inst, ref, b1)["route"]["availability"] == "automatic_available"
+    payer = b3.SimPayer3({(b3.N_OP, 1): "negative"})
+    assert run(inst, payer, ref, b1, d.W2) == "settled"                 # eligible again
+    assert b3.evidence_kinds(inst, ref, b1)[-1] == (rev, "covered", "covered")
+    assert b3.staff_rows(inst, ref) == []
+    # (b) negative N on N_OP: the approved escalation. The catalog holds no other AUTOMATIC
+    # operation answering network_participation (the only other answerer is the
+    # staff-assisted portal), so "no further automatic route remains" holds for N by
+    # construction - pinned from the catalog, not assumed.
+    from haloflow.m05.routing.catalog import CATALOG
+
+    automatic_n = sorted(op for op, spec in CATALOG.items()
+                         if "network_participation" in spec["answers"]
+                         and spec["execution_mode"] == "automatic")
+    assert automatic_n == [b3.N_OP], automatic_n
+    assert run(inst, payer, ref, n) == "settled"
+    assert b3.evidence_kinds(inst, ref, n) == [(rev, "inconclusive", "not_participating")]
+    assert b3.scope_budget(inst, ref, n, b3.N_OP)["exhausted"] is True
+    assert [(r[1], r[2]) for r in b3.staff_rows(inst, ref)] == [(n, "inconclusive")]
+    (entry,) = [w for w in b3.work_entries(inst, ref) if w.get("question_type") == "N"]
+    assert entry["recovery"] == "exhausted"
+    assert all(w.get("recovery") is None for w in b3.work_entries(inst, ref)
+               if w.get("question_type") == "B")                   # B: no escalation
+    assert [r["operation_ref"] for (_a, r) in payer.requests] == [b3.B_OP, b3.N_OP]

@@ -454,9 +454,18 @@ BEGIN
                   COALESCE(v_ctx.material -> 'services', '[]'::jsonb)) AS s
                WHERE s.value ->> 'service_id' = (v_map -> p_key -> 'scope' ->> 'service_id')
                LIMIT 1);
-    v_code := (SELECT c.value ->> 'code' FROM pg_catalog.jsonb_array_elements(
-                   COALESCE(v_svc -> 'codes', '[]'::jsonb)) AS c
-                WHERE c.value -> 'confirmed' = 'true'::jsonb LIMIT 1);
+    -- the approved procedure input is THE single confirmed code of the service (D1's
+    -- `_procedure_code` rule): two or more distinct confirmed codes bind nothing
+    -- (Codex ba3ce9f finding 2) - never a guessed one of them
+    SELECT CASE WHEN pg_catalog.count(DISTINCT c.value ->> 'code') = 1
+                THEN pg_catalog.min(c.value ->> 'code') END
+      INTO v_code
+      FROM pg_catalog.jsonb_array_elements(COALESCE(v_svc -> 'codes', '[]'::jsonb)) AS c
+     WHERE c.value -> 'confirmed' = 'true'::jsonb;
+    IF v_code IS NOT NULL AND (v_map -> p_key -> 'scope' ->> 'procedure_code') IS NOT NULL
+       AND (v_map -> p_key -> 'scope' ->> 'procedure_code') IS DISTINCT FROM v_code THEN
+        v_code := NULL;                  -- the question authorised another code: bind nothing
+    END IF;
     FOR v_input IN SELECT i.input FROM {schema}.m05_av_catalog_inputs AS i
                     WHERE i.operation_ref = p_op ORDER BY i.input COLLATE "C" LOOP
         CASE v_input
@@ -697,9 +706,19 @@ BEGIN
                   AND w.context_revision = p_rev AND w.open) THEN
         RETURN 'exhausted';
     END IF;
+    -- budgets are per operation scope: only the budget of the operation in use for this
+    -- question (its most recent attempt at this revision) speaks for the question - an
+    -- exhausted budget on a superseded operation is not exhaustion while another operation
+    -- is routed (Codex ba3ce9f finding 3)
     FOR v_b IN SELECT b.* FROM {schema}.m05_av_retry_budget AS b
                 WHERE b.appointment_ref = p_ref AND b.question_key = p_key
-                  AND b.context_revision = p_rev LOOP
+                  AND b.context_revision = p_rev
+                  AND b.operation_ref = COALESCE(
+                        (SELECT a.operation_ref FROM {schema}.m05_av_attempts AS a
+                          WHERE a.appointment_ref = p_ref AND a.question_key = p_key
+                            AND a.context_revision = p_rev
+                          ORDER BY a.created_at DESC, a.attempt_id DESC LIMIT 1),
+                        b.operation_ref) LOOP
         IF v_b.exhausted THEN
             RETURN 'exhausted';
         END IF;
@@ -842,6 +861,61 @@ _V3_DECLARE: Final = """
     v_refuse text;
 """
 _V3_PRE: Final = r"""
+    -- step 0 FIRST (Codex ba3ce9f finding 1): already-dispatched or claimed work of this
+    -- question at this revision is resolved by its durable id and its own operation /
+    -- transport BEFORE any new routing or submission decision - under ANY operation, so a
+    -- route withdrawn (pause, revocation) or switched after the dispatch cannot strand an
+    -- attempt whose outcome is uncertain, nor let a replacement operation submit beside it.
+    SELECT a.attempt_id, a.owner, a.lease_epoch, a.operation_ref, a.request, a.requested_keys,
+           a.state
+      INTO v_row FROM {schema}.m05_av_attempts AS a
+     WHERE a.appointment_ref = v_ref AND a.question_key = v_key AND a.context_revision = v_rev
+       AND a.state IN (__UNRESOLVED__)
+     ORDER BY a.created_at, a.attempt_id LIMIT 1;
+    IF FOUND THEN
+        IF v_row.request IS NULL AND v_row.state = 'claimed' THEN
+            -- a retained slice-2 row (claimed before t186, nothing bound yet): bind the
+            -- compatible payload atomically - the attempt's OWN question only, on the row's
+            -- operation, since settlement of such a row accepts the original key alone -
+            -- or, when its inputs cannot be built now, cancel it before any submission.
+            SELECT * INTO v_bound
+              FROM {schema}.av_bound_request(v_ref, v_rev, v_row.operation_ref, v_key, v_now);
+            IF v_bound.missing IS NOT NULL THEN
+                UPDATE {schema}.m05_av_attempts
+                   SET state = 'cancelled', reason = 'missing_input', lease_until = NULL,
+                       terminal_owner = owner, terminal_epoch = lease_epoch, updated_at = v_now
+                 WHERE attempt_id = v_row.attempt_id AND state = 'claimed';
+                PERFORM {schema}.av_staff_work_scope(v_ref, v_key, v_rev, 'missing_input',
+                                                     v_now);
+                PERFORM {schema}.av_audit('claim_refused', v_worker, v_ref, v_row.attempt_id,
+                    v_rev, NULL, pg_catalog.jsonb_build_object('reason', 'missing_input',
+                        'operation_ref', v_row.operation_ref, 'cancelled_unbound', true));
+                RETURN """ + _out(outcome="'missing_input'",
+                                  operation_ref="v_row.operation_ref") + r""";
+            END IF;
+            v_row.requested_keys := pg_catalog.jsonb_build_array(v_key);
+            v_row.request := v_bound.request OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(
+                'questions', (SELECT COALESCE(pg_catalog.jsonb_agg(q.value), '[]'::jsonb)
+                                FROM pg_catalog.jsonb_array_elements(
+                                         v_bound.request OPERATOR(pg_catalog.->) 'questions') AS q
+                               WHERE q.value OPERATOR(pg_catalog.->>) 'question_key' = v_key));
+            UPDATE {schema}.m05_av_attempts
+               SET request = v_row.request, requested_keys = v_row.requested_keys,
+                   updated_at = v_now
+             WHERE attempt_id = v_row.attempt_id AND request IS NULL;
+            PERFORM {schema}.av_audit('request_bound', v_worker, v_ref, v_row.attempt_id, v_rev,
+                NULL, pg_catalog.jsonb_build_object('requested_keys', v_row.requested_keys,
+                                                     'retained_row', true));
+        END IF;
+        PERFORM {schema}.av_audit('claim_joined', v_worker, v_ref, v_row.attempt_id, v_rev,
+            NULL, pg_catalog.jsonb_build_object('owner', v_row.owner, 'scope_join', true,
+                                                 'operation_ref', v_row.operation_ref));
+        RETURN """ + _out(outcome="'joined'", attempt_id="(v_row.attempt_id)::text",
+                          owner="v_row.owner", lease_epoch="v_row.lease_epoch",
+                          operation_ref="v_row.operation_ref",
+                          request="v_row.request",
+                          requested_keys="v_row.requested_keys") + r""";
+    END IF;
     v_q := {schema}.av_assessed(v_ref, v_key);
     IF v_q IS NULL OR v_q #>> '{route,availability}' IS DISTINCT FROM 'automatic_available'
        OR v_q #>> '{route,operation_ref}' IS NULL THEN
@@ -867,22 +941,6 @@ _V3_PRE: Final = r"""
     v_identity := pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
         v_setting || '|' || v_key || '|' || (v_rev)::text || '|' || v_op || '|' || v_rd,
         'UTF8')), 'hex');
-    -- step 0: an unresolved attempt of the SCOPE under any identity is joined (v1r1 s.2)
-    SELECT a.attempt_id, a.owner, a.lease_epoch, a.operation_ref, a.request, a.requested_keys
-      INTO v_row FROM {schema}.m05_av_attempts AS a
-     WHERE a.appointment_ref = v_ref AND a.question_key = v_key AND a.context_revision = v_rev
-       AND a.operation_ref = v_op AND a.state IN (__UNRESOLVED__)
-     ORDER BY a.created_at LIMIT 1;
-    IF FOUND THEN
-        PERFORM {schema}.av_audit('claim_joined', v_worker, v_ref, v_row.attempt_id, v_rev,
-            NULL, pg_catalog.jsonb_build_object('owner', v_row.owner, 'scope_join', true));
-        RETURN """ + _out(outcome="'joined'", attempt_id="(v_row.attempt_id)::text",
-                          owner="v_row.owner", lease_epoch="v_row.lease_epoch",
-                          operation_ref="v_row.operation_ref",
-                          request="COALESCE(v_row.request, v_bound.request)",
-                          requested_keys="COALESCE(v_row.requested_keys, "
-                                         "v_bound.requested_keys)") + r""";
-    END IF;
     v_refuse := {schema}.av_eligibility_scope(v_ref, v_rev, v_op, v_key);
     IF v_refuse = 'retry_deadline_passed' THEN
         UPDATE {schema}.m05_av_retry_budget
@@ -989,6 +1047,8 @@ _V2_DECLARE_EXTRA: Final = """
     v_dims text[];
     v_dim text;
     v_own_kind text;
+    v_own_type text;
+    v_own_finding text;
     v_cond_obj jsonb;
     v_kind text;
     v_lineage text;
@@ -1124,6 +1184,8 @@ _SETTLE2: Final = r"""
                        ELSE v_finding END;
         IF v_key = (v_a.question_key)::text THEN
             v_own_kind := v_kind;
+            v_own_type := v_qtype;
+            v_own_finding := v_finding;
         END IF;
         v_cond_obj := NULL;
         IF v_answer OPERATOR(pg_catalog.?) 'conditions' THEN
@@ -1156,9 +1218,13 @@ _SETTLE2: Final = r"""
            answered_question_keys = v_answered, reconcile_outcome = v_found, lease_until = NULL,
            terminal_owner = owner, terminal_epoch = lease_epoch, updated_at = v_now
      WHERE attempt_id = v_attempt;
-    -- an inconclusive answer to the attempt's OWN question: no automatic loop on this
-    -- route in this revision - one staff item, the scope budget exhausted (v1r1 point 4)
-    IF v_own_kind = 'inconclusive' THEN
+    -- the approved escalation (v1r1 negative N, Codex ba3ce9f finding 3): a NEGATIVE
+    -- network answer to the attempt's OWN question - finding `not_participating`, kind
+    -- inconclusive - has no automatic loop on this route in this revision: one staff item,
+    -- the scope budget exhausted. Any other inconclusive own-question answer settles as
+    -- evidence only; the question stays open on its route (the slice-2 disposition).
+    IF v_own_kind = 'inconclusive' AND v_own_type = 'N' AND v_own_finding = 'not_participating'
+    THEN
         INSERT INTO {schema}.m05_av_retry_budget (operation_identity, appointment_ref,
             question_key, context_revision, operation_ref, updated_at)
         VALUES (v_a.operation_identity, v_ref, v_a.question_key, v_a.context_revision,
