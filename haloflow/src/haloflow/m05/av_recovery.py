@@ -33,6 +33,18 @@ Slice-1 corrections (Codex REVISE 2026-11-30T03:14:30Z; red 22a8a1d accepted 13:
   gateway decides whether absence is definite.
 - A lookup whose `found` is not one of the three strings decides nothing (`reconciling`).
 
+Slice 2 (classified recovery; red ca99b6a accepted 2026-11-30T14:56:22Z):
+
+- Authorization goes through `authorize_send_v2` (t185): t179's binding plus a clean
+  cancel when a connection issue or the retry deadline arrived after the claim.
+- Claims go through `claim_v2`; a refusal (route_blocked, connection_issue,
+  retry_exhausted, retry_deadline_passed, retry_not_due) is the run's outcome, with no row.
+- An INT-02 `{status: "error", error: {class, code}}` - from submit, or from a received
+  lookup after a lost reply - is classified through `fail`, never `receive`. An unknown class
+  is `malformed` (code `error_class`); a non-error result that `receive`/`reconciled`
+  refuses as `result_invalid` is `malformed` (code `result_invalid`). A classified run
+  returns `failed:<class>`.
+
 The D3a `AppointmentVerificationWorker` is unchanged. Only an `Exception` from the port, or
 the call timeout, is a port failure; any other BaseException propagates.
 
@@ -43,6 +55,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -59,6 +72,11 @@ __all__ = ["NotSent", "RecoveringVerificationWorker"]
 _LOG: Final = logging.getLogger("haloflow.m05.av_recovery")
 _FOUND: Final = frozenset({"received", "not_received", "unknown"})
 _GUARANTEES: Final = frozenset({"authoritative_absence", "deadline_at_acceptance"})
+_CLASSES: Final = frozenset({"transient", "permanent", "unsupported", "access_denied",
+                             "malformed", "scope_mismatch"})
+_REFUSALS: Final = frozenset({"route_blocked", "connection_issue", "retry_exhausted",
+                              "retry_deadline_passed", "retry_not_due"})
+_CODE: Final = re.compile(r"[a-z0-9_.-]{1,64}")
 
 
 def _utc_now() -> datetime:
@@ -108,12 +126,12 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             _LOG.info("verification advisory skip reason=%s", advice.get("reason"))
             return f"skip:{advice.get('reason')}"
         revision = int(inputs["context_revision"])
-        claimed = await svc.call(context, "claim", appointment_ref=ref,
+        claimed = await svc.call(context, "claim_v2", appointment_ref=ref,
                                  question_key=question_key, context_revision=revision,
                                  operation_ref=MEMBERSHIP_OPERATION,
                                  request_digest=MEMBERSHIP_REQUEST_DIGEST, worker=self._worker)
         outcome = claimed.get("outcome")
-        if outcome in ("deferred", "not_found"):
+        if outcome in ("deferred", "not_found") or outcome in _REFUSALS:
             return str(outcome)
         attempt = str(claimed["attempt_id"])
         epoch = int(claimed["lease_epoch"])
@@ -124,7 +142,7 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             epoch = int(taken["lease_epoch"])
             if taken.get("state") != "claimed":
                 return await self._reconcile(context, attempt, epoch)
-        granted = await svc.call(context, "authorize_send", attempt_id=attempt,
+        granted = await svc.call(context, "authorize_send_v2", attempt_id=attempt,
                                  worker=self._worker, lease_epoch=epoch,
                                  expected_context_revision=revision,
                                  send_transport=self._transport,
@@ -164,9 +182,33 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
         if not isinstance(raw, Mapping):
             _LOG.info("verification port result unreadable")
             return "ambiguous"
+        if raw.get("status") == "error":
+            return await self._classify(context, attempt, epoch, raw)
         done = await svc.call(context, "receive", attempt_id=attempt, worker=self._worker,
                               lease_epoch=epoch, result=dict(raw))
+        if done.get("outcome") == "result_invalid":
+            return await self._fail(context, attempt, epoch, "malformed", "result_invalid")
         return str(done.get("outcome"))
+
+    async def _classify(self, context: Any, attempt: str, epoch: int,
+                        raw: Mapping[str, Any]) -> str:
+        """An INT-02 error result: its class and code, else malformed."""
+        error = raw.get("error")
+        cls = error.get("class") if isinstance(error, Mapping) else None
+        code = error.get("code") if isinstance(error, Mapping) else None
+        if not isinstance(cls, str) or cls not in _CLASSES:
+            return await self._fail(context, attempt, epoch, "malformed", "error_class")
+        if not isinstance(code, str) or not _CODE.fullmatch(code):
+            code = "error_code"
+        return await self._fail(context, attempt, epoch, cls, code)
+
+    async def _fail(self, context: Any, attempt: str, epoch: int, cls: str, code: str) -> str:
+        done = await self._service.call(context, "fail", attempt_id=attempt,
+                                        worker=self._worker, lease_epoch=epoch,
+                                        failure_class=cls, failure_code=code)
+        _LOG.info("verification classified failure class=%s outcome=%s", cls,
+                  done.get("outcome"))
+        return f"failed:{cls}" if done.get("outcome") == "failed" else str(done.get("outcome"))
 
     async def _reconcile(self, context: Any, attempt: str, epoch: int) -> str:
         """Never submits: reconciliation by the ORIGINAL attempt id (AT-26)."""
@@ -197,9 +239,13 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             if not isinstance(result, Mapping):
                 _LOG.info("verification lookup result unreadable")
                 return "reconciling"
+            if result.get("status") == "error":     # a classified error after a lost reply
+                return await self._classify(context, attempt, epoch, result)
             fields["result"] = dict(result)
         done = await svc.call(context, "reconciled", **fields)
         got = str(done.get("outcome"))
+        if got == "result_invalid":
+            return await self._fail(context, attempt, epoch, "malformed", "result_invalid")
         if got == "failed":
             return "not_received"
         return got

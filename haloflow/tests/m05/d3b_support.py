@@ -140,6 +140,68 @@ test_d3b_fence_postgres.py.
   `send_window_open` returns `in_flight` with no lookup. `reconciled` is called with the
   port's transport_ref and authoritative = ('authoritative_absence' in guarantees). A
   lookup whose `found` is not one of the three strings returns `reconciling` (no exception).
+
+SLICE 2 PINS (B07-B14; pins v1 31bb53d2 accepted by Codex 2026-11-30T14:37:30Z with the
+additions in `codex_d3b-slice2-interface-review.md`). Rows in test_d3b_classify_postgres.py.
+- Settings (synthetic, configurable): `m05_av_settings.retry_backoff_s` [60, 300, 900],
+  `max_retries` 3, `deadline_lead_s` 7200. Deadline = appointment start_at - lead.
+- `m05_av_fail({attempt_id, worker, lease_epoch, failure_class, failure_code})` (T15/T16):
+  fence-first; from dispatched, acknowledged or reconciling (a classified error recovered by
+  lookup after a lost reply). Class in {transient, permanent, unsupported, access_denied,
+  malformed, scope_mismatch}; code `^[a-z0-9_.-]{1,64}$`. -> `failed` with `retry`
+  in {scheduled, refused}; replay of any failure on a failed row -> `already_failed` with no
+  further effect (one staff item, budget consumed once). Sets failed(<class>),
+  failure_class, failure_code, `failed_at` = av_now() (the anchored clock for retry
+  arithmetic; audit/evidence times stay real); from reconciling also reconcile_outcome =
+  received.
+  transient: used = budget.used; if used < max_retries and failed_at + backoff[used] <=
+  deadline -> next_due_at = failed_at + backoff[used] (attempt and budget), used + 1,
+  retry scheduled. If used = max_retries -> exhausted (`budget`), next_due_at NULL (no
+  fourth backoff element). If the candidate passes the deadline -> exhausted (`deadline`),
+  next_due_at = the candidate. Refused retries create staff work.
+  permanent, malformed, scope_mismatch: exhausted (reason = class), staff work.
+  unsupported: route block (appointment_ref, context_revision, operation_ref) + staff work.
+  access_denied: connection issue (payer_id, operation_ref) + staff work.
+- `m05_av_retry_budget` keyed by the claim's operation_identity (spans attempt ids and
+  restarts): used, next_due_at, exhausted, exhausted_reason. Read via `budget()` below.
+- `m05_av_claim_v2` (same command and joins as D3a claim) refuses with NO row: retry_not_due
+  (next_due_at > av_now()), retry_deadline_passed (a scheduled retry woken after the
+  deadline), retry_exhausted, route_blocked, connection_issue. A shared BEFORE INSERT guard on
+  m05_av_attempts raises RETRY_NOT_ELIGIBLE on the same conditions (D3a claim included).
+  Competing claims and failure updates serialise on the appointment key row.
+- `m05_av_authorize_send` also cancels (`cancelled`, reason connection_issue) a claimed
+  attempt whose payer/operation gained a connection issue after the claim. The unchanged
+  D3a `m05_av_authorize` cannot return that outcome, so a guard on the claimed ->
+  dispatched transition raises CONNECTION_ISSUE and the attempt stays claimed (Codex
+  14:53Z: the insertion guard cannot cover an already claimed attempt).
+- `m05_av_staff_work` (work_id, appointment_ref, question_key, context_revision,
+  attempt_id UNIQUE, reason, created_at, open); `m05_av_route_blocks`
+  (appointment_ref, context_revision, operation_ref, attempt_id); `m05_av_connection_issues`
+  (payer_id, operation_ref, attempt_id, created_at, cleared_at). Connection = the tenant
+  schema + coverage payer_id + operation_ref: `av_routing` builds exactly one capability
+  record per (payer, operation) (traced by B13).
+- `m05_av_resume({operation_ref})` (existing restriction authority, kind `resume`): clears
+  an earlier pause of that operation only; never a revocation or a connection issue.
+- SLICE 2 r1 (Codex 2026-11-30T18:52:08Z, `codex_d3b-slice1-final-slice2-green-review.md`):
+  t179 `m05_av_authorize_send` stays exactly as merged in #125 (template sha256 pinned
+  below). A new versioned gateway `m05_av_authorize_send_v2` (after t181) has the same
+  command, outcomes and binding, and additionally cancels a claimed attempt - `cancelled`
+  with reason `connection_issue` or `retry_deadline_passed` (a retry whose deadline passed
+  between claim and authorize: budget exhausted `deadline`, staff work for that attempt,
+  once). The worker uses v2. The shared claimed -> dispatched guard covers every earlier
+  caller (t179 and D3a authorize): it raises CONNECTION_ISSUE or RETRY_DEADLINE_PASSED and
+  the attempt stays claimed.
+  Settings are validated atomically at write (a BEFORE INSERT/UPDATE guard on
+  m05_av_settings raising RETRY_SETTINGS_INVALID): retry_backoff_s an array of at least
+  max_retries elements, every element a JSON number with 0 <= value <= 604800;
+  max_retries 0..10. A refused write leaves the last valid settings.
+  `build_synthetic_registry(..., include_d3b=True, include_d3b2=False)` is the slice-1
+  baseline (target t180) from which a tenant upgrades to the full D3b registry.
+- Worker: claim through claim_v2 (a refusal is returned as its outcome string); an INT-02
+  `{status: error, error: {class, code}}` from submit or from a received lookup -> fail(class,
+  code), never receive; a known class only, else fail(malformed, error_class); a result
+  refused by receive as result_invalid -> fail(malformed, result_invalid). A fail run
+  returns `failed:<class>`.
 """
 
 from __future__ import annotations
@@ -162,6 +224,11 @@ TERMINAL: Final = d.TERMINAL
 RECOVERY_COLUMNS: Final = ("retry_count", "next_due_at", "failure_class", "failure_code",
                            "reconcile_outcome", "answered_question_keys")
 FIRST_D3B_VERSION: Final = 174
+ERROR_CLASSES: Final = ("transient", "permanent", "unsupported", "access_denied", "malformed",
+                        "scope_mismatch")
+BACKOFF_S: Final = (60, 300, 900)
+MAX_RETRIES: Final = 3
+DEADLINE_LEAD_S: Final = 7200
 # FIX v1r1 (Codex 2026-11-30T13:21Z accepted 20/5/60 for the synthetic payer)
 SEND_WINDOW_S: Final = 20
 SKEW_S: Final = 5
@@ -176,6 +243,17 @@ def d3b_registry() -> Any:
 
     return build_synthetic_registry(include_el1=True, include_el2=True, include_d3a=True,
                                     include_d3b=True)
+
+
+def d3b1_registry() -> Any:
+    """The slice-1 baseline (t174..t180), as merged in #125."""
+    from haloflow.synthetic.composition import build_synthetic_registry
+
+    return build_synthetic_registry(include_el1=True, include_el2=True, include_d3a=True,
+                                    include_d3b=True, include_d3b2=False)
+
+
+T179_MERGED_SHA256: Final = "f0b3a47db289b4632aa14a30c4a36a7f70e134dd42a7bfde8e1df26c7ed95bf6"
 
 
 def d3b_catalog() -> Any:
@@ -230,6 +308,42 @@ def module_install(request: Any, ids: m02_support.Identities,
     reset(tenant)
     try:
         yield D3BInstall(ids, tenant)
+    finally:
+        reset(tenant)
+
+
+class D3B1Install(D3BInstall):
+    """A synthetic tenant provisioned at the slice-1 baseline (t180), for upgrade rows."""
+
+    def require(self) -> None:
+        if not self._attempted:
+            self._attempted = True
+            try:
+                import sh2_support as sh2
+                import si_support as si
+                from staff_support import staff_manifest
+
+                registry = d3b1_registry()
+                m02_support.provision_sync(self.ids, registry, self.tenant,
+                                           supported=frozenset({int(registry.target_version)}),
+                                           manifest=staff_manifest())
+                sa.admin(self, sa.SA_TEST_PROFILE_SQL.format(schema=self.schema))
+                sa.admin(self, si.si_test_profile_sql().format(schema=self.schema))
+                sh2.settings_raw(self, clinic_display_name=sh2.CLINIC, clinic_tz=e2.NY)
+            except Exception as error:  # noqa: BLE001 - reported in each row's body
+                self._error = error
+        if self._error is not None:
+            raise AssertionError(f"D3b slice-1 baseline installation failed: "
+                                 f"{type(self._error).__name__}") from self._error
+
+
+def module_install_baseline(request: Any, ids: m02_support.Identities,
+                            reset: Callable[[tuple[str, str]], None],
+                            label: str) -> Iterator[D3B1Install]:
+    tenant = m02_support.tenant_for(f"{request.module.__name__}:{label}")
+    reset(tenant)
+    try:
+        yield D3B1Install(ids, tenant)
     finally:
         reset(tenant)
 
@@ -292,6 +406,85 @@ def authorize_send(install: d.D3AInstall, attempt_id: str, worker: str, epoch: i
                 lease_epoch=epoch, expected_context_revision=context_revision,
                 send_transport=send_transport or SIM_TRANSPORT,
                 send_guarantees=list(send_guarantees))
+
+
+def fail(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int, failure_class: str,
+         failure_code: str = "sim_code") -> dict[str, Any]:
+    return d.gw(install, "m05_av_fail", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, failure_class=failure_class, failure_code=failure_code)
+
+
+def authorize_send_v2(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int,
+                      context_revision: int) -> dict[str, Any]:
+    return d.gw(install, "m05_av_authorize_send_v2", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, expected_context_revision=context_revision,
+                send_transport=SIM_TRANSPORT, send_guarantees=list(GUARANTEES))
+
+
+SETTINGS_COLUMNS: Final = ("retry_backoff_s", "max_retries", "deadline_lead_s")
+
+
+def retry_settings(install: d.D3AInstall) -> dict[str, Any]:
+    got = d.q(install, "SELECT retry_backoff_s, max_retries, deadline_lead_s"
+              " FROM {s}.m05_av_settings")
+    assert len(got) == 1, got
+    return dict(zip(SETTINGS_COLUMNS, got[0], strict=True))
+
+
+def claim_v2(install: d.D3AInstall, ref: str, key: str, rev: int, worker: str, *,
+             operation_ref: str = d.MEMBERSHIP_OP,
+             request_digest: str = "0" * 64) -> dict[str, Any]:
+    return d.gw(install, "m05_av_claim_v2", appointment_ref=ref, question_key=key,
+                context_revision=rev, operation_ref=operation_ref,
+                request_digest=request_digest, worker=worker)
+
+
+def resume(install: d.D3AInstall, operation_ref: str) -> dict[str, Any]:
+    return d.gw(install, "m05_av_resume", operation_ref=operation_ref)
+
+
+def revoke(install: d.D3AInstall, permission: str) -> dict[str, Any]:
+    return d.gw(install, "m05_av_restrict", operation_ref=permission, kind="revocation")
+
+
+BUDGET_COLUMNS: Final = ("used", "next_due_at", "exhausted", "exhausted_reason")
+
+
+def budget(install: d.D3AInstall, ref: str) -> dict[str, Any]:
+    """The durable retry budget of the appointment's (single) operation identity."""
+    got = d.q(install, "SELECT b.used, b.next_due_at, b.exhausted, b.exhausted_reason"
+              " FROM {s}.m05_av_retry_budget AS b WHERE b.operation_identity IN"
+              " (SELECT a.operation_identity FROM {s}.m05_av_attempts AS a"
+              "   WHERE a.appointment_ref = %s)", (ref,))
+    assert len(got) == 1, got
+    return dict(zip(BUDGET_COLUMNS, got[0], strict=True))
+
+
+def failure(install: d.D3AInstall, attempt_id: str) -> dict[str, Any]:
+    cols = ("state", "reason", "failure_class", "failure_code", "failed_at", "next_due_at",
+            "reconcile_outcome")
+    got = d.q(install, "SELECT " + ", ".join(cols) + " FROM {s}.m05_av_attempts"
+              " WHERE attempt_id = %s", (attempt_id,))
+    assert len(got) == 1, got
+    return dict(zip(cols, got[0], strict=True))
+
+
+def staff_work(install: d.D3AInstall, ref: str) -> list[tuple[Any, ...]]:
+    """(attempt_id, reason, open) in creation order."""
+    return d.q(install, "SELECT attempt_id::text, reason, open FROM {s}.m05_av_staff_work"
+               " WHERE appointment_ref = %s ORDER BY created_at, work_id", (ref,))
+
+
+def connection_issues(install: d.D3AInstall) -> list[tuple[Any, ...]]:
+    """(payer_id, operation_ref, attempt_id, cleared_at)."""
+    return d.q(install, "SELECT payer_id, operation_ref, attempt_id::text, cleared_at"
+               " FROM {s}.m05_av_connection_issues ORDER BY created_at")
+
+
+def route_blocks(install: d.D3AInstall, ref: str) -> list[tuple[Any, ...]]:
+    """(context_revision, operation_ref, attempt_id)."""
+    return d.q(install, "SELECT context_revision, operation_ref, attempt_id::text"
+               " FROM {s}.m05_av_route_blocks WHERE appointment_ref = %s", (ref,))
 
 
 def set_db_offset(install: d.D3AInstall, seconds: float) -> None:
@@ -491,6 +684,12 @@ class SimPayer:
     `submits` counts every submit invocation; `receipts` maps accepted attempt ids to the
     result the payer produced; `lookups` lists every looked-up attempt id.
 
+    SLICE 2: `transient`, `permanent`, `unsupported`, `access_denied`, `scope_mismatch` are
+    accepted (a durable receipt) and answered `{status: error, error: {class, code:
+    sim_<class>}}`; `malformed` is accepted and answered with a result the closed INT-02
+    validation refuses; `<kind>_reply_lost` records the same receipt and raises TimeoutError.
+    `requests` keeps every accepted request (B13: no credential, same transport).
+
     FIX v1r1 (Codex 2026-11-30T13:21Z):
     - declares `transport_ref` and `guarantees` (the port side of the sender binding);
     - with `deadline_at_acceptance`, the deadline check and the receipt write happen under
@@ -509,6 +708,7 @@ class SimPayer:
         self.submits: list[str] = []
         self.receipts: dict[str, dict[str, Any]] = {}
         self.refused: list[str] = []
+        self.requests: list[tuple[str, dict[str, Any]]] = []
         self.lookups: list[str] = []
         self.clock = clock or FixtureClock()
         self.transport_ref = transport_ref or SIM_TRANSPORT
@@ -534,11 +734,18 @@ class SimPayer:
                     raise recovery_module().NotSent()
             if kind == "timeout_not_received":
                 raise TimeoutError()
-            result = answered(str(request["question_key"]))
+            self.requests.append((str(attempt_id), dict(request)))
+            base = kind.removesuffix("_reply_lost")
+            if base in ERROR_CLASSES and base != "malformed":
+                result = {"status": "error", "error": {"class": base, "code": f"sim_{base}"}}
+            elif base == "malformed":
+                result = {**answered(str(request["question_key"])), "raw": "unexpected"}
+            else:
+                result = answered(str(request["question_key"]))
             self.receipts[str(attempt_id)] = result
-        if kind == "timeout_after_accept":
+        if kind == "timeout_after_accept" or kind.endswith("_reply_lost"):
             raise TimeoutError()
-        assert kind == "ok", kind
+        assert kind == "ok" or kind in ERROR_CLASSES, kind
         return dict(result)
 
     async def lookup(self, attempt_id: str) -> Any:
