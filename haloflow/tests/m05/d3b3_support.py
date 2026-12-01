@@ -285,6 +285,37 @@ class FileSimPayer:
                 return {"found": "not_received"}
 
 
+class SimPayer3(b.SimPayer):
+    """FIXTURE: the in-process slice-2 `SimPayer` with the slice-3 type-aware result
+    generator (`result_for`) on its submit path, so every slice-3 row and the restart
+    control use the SAME generator as `FileSimPayer` (Codex 5d9ec39 review, point 2)."""
+
+    async def submit(self, attempt_id: str, request: Any) -> Any:
+        aid = str(attempt_id)
+        self.submits.append(aid)
+        op = str(request["operation_ref"])
+        self._per_op[op] = self._per_op.get(op, 0) + 1
+        kind = self.script.get((op, self._per_op[op]), "ok")
+        if kind == "timeout_before_send":
+            raise b.recovery_module().NotSent()
+        if self.before_accept is not None:
+            await self.before_accept(aid)
+        async with self._lock:
+            if "deadline_at_acceptance" in self.guarantees:
+                raw = request.get("submit_by") if isinstance(request, dict) else None
+                if not isinstance(raw, str) or self.clock.payer_now() > _instant(raw):
+                    self.refused.append(aid)
+                    raise b.recovery_module().NotSent()
+            if kind == "timeout_not_received":
+                raise TimeoutError()
+            self.requests.append((aid, dict(request)))
+            result = result_for(kind.removesuffix("_reply_lost"), dict(request))
+            self.receipts[aid] = result
+        if kind == "timeout_after_accept" or kind.endswith("_reply_lost"):
+            raise TimeoutError()
+        return dict(result)
+
+
 # --- the restart runner (B28) --------------------------------------------------------------
 
 

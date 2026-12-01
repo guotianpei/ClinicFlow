@@ -116,6 +116,61 @@ def routing_staff_benefit(inst: d.D3AInstall) -> dict[str, Any]:
         permissions=[*b3.ALL_PERMISSIONS, "PORTAL"], readiness=b3.readiness_for(b3.B_OP, b3.N_OP))
 
 
+# --- adapter controls: the fixture's outcomes, demonstrated directly (no database) ----------
+
+def _req(op: str, questions: list[tuple[str, str]], submit_by: str) -> dict[str, Any]:
+    return {"attempt_id": "a", "operation_ref": op, "question_key": questions[0][0],
+            "submit_by": submit_by,
+            "request": {"operation_ref": op, "context_revision": 1,
+                        "questions": [{"question_key": k, "type": t} for k, t in questions],
+                        "inputs": {}}}
+
+
+@pytest.mark.parametrize("payer_kind", ["memory", "file"])
+def test_d3b_adapter_controls_payer_outcomes(tmp_path: Path, payer_kind: str) -> None:
+    """CONTROL (fixture only): both payers give one deterministic INT-02 result per script
+    kind, type-aware, keyed to the bound request (Codex 5d9ec39 review, point 2)."""
+    script = {(b3.B_OP, 1): "ok", (b3.B_OP, 2): "negative", (b3.B_OP, 3): "missing",
+              (b3.N_OP, 1): "negative", (b3.G_OP, 1): "partial:M1,B1",
+              (b3.A_OP, 1): "conditional:procedure_code=99214",
+              (b3.G_OP, 2): "extra:B9", (b3.B_OP, 4): "scope_mismatch"}
+    payer: Any = b3.SimPayer3(script) if payer_kind == "memory" \
+        else b3.FileSimPayer(tmp_path / "p.json", script)
+    sb = at(60)
+
+    def go(aid: str, req: dict[str, Any]) -> dict[str, Any]:
+        req = {**req, "attempt_id": aid}
+        return dict(asyncio.run(payer.submit(aid, req)))
+
+    r1 = go("a1", _req(b3.B_OP, [("B1", "B")], sb))
+    assert r1 == {"status": "answered", "answers": [
+        {"question_key": "B1", "finding": "covered", "value": {"kind": "covered"}}]}
+    r2 = go("a2", _req(b3.B_OP, [("B1", "B")], sb))
+    assert r2["answers"][0]["finding"] == "excluded"
+    r3 = go("a3", _req(b3.B_OP, [("B1", "B")], sb))
+    assert r3 == {"status": "error", "error": {"class": "permanent", "code": "answer_absent"}}
+    r4 = go("a4", _req(b3.N_OP, [("N1", "N")], sb))
+    assert r4["answers"][0]["finding"] == "not_participating"
+    r5 = go("a5", _req(b3.G_OP, [("M1", "M"), ("B1", "B"), ("B2", "B")], sb))
+    assert r5["status"] == "partial"
+    assert [(a["question_key"], a["finding"]) for a in r5["answers"]] == [
+        ("M1", "active"), ("B1", "covered")]
+    r6 = go("a6", _req(b3.A_OP, [("A1", "A")], sb))
+    assert r6 == {"status": "conditional", "answers": [
+        {"question_key": "A1", "finding": "conditional", "value": {"kind": "conditional"},
+         "conditions": ["procedure_code=99214"]}]}
+    r7 = go("a7", _req(b3.G_OP, [("M1", "M")], sb))
+    assert [a["question_key"] for a in r7["answers"]] == ["M1", "B9"]       # unrequested
+    r8 = go("a8", _req(b3.B_OP, [("B1", "B")], sb))
+    assert r8 == {"status": "error", "error": {"class": "scope_mismatch",
+                                                "code": "sim_scope_mismatch"}}
+    assert list(payer.receipts) == [f"a{i}" for i in range(1, 9)]       # ordered receipts
+    assert payer.submits == list(payer.receipts)
+    # lookup answers from the same log
+    assert asyncio.run(payer.lookup("a3")) == {"found": "received", "result": r3}
+    assert asyncio.run(payer.lookup("zz")) == {"found": "not_received"}
+
+
 # --- B16 / B16n partial results (EXE-07, AT-24) --------------------------------------------
 
 def test_d3b_b16_partial_credits_only_answered_requested_keys(install: b.D3BInstall) -> None:
@@ -136,7 +191,7 @@ def test_d3b_b16_partial_credits_only_answered_requested_keys(install: b.D3BInst
     # release the direct claim so the worker's own claim runs the same path
     d.q(inst, "UPDATE {s}.m05_av_attempts SET state = 'cancelled', reason = 'test',"
         " lease_until = NULL WHERE attempt_id = %s", (got["attempt_id"],))
-    payer = b.SimPayer({(b3.G_OP, 1): f"partial:{m},{b1}"})
+    payer = b3.SimPayer3({(b3.G_OP, 1): f"partial:{m},{b1}"})
     assert run(inst, payer, ref, m) == "settled"
     (_x, row) = b.attempts_of(inst, ref)
     rec = b.recovery(inst, str(row[0]))
@@ -221,7 +276,7 @@ def test_d3b_b21r_secondary_permission_revoked_after_claim_cancels_the_bound_req
     assert d.outcome(b.revoke(inst, "CHECK_B")) == "applied"
     auth = b.authorize_send_v2(inst, a1, d.W1, epoch, rev)
     assert (auth["outcome"], auth["reason"]) == ("cancelled", "permission"), auth
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     published(inst, ref)
     assert run(inst, payer, ref, m, d.W2) == "settled"
     rows = b.attempts_of(inst, ref)
@@ -244,7 +299,7 @@ def test_d3b_b17_conditional_answer_keeps_its_condition(install: b.D3BInstall) -
     inst, ref, _p, rev = setup3(install, types=("M", "B", "N", "A"), services=[S1_CODED])
     a_key = b3.key_of(inst, ref, "A")
     assert b3.assessed(inst, ref, a_key)["route"]["operation_ref"] == b3.A_OP
-    payer = b.SimPayer({(b3.A_OP, 1): "conditional:procedure_code=99214"})
+    payer = b3.SimPayer3({(b3.A_OP, 1): "conditional:procedure_code=99214"})
     assert run(inst, payer, ref, a_key) == "settled"
     (row,) = [r for r in b.attempts_of(inst, ref) if r[1] == "settled"]
     rec = b.recovery(inst, str(row[0]))
@@ -355,7 +410,7 @@ def test_d3b_b19_replay_and_conflict(install: b.D3BInstall) -> None:
     result_conflict, earlier result kept."""
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     assert run(inst, payer, ref, b1) == "settled"
     (row,) = b.attempts_of(inst, ref)
     a1 = str(row[0])
@@ -374,7 +429,7 @@ def test_d3b_b20_distinct_operations_and_permissions_per_question(
         install: b.D3BInstall) -> None:
     inst, ref, _p, rev = setup3(install)
     b1, n = b3.key_of(inst, ref, "B", "S1"), b3.key_of(inst, ref, "N")
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     assert run(inst, payer, ref, b1) == "settled"
     assert run(inst, payer, ref, n, d.W2) == "settled"
     rows = b.attempts_of(inst, ref)
@@ -395,7 +450,7 @@ def test_d3b_b21_revoked_check_n_refuses_n_and_leaves_b_unaffected(
     inst, ref, _p, rev = setup3(install)
     b1, n = b3.key_of(inst, ref, "B", "S1"), b3.key_of(inst, ref, "N")
     assert d.outcome(b.revoke(inst, "CHECK_N")) == "applied"
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     assert run(inst, payer, ref, n) == "route_unavailable"       # D2 withholds the route
     assert b.attempts_of(inst, ref) == [] and payer.submits == []
     assert b3.assessed(inst, ref, n)["route"]["availability"] != "automatic_available"
@@ -413,7 +468,7 @@ def test_d3b_b22_staff_only_route_makes_staff_work_and_no_claim(install: b.D3BIn
     q = b3.assessed(inst, ref, b1)
     assert (q["route"]["availability"], q["route"]["operation_ref"]) == ("staff_only", b3.B_OP)
     assert d.outcome(b3.claim_v3(inst, ref, b1, rev)) == "route_unavailable"
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     assert run(inst, payer, ref, b1) == "route_unavailable"
     assert b.attempts_of(inst, ref) == [] and payer.submits == []
     ob = obligation_for(inst, ref, b1)
@@ -474,7 +529,7 @@ def test_d3b_b20m2_member_absent_at_claim_is_missing_input(install: b.D3BInstall
     assert (ob["action"], ob["mode"], ob["state"]) == ("VERIFY", "staff", "ready"), ob
     assert ob["rule_ref"][0] == "OBL-BR-RECOVERY-EXHAUSTED"
     assert action_codes(inst, ref)[0] == ("VERIFY", "staff", "ready")
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     assert run(inst, payer, ref, m) == "missing_input"
     assert b.attempts_of(inst, ref) == [] and payer.submits == []
     assert len(b3.staff_rows(inst, ref)) == 1                      # not duplicated
@@ -503,7 +558,7 @@ def test_d3b_b24_b25_pause_after_dispatch_then_resume_without_duplicate(
     a1, epoch = str(got["attempt_id"]), int(got["lease_epoch"])
     assert d.outcome(b.authorize_send_v2(inst, a1, d.W1, epoch, rev)) == "authorized"
     assert d.outcome(d.restrict(inst, b3.B_OP)) == "applied"          # pause after dispatch
-    payer = b.SimPayer()
+    payer = b3.SimPayer3()
     result = asyncio.run(payer.submit(a1, {"attempt_id": a1, "operation_ref": b3.B_OP,
                                            "question_key": b1, "submit_by": at(60),
                                            "request": b3.bound(inst, a1)[0]}))
@@ -574,6 +629,7 @@ def _snapshot(inst: d.D3AInstall, ref: str, payer: Any) -> dict[str, Any]:
                  for r in rows if r[1] == "failed"
                  and b.failure(inst, str(r[0]))["next_due_at"] is not None],
         "receipt_count": len(payer.receipts), "submit_count": len(payer.submits),
+        "receipts_match_attempts": list(payer.receipts) == [str(r[0]) for r in rows],
         "evidence": [b3.evidence_kinds(inst, ref, k)
                      for k in sorted({str(x[0]) for x in d.q(
                          inst, "SELECT DISTINCT question_key FROM {s}.m05_av_evidence"
@@ -614,7 +670,7 @@ def test_d3b_b28a_process_restart_after_durable_failure(install: b.D3BInstall,
     d.sync(inst, ref_c)
     published(inst, ref_c, -3)
     b1c = b3.key_of(inst, ref_c, "B", "S1")
-    control_payer = b.SimPayer({(b3.B_OP, 1): "transient"})
+    control_payer = b3.SimPayer3({(b3.B_OP, 1): "transient"})
     control_payer.clock.db_offset = payer.clock.db_offset - 60
     b.set_db_offset(inst, control_payer.clock.db_offset)
     assert run(inst, control_payer, ref_c, b1c) == "failed:transient"
@@ -679,7 +735,7 @@ def test_d3b_b29_adapter_variant_maps_to_one_outcome(install: b.D3BInstall, kind
                                                      staff: int, cls: Any) -> None:
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer({(b3.B_OP, 1): kind})
+    payer = b3.SimPayer3({(b3.B_OP, 1): kind})
     assert run(inst, payer, ref, b1) == outcome
     (row,) = b.attempts_of(inst, ref)
     assert b3.evidence_kinds(inst, ref, b1) == [(rev, k, f) for k, f in evidence]
@@ -694,7 +750,7 @@ def test_d3b_b29_adapter_variant_maps_to_one_outcome(install: b.D3BInstall, kind
 def test_d3b_b29_timeout_after_accept_reconciles_to_one_receipt(install: b.D3BInstall) -> None:
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer({(b3.B_OP, 1): "timeout_after_accept"})
+    payer = b3.SimPayer3({(b3.B_OP, 1): "timeout_after_accept"})
     assert run(inst, payer, ref, b1) == "ambiguous"
     b.advance(inst, payer, b.SEND_WINDOW_S + 1)
     assert run(inst, payer, ref, b1) == "settled"
@@ -706,7 +762,7 @@ def test_d3b_b29_timeout_after_accept_reconciles_to_one_receipt(install: b.D3BIn
 def test_d3b_b29_timeout_not_received_allows_a_fresh_claim(install: b.D3BInstall) -> None:
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer({(b3.B_OP, 1): "timeout_not_received"})
+    payer = b3.SimPayer3({(b3.B_OP, 1): "timeout_not_received"})
     assert run(inst, payer, ref, b1) == "ambiguous"
     b.advance(inst, payer, b.SEND_WINDOW_S + 1)
     assert run(inst, payer, ref, b1) == "not_received"
@@ -722,7 +778,7 @@ def test_d3b_b29_negative_network_stays_unresolved(install: b.D3BInstall) -> Non
     obligation once no automatic answer remains (pinned from the evaluator at red)."""
     inst, ref, _p, rev = setup3(install)
     n = b3.key_of(inst, ref, "N")
-    payer = b.SimPayer({(b3.N_OP, 1): "negative"})
+    payer = b3.SimPayer3({(b3.N_OP, 1): "negative"})
     assert run(inst, payer, ref, n) == "settled"
     (row,) = b.attempts_of(inst, ref)
     assert b3.evidence_kinds(inst, ref, n) == [(rev, "inconclusive", "not_participating")]
@@ -779,7 +835,7 @@ def test_d3b_b30_next_action_from_the_bundle_with_a_competing_action(
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
     assert b3.assessed(inst, ref, b3.key_of(inst, ref, "N"))["route"]["operation_ref"] == b3.N_OP
-    payer = b.SimPayer({(b3.B_OP, 1): kind})
+    payer = b3.SimPayer3({(b3.B_OP, 1): kind})
     assert run(inst, payer, ref, b1) == f"failed:{kind}"
     entries = [w for w in b3.work_entries(inst, ref) if w.get("question_type") == "B"]
     assert len(entries) == 1 and entries[0]["recovery"] == recovery, b3.work_entries(inst, ref)
@@ -797,7 +853,7 @@ def test_d3b_b30_next_action_from_the_bundle_with_a_competing_action(
 def test_d3b_b30_not_received_returns_to_the_automatic_route(install: b.D3BInstall) -> None:
     inst, ref, _p, rev = setup3(install)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer({(b3.B_OP, 1): "timeout_not_received"})
+    payer = b3.SimPayer3({(b3.B_OP, 1): "timeout_not_received"})
     assert run(inst, payer, ref, b1) == "ambiguous"
     b.advance(inst, payer, b.SEND_WINDOW_S + 1)
     assert run(inst, payer, ref, b1) == "not_received"
@@ -815,7 +871,7 @@ def test_d3b_b30d_deadline_passage_ends_waiting_without_a_new_attempt(
     is `retry_deadline_passed`. WAIT_AUTO cannot persist past the deadline."""
     inst, ref, _p, rev = setup3(install, days=(b.DEADLINE_LEAD_S + 90) / 86400)
     b1 = b3.key_of(inst, ref, "B", "S1")
-    payer = b.SimPayer({(b3.B_OP, 1): "transient"})
+    payer = b3.SimPayer3({(b3.B_OP, 1): "transient"})
     assert run(inst, payer, ref, b1) == "failed:transient"
     (entry,) = [w for w in b3.work_entries(inst, ref) if w.get("question_type") == "B"]
     assert entry["recovery"] == "pending"

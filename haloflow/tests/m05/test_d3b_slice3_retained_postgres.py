@@ -104,7 +104,7 @@ def test_u11_v2_attempt_with_unknown_outcome_is_reconciled_by_v3_without_resubmi
     ref, _p, rev = d.appointment(inst)
     key = d.membership_key(inst, ref)
     a1, _epoch = slice2_dispatched(inst, ref, key, rev)
-    payer = b.SimPayer({(OP, 1): "timeout_after_accept"})
+    payer = b3.SimPayer3({(OP, 1): "timeout_after_accept"})
     with pytest.raises(TimeoutError):
         asyncio.run(payer.submit(a1, {"attempt_id": a1, "operation_ref": OP,
                                       "question_key": key, "submit_by": submit_by(payer)}))
@@ -121,16 +121,18 @@ def test_u11_v2_attempt_with_unknown_outcome_is_reconciled_by_v3_without_resubmi
 
 def test_u12_cumulative_scope_budget_spans_v2_and_v3_identities(
         retained: b3.D3B2Install) -> None:
-    """Two transient failures charged under the v2 identity (used 2, backoff 60 then 300),
-    upgrade, one more under v3 (used 3, backoff 900) in ONE cumulative scope row; the fourth
-    is refused by both claim entry points (claim_v3 `retry_exhausted`; the D3a claim's
-    insert guard) with no row and no submission."""
+    """B09 across the upgrade: the original call plus three retries. Two transient failures
+    charged under the v2 identity (used 2, backoff 60 then 300), upgrade, the third retry is
+    scheduled under v3 (used 3, backoff 900) in ONE cumulative scope row; the FOURTH
+    submission runs at +900 and its failure exhausts the budget (one staff item, four
+    distinct receipts); the fifth is refused by both claim entry points (claim_v3
+    `retry_exhausted`; the D3a claim's insert guard) with no row and no submission."""
     import psycopg
 
     inst = d.ready(retained)
     ref, _p, rev = d.appointment(inst)
     key = d.membership_key(inst, ref)
-    payer = b.SimPayer({(OP, 1): "transient", (OP, 2): "transient", (OP, 3): "transient"})
+    payer = b3.SimPayer3({(OP, n): "transient" for n in (1, 2, 3, 4)})
     for n, gap in ((1, 60), (2, 300)):
         a, epoch = slice2_dispatched(inst, ref, key, rev)
         asyncio.run(payer.submit(a, {"attempt_id": a, "operation_ref": OP,
@@ -150,13 +152,22 @@ def test_u12_cumulative_scope_budget_spans_v2_and_v3_identities(
     assert budget["used"] == 3 and budget["exhausted"] is False
     f3 = b.failure(inst, str(rows[2][0]))
     assert (f3["next_due_at"] - f3["failed_at"]).total_seconds() == 900
-    b.advance(inst, payer, 900)
-    assert run(inst, payer, ref, key) == "retry_exhausted"               # fourth: refused
+    assert b.staff_work(inst, ref) == []
+    b.advance(inst, payer, 899)
+    assert run(inst, payer, ref, key) == "retry_not_due"
+    b.advance(inst, payer, 1)
+    assert run(inst, payer, ref, key) == "failed:transient"             # fourth: eligible
+    rows = b.attempts_of(inst, ref)
+    assert [r[1] for r in rows] == ["failed"] * 4
+    assert list(payer.receipts) == [str(r[0]) for r in rows]             # four receipts
+    budget = b3.scope_budget(inst, ref, key, OP)
+    assert (budget["used"], budget["exhausted"], budget["exhausted_reason"]) == (3, True, "budget")
+    assert b.failure(inst, str(rows[3][0]))["next_due_at"] is None
+    assert [(r[0], r[1]) for r in b.staff_work(inst, ref)] == [(str(rows[3][0]), "budget")]
+    assert run(inst, payer, ref, key) == "retry_exhausted"               # fifth: refused
     with pytest.raises(psycopg.Error, match="RETRY_NOT_ELIGIBLE"):
         d.claim(inst, ref, key, rev, b.W3)                               # D3a entry point
-    assert len(b.attempts_of(inst, ref)) == 3 and len(payer.submits) == 3
-    assert b3.scope_budget(inst, ref, key, OP)["exhausted"] is True
-    assert len(b.staff_work(inst, ref)) == 1
+    assert len(b.attempts_of(inst, ref)) == 4 and len(payer.submits) == 4
 
 
 def test_u13_exhausted_v2_staff_outcome_blocks_v3(retained: b3.D3B2Install) -> None:
@@ -164,7 +175,7 @@ def test_u13_exhausted_v2_staff_outcome_blocks_v3(retained: b3.D3B2Install) -> N
     ref, _p, rev = d.appointment(inst)
     key = d.membership_key(inst, ref)
     a1, epoch = slice2_dispatched(inst, ref, key, rev)
-    payer = b.SimPayer({(OP, 1): "permanent"})
+    payer = b3.SimPayer3({(OP, 1): "permanent"})
     asyncio.run(payer.submit(a1, {"attempt_id": a1, "operation_ref": OP, "question_key": key,
                                   "submit_by": submit_by(payer)}))
     assert d.outcome(b.fail(inst, a1, b.W1, epoch, "permanent", "sim_permanent")) == "failed"
