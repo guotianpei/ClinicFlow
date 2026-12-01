@@ -67,7 +67,7 @@ from haloflow.m01.gateway import (
     TenantTransactionGateway,
     TransactionOptions,
 )
-from haloflow.m01.provisioning import installed_state
+from haloflow.m01.provisioning import installed_checks, installed_state
 from haloflow.m01.provisioning.roles import MIGRATOR_ROLE
 from haloflow.m01.provisioning.verification import VerificationMismatch
 from haloflow.m01.resolver import (
@@ -130,7 +130,6 @@ _VERSION_UNSUPPORTED: Final = "SCHEMA_VERSION_UNSUPPORTED"
 _DRIFT: Final = "INSTALLED_STATE_DRIFT"
 _UNREADABLE: Final = "GENERATION_UNREADABLE"
 _COMPOSITION_INVALID: Final = "COMPOSITION_INVALID"
-_SCHEMA_PLACEHOLDER: Final = "{schema}"
 
 _TENANT_ROW_QUERY: Final = (
     "SELECT tenant_id, schema_key, lifecycle_state::pg_catalog.text, schema_version"
@@ -261,18 +260,9 @@ class ProductionServices:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class _FunctionCheck:
-    """One typed unit's installed-state expectation, with ``{schema}`` unrendered."""
-
-    profile: installed_state.InstalledStateProfile
-    config: tuple[str, ...]
-    body: str
-
-    def expected(self, schema_key: str) -> tuple[tuple[str, ...], str]:
-        # The same rendering as the runner's `_installed_expectations`.
-        config = tuple(entry.replace(_SCHEMA_PLACEHOLDER, schema_key) for entry in self.config)
-        return config, self.body.replace(_SCHEMA_PLACEHOLDER, schema_key)
+# Moved to `haloflow.m01.provisioning.installed_checks` (2026-11-30, shared with the tenant
+# upgrade lifecycle); the private name is kept so the plan and its tests are unchanged.
+_FunctionCheck = installed_checks.FunctionCheck
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,21 +278,10 @@ class _CompositionInvalid(Exception):
 def _function_check(unit: Any, profile: installed_state.InstalledStateProfile) -> _FunctionCheck:
     """From the unit's OWN frozen declaration, as the runner reads it at install."""
 
-    functions = (unit.policy_verification or {}).get("functions", ())
-    matches = [
-        function
-        for function in functions
-        if function["name"] == profile.function_name
-        and tuple(function["argument_types"]) == profile.argument_types
-    ]
-    if len(matches) != 1:
-        raise _CompositionInvalid
-    function = matches[0]
-    config = tuple(function["config"])
-    body = function["body"]
-    if not all(type(entry) is str for entry in config) or type(body) is not str:
-        raise _CompositionInvalid
-    return _FunctionCheck(profile=profile, config=config, body=body)
+    try:
+        return installed_checks.function_check(unit, profile)
+    except ValueError:
+        raise _CompositionInvalid from None
 
 
 def _valid_supported(value: object, target: int) -> bool:
