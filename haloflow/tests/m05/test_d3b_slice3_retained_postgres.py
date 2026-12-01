@@ -117,7 +117,8 @@ def test_u11_v2_attempt_with_unknown_outcome_is_reconciled_by_v3_without_resubmi
     rows = b.attempts_of(inst, ref)
     assert [str(r[0]) for r in rows] == [a1] and rows[0][1] == "settled"   # SAME id
     assert payer.submits == [a1] and payer.lookups == [a1]
-    assert b3.evidence_kinds(inst, ref, key) == [(rev, "active", "active")]   # av:<a1>:<key>
+    assert len(b.evidence_for(inst, a1)) == 1                    # own key: lineage av:<a1>
+    assert b3.evidence_kinds(inst, ref, key) == [(rev, "active", "active")]
 
 
 def test_u12_cumulative_scope_budget_spans_v2_and_v3_identities(
