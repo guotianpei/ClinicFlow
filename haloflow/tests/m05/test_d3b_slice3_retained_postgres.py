@@ -111,12 +111,13 @@ def test_u11_v2_attempt_with_unknown_outcome_is_reconciled_by_v3_without_resubmi
     assert list(payer.receipts) == [a1]
     upgrade(inst)
     assert d.attempt_row(inst, a1)[0] == "dispatched"
-    b.advance(inst, payer, b.SEND_WINDOW_S + 61)        # send window and lease over
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)     # the send window is over
+    d.expire_lease(inst, a1)                                  # the D3a lease: wall clock
     assert run(inst, payer, ref, key) == "settled"
     rows = b.attempts_of(inst, ref)
     assert [str(r[0]) for r in rows] == [a1] and rows[0][1] == "settled"   # SAME id
     assert payer.submits == [a1] and payer.lookups == [a1]
-    assert len(b.evidence_for(inst, a1)) == 1
+    assert b3.evidence_kinds(inst, ref, key) == [(rev, "active", "active")]   # av:<a1>:<key>
 
 
 def test_u12_cumulative_scope_budget_spans_v2_and_v3_identities(

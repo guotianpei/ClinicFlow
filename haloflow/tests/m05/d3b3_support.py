@@ -39,6 +39,9 @@ Registry
   `m05_av_settings.capabilities jsonb` (default = the membership-only config).
 
 Gateways (jsonb in / out, closed key sets, runtime EXECUTE unless stated)
+- Operation identity = the SCOPE identity (t160's formula with the constant digest), so a
+  v2 and a v3 claim of one scope share one identity, one open attempt and one budget row;
+  the bound request lives immutably on the attempt row, not in the key.
 - `m05_av_claim_v3({appointment_ref, question_key, context_revision, worker})` ->
   `inserted | joined | deferred | not_found | route_unavailable | missing_input |
    route_blocked | connection_issue | retry_exhausted | retry_deadline_passed | retry_not_due`.
@@ -188,7 +191,8 @@ class FileSimPayer:
         os.replace(tmp, self.path)
 
     def _read(self) -> dict[str, Any]:
-        return json.loads(self.path.read_text())
+        state: dict[str, Any] = json.loads(self.path.read_text())
+        return state
 
     # -- the SimPayer read surface ----------------------------------------------------------
     @property
@@ -391,6 +395,9 @@ def readiness_for(*ops: str) -> dict[str, Any]:
 def routing_put(install: d.D3AInstall, capabilities: list[dict[str, Any]], *,
                 permissions: list[str] | None = None,
                 readiness: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Owner-only TEST seam (like `d.set_policy`): the synthetic D2 configuration."""
+    from psycopg.types.json import Jsonb
+
     if os.environ.get("D3B3_WITNESS_SKIP_ROUTING"):      # red-witness mode only (not CI)
         return {"schema_version": 1, "outcome": "applied"}
     fields: dict[str, Any] = {"capabilities": capabilities}
@@ -398,7 +405,8 @@ def routing_put(install: d.D3AInstall, capabilities: list[dict[str, Any]], *,
         fields["permissions"] = permissions
     if readiness is not None:
         fields["readiness"] = readiness
-    return d.gw(install, "m05_av_test_routing_put", **fields)
+    (row,) = d.q(install, "SELECT {s}.m05_av_test_routing_put(%s)", (Jsonb(fields),))
+    return dict(row[0])
 
 
 def route_all(install: d.D3AInstall) -> dict[str, Any]:
@@ -409,6 +417,20 @@ def route_all(install: d.D3AInstall) -> dict[str, Any]:
         {"capability_key": "network_participation", "operation_ref": N_OP},
         {"capability_key": "auth_requirement", "operation_ref": A_OP}],
         permissions=ALL_PERMISSIONS, readiness=readiness_for(B_OP, N_OP, A_OP))
+
+
+def receive_v2(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int,
+               result: dict[str, Any]) -> dict[str, Any]:
+    """Settle v2 (t188): the slice-3 gateway; t176 `receive` keeps its slice-1/2 pins."""
+    return d.gw(install, "m05_av_receive_v2", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, result=result)
+
+
+def fail_v2(install: d.D3AInstall, attempt_id: str, worker: str, epoch: int, cls: str,
+            code: str) -> dict[str, Any]:
+    """t190: t182's classification charged to the cumulative scope budget."""
+    return d.gw(install, "m05_av_fail_v2", attempt_id=attempt_id, worker=worker,
+                lease_epoch=epoch, failure_class=cls, failure_code=code)
 
 
 def claim_v3(install: d.D3AInstall, ref: str, key: str, rev: int,
@@ -447,6 +469,7 @@ def assessed(install: d.D3AInstall, ref: str, key: str) -> Any:
 def policy_bundle(types: tuple[str, ...] = ("M", "B", "N")) -> dict[str, Any]:
     """The default D3a bundle with the given question types on the consult template and an
     action order that names every CHECK_<type> (the default order has CHECK_M only)."""
+    from haloflow.m05.assessment.policy import with_obligation_policy
     from haloflow.m05.av_units import DEFAULT_POLICY
 
     bundle = json.loads(DEFAULT_POLICY)
@@ -458,7 +481,9 @@ def policy_bundle(types: tuple[str, ...] = ("M", "B", "N")) -> dict[str, Any]:
                                      "VERIFY", "CHECK_M", "CHECK_B", "CHECK_N", "CHECK_A",
                                      "REVIEW_REPLY", "HANDOFF_AUTH", "DISPOSE", "DOCUMENT",
                                      "WAIT_REPLY", "WAIT_AUTO"]
-    return bundle
+    # a bundle CARRYING the obligation policy: the evaluator then traces every obligation's
+    # governing rule as `rule_ref` (a legacy bundle uses the reference table untraced)
+    return with_obligation_policy(bundle)
 
 
 def obligations(install: d.D3AInstall, ref: str) -> list[dict[str, Any]]:
@@ -486,8 +511,9 @@ def evidence_kinds(install: d.D3AInstall, ref: str, key: str) -> list[tuple[int,
 
 
 def work_entries(install: d.D3AInstall, ref: str) -> list[dict[str, Any]]:
-    inp = d.inputs(install, ref)
-    request = inp.get("request", inp)
+    """`work.obligations` of the evaluator request the runner would evaluate now (the
+    `m05_av_snapshot` gateway; `m05_av_inputs` carries only the fingerprint parts)."""
+    request = d.snapshot(install, ref)["request"]
     return list((request.get("work") or {}).get("obligations", []))
 
 

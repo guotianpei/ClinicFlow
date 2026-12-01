@@ -29,6 +29,7 @@ def main(argv: list[str]) -> int:
             sys.path.insert(0, str(tests / sub))
     import d3b3_support as b3  # noqa: PLC0415
     import d3b_support as b  # noqa: PLC0415
+    import el2_support as e2  # noqa: PLC0415
     import m02_support  # noqa: PLC0415
 
     ids = m02_support.Identities(admin=job["admin"], logins=dict(job["logins"]))
@@ -45,8 +46,19 @@ def main(argv: list[str]) -> int:
         while not (barrier / "go").exists():
             await asyncio.sleep(0.05)
 
-    outcome = asyncio.run(b.run_once(install, payer, job["ref"], job["key"], job["worker"],
-                                     before_submit=before_submit))
+    async def run() -> str:
+        # `b.run_once` typed for the in-process SimPayer; same body with the file payer.
+        mod = b.recovery_module()
+        async with b.worker_runtime(install) as (service, context):
+            worker = mod.RecoveringVerificationWorker(service, payer, worker_id=job["worker"],
+                                                      clock=payer.clock.worker_now,
+                                                      before_submit=before_submit)
+            try:
+                return str(await worker.run_question(context, job["ref"], job["key"]))
+            except e2.Crash:
+                return "crashed"
+
+    outcome = asyncio.run(run())
     job_path.with_suffix(".out").write_text(str(outcome))
     hold = float(job.get("hold_s") or 0)
     if hold > 0:

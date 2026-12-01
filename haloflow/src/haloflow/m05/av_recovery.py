@@ -45,6 +45,18 @@ Slice 2 (classified recovery; red ca99b6a accepted 2026-11-30T14:56:22Z):
   refuses as `result_invalid` is `malformed` (code `result_invalid`). A classified run
   returns `failed:<class>`.
 
+Slice 3 (targeted operations; red 358b099 accepted 2026-12-01T18:28:05Z):
+
+- Claims go through `claim_v3`: the operation comes from the assessed question's D2 route and
+  the BOUND request (authorized keys with their scope, the operation's inputs by digest) is
+  written with the claim; `route_unavailable` and `missing_input` join the refusal outcomes
+  (no row). A joined attempt's bound request is the one on its row.
+- The port request carries the bound `request` and its `operation_ref`; the membership
+  constants are gone from this worker (the D3a worker keeps them).
+- Results settle through `receive_v2` / `reconciled_v2` (answers only for the bound keys,
+  per-type findings, status consistency, conditions) and classify through `fail_v2` (the
+  cumulative scope budget).
+
 The D3a `AppointmentVerificationWorker` is unchanged. Only an `Exception` from the port, or
 the call timeout, is a port failure; any other BaseException propagates.
 
@@ -60,12 +72,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from haloflow.m05.av_states import MEMBERSHIP_OPERATION
-from haloflow.m05.av_worker import (
-    MEMBERSHIP_REQUEST_DIGEST,
-    AppointmentVerificationWorker,
-    VerificationRefused,
-)
+from haloflow.m05.av_worker import AppointmentVerificationWorker, VerificationRefused
 
 __all__ = ["NotSent", "RecoveringVerificationWorker"]
 
@@ -75,7 +82,8 @@ _GUARANTEES: Final = frozenset({"authoritative_absence", "deadline_at_acceptance
 _CLASSES: Final = frozenset({"transient", "permanent", "unsupported", "access_denied",
                              "malformed", "scope_mismatch"})
 _REFUSALS: Final = frozenset({"route_blocked", "connection_issue", "retry_exhausted",
-                              "retry_deadline_passed", "retry_not_due"})
+                              "retry_deadline_passed", "retry_not_due", "route_unavailable",
+                              "missing_input"})
 _CODE: Final = re.compile(r"[a-z0-9_.-]{1,64}")
 
 
@@ -126,15 +134,16 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             _LOG.info("verification advisory skip reason=%s", advice.get("reason"))
             return f"skip:{advice.get('reason')}"
         revision = int(inputs["context_revision"])
-        claimed = await svc.call(context, "claim_v2", appointment_ref=ref,
+        claimed = await svc.call(context, "claim_v3", appointment_ref=ref,
                                  question_key=question_key, context_revision=revision,
-                                 operation_ref=MEMBERSHIP_OPERATION,
-                                 request_digest=MEMBERSHIP_REQUEST_DIGEST, worker=self._worker)
+                                 worker=self._worker)
         outcome = claimed.get("outcome")
         if outcome in ("deferred", "not_found") or outcome in _REFUSALS:
             return str(outcome)
         attempt = str(claimed["attempt_id"])
         epoch = int(claimed["lease_epoch"])
+        bound = claimed.get("request")
+        operation = str(claimed.get("operation_ref"))
         if outcome == "joined" and claimed.get("owner") != self._worker:
             taken = await svc.call(context, "take_over", attempt_id=attempt, worker=self._worker)
             if taken.get("outcome") != "taken_over":
@@ -154,10 +163,12 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             _LOG.info("verification gate outcome=%s", decision)
             return str(decision) if decision != "cancelled" else f"cancelled:{granted['reason']}"
         return await self._submit(context, attempt, epoch, ref, question_key,
-                                  str(granted["submit_by"]))
+                                  str(granted["submit_by"]), operation,
+                                  bound if isinstance(bound, Mapping) else None)
 
     async def _submit(self, context: Any, attempt: str, epoch: int, ref: str,
-                      question_key: str, submit_by: str) -> str:
+                      question_key: str, submit_by: str, operation: str,
+                      bound: Mapping[str, Any] | None) -> str:
         svc = self._service
         if self._before_submit is not None:
             await self._before_submit(attempt)
@@ -169,7 +180,8 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
         try:
             raw = await asyncio.wait_for(self._port.submit(attempt, {
                 "attempt_id": attempt, "appointment_ref": ref, "question_key": question_key,
-                "operation_ref": MEMBERSHIP_OPERATION, "submit_by": submit_by}),
+                "operation_ref": operation, "submit_by": submit_by,
+                "request": dict(bound) if bound is not None else {}}),
                 timeout=min(self._timeout_s, remaining))
         except NotSent:
             failed = await svc.call(context, "fail_not_sent", attempt_id=attempt,
@@ -184,7 +196,7 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             return "ambiguous"
         if raw.get("status") == "error":
             return await self._classify(context, attempt, epoch, raw)
-        done = await svc.call(context, "receive", attempt_id=attempt, worker=self._worker,
+        done = await svc.call(context, "receive_v2", attempt_id=attempt, worker=self._worker,
                               lease_epoch=epoch, result=dict(raw))
         if done.get("outcome") == "result_invalid":
             return await self._fail(context, attempt, epoch, "malformed", "result_invalid")
@@ -203,7 +215,7 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
         return await self._fail(context, attempt, epoch, cls, code)
 
     async def _fail(self, context: Any, attempt: str, epoch: int, cls: str, code: str) -> str:
-        done = await self._service.call(context, "fail", attempt_id=attempt,
+        done = await self._service.call(context, "fail_v2", attempt_id=attempt,
                                         worker=self._worker, lease_epoch=epoch,
                                         failure_class=cls, failure_code=code)
         _LOG.info("verification classified failure class=%s outcome=%s", cls,
@@ -242,7 +254,7 @@ class RecoveringVerificationWorker(AppointmentVerificationWorker):
             if result.get("status") == "error":     # a classified error after a lost reply
                 return await self._classify(context, attempt, epoch, result)
             fields["result"] = dict(result)
-        done = await svc.call(context, "reconciled", **fields)
+        done = await svc.call(context, "reconciled_v2", **fields)
         got = str(done.get("outcome"))
         if got == "result_invalid":
             return await self._fail(context, attempt, epoch, "malformed", "result_invalid")
