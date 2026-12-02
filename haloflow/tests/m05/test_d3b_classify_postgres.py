@@ -451,7 +451,7 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     (s_attempt,) = ids(inst, s_ref)
     request = dict(payer.requests)[s_attempt]
     assert set(request) == {"attempt_id", "appointment_ref", "question_key", "operation_ref",
-                            "submit_by"}
+                            "submit_by", "request"}      # slice 3: the bound request
     bound = b.binding(inst, s_attempt)
     assert (bound["send_transport"], sorted(bound["send_guarantees"])) == (
         b.SIM_TRANSPORT, sorted(b.GUARANTEES))
@@ -464,11 +464,13 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     d.restrict(inst, OP)
     p_ref, p_key, _ = appt(inst, payer=SENTARA)
     paused = run(inst, payer, p_ref, p_key, b.W1)
-    # The pause bumps restrictions_version, so the run reassesses first and D3a's route for
-    # the paused operation is no longer automatic: av_gate answers route_unavailable (its
-    # route check precedes its pause check). Green-time correction of a red guess.
-    assert paused == "cancelled:route_unavailable", paused
-    assert not any(a in payer.receipts for a in ids(inst, p_ref))
+    # The pause bumps restrictions_version, so the run reassesses first and the route for
+    # the paused operation is no longer automatic. Slice 2 saw av_gate cancel the claimed
+    # attempt (cancelled:route_unavailable); slice 3's claim_v3 derives the route before it
+    # inserts, so the refusal comes back from the claim and NO attempt row exists (design v1
+    # §claim_v3, route_unavailable). Slice-3 green amendment of the slice-2 green correction.
+    assert paused == "route_unavailable", paused
+    assert ids(inst, p_ref) == []
     assert d.outcome(b.resume(inst, OP)) == "resumed"
     r_ref, r_key, _ = appt(inst, payer=SENTARA)
     assert run(inst, payer, r_ref, r_key, b.W1) == "settled"
@@ -484,9 +486,10 @@ def test_d3b_b13_access_denial_scope(install: b.D3BInstall, other: b.D3BInstall)
     v_ref, v_key, _ = appt(inst, payer=SENTARA)
     revoked = run(inst, payer, v_ref, v_key, b.W1)
     # As for the pause: the reassessed route is no longer automatic once CHECK_M is revoked,
-    # so D3a's gate answers route_unavailable; the revocation itself is asserted above.
-    assert revoked == "cancelled:route_unavailable", revoked
-    assert not any(a in payer.receipts for a in ids(inst, v_ref))
+    # so claim_v3 refuses route_unavailable without an attempt row (slice-3 amendment, as
+    # above); the revocation itself is asserted above.
+    assert revoked == "route_unavailable", revoked
+    assert ids(inst, v_ref) == []
 
 
 # --- B14 malformed, scope_mismatch, a classified error after a lost reply ------------------

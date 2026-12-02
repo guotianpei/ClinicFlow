@@ -313,7 +313,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_fx2: bool = False, include_fx4: bool = False,
                              include_fx5: bool = False, include_d3a: bool = False,
                              include_d3b: bool = False,
-                             include_d3b2: bool | None = None) -> Any:
+                             include_d3b2: bool | None = None,
+                             include_d3b3: bool | None = None) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -407,11 +408,23 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         # include_d3b2=False is the slice-1 baseline (target t180, as merged in #125), the
         # starting point of the slice-2 upgrade rows; by default slice 2 follows include_d3b.
         with_slice2 = include_d3b if include_d3b2 is None else include_d3b2
+        # include_d3b3=False is the slice-2 baseline (target t185, as merged in #126), the
+        # starting point of the slice-3 upgrade rows (U11-U14); by default slice 3 follows
+        # slice 2 (t186..t191: bound requests, claim_v3, settle v2, the scope budget).
+        with_slice3 = with_slice2 if include_d3b3 is None else (with_slice2 and include_d3b3)
+        from haloflow.m05.av_slice3_units import (
+            D3B3_INSTALLED_STATE_PROFILES,
+            D3B3_TENANT_MIGRATIONS,
+        )
+
         fx1_units = (*fx1_units, D3B_TENANT_MIGRATIONS,
-                     *((D3B2_TENANT_MIGRATIONS,) if with_slice2 else ()))
+                     *((D3B2_TENANT_MIGRATIONS,) if with_slice2 else ()),
+                     *((D3B3_TENANT_MIGRATIONS,) if with_slice3 else ()))
         fx1_profiles.update(D3B_INSTALLED_STATE_PROFILES)
         if with_slice2:
             fx1_profiles.update(D3B2_INSTALLED_STATE_PROFILES)
+        if with_slice3:
+            fx1_profiles.update(D3B3_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()

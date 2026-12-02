@@ -21,7 +21,10 @@ KEYS: Final = MappingProxyType({name: f"m05.verification.{name}" for name in _FU
 _D3B_FUNCTIONS: Final = ("acknowledge", "receive", "begin_reconcile", "reconciled",
                          "authorize_send",
                          # slice 2 (t182..t184): classified failure, eligible claim, resume
-                         "fail", "claim_v2", "resume", "authorize_send_v2")
+                         "fail", "claim_v2", "resume", "authorize_send_v2",
+                         # slice 3 (t187..t190): route-derived bound claim, settle v2, scope
+                         # budget (the worker v3 keys; t176/t178/t182 stay for their pins)
+                         "claim_v3", "receive_v2", "reconciled_v2", "fail_v2")
 D3B_KEYS: Final = MappingProxyType({name: f"m05.verification.{name}" for name in _D3B_FUNCTIONS})
 ALL_KEYS: Final = MappingProxyType({**KEYS, **D3B_KEYS})
 DUE_V2_KEY: Final = "m05.eligibility.due_v2"
