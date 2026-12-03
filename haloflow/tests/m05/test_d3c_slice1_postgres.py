@@ -5,6 +5,23 @@ of the frozen packet (v1 8b6d4d0d... + v1r1 delta 39cd310a... + Codex's freeze r
 2026-12-03T02:32:59Z). G02 and G05g-upgrade live in `test_d3c_slice1_retained_postgres.py`.
 Pins: "D3C-1 INTERFACE PINS" in the `d3c_support` docstring.
 
+RED v2 (Codex red review 2026-12-03, REVISE): G05d calls `events_for(install, ids)`, pins the
+statement layer's `CapabilityDenied/STATEMENT_CAPABILITY_DENIED` for a VALID command and
+compares durable state on a fresh connection; C01-C06 count from a baseline taken after the
+prerequisite M and name every attempt and receipt by id and operation, C05 races two
+INDEPENDENT sessions (`c.race`) for both frozen contention cases; W12 refuses against REAL
+same-tenant rows (another obligation's staff row, another appointment's staff row, the
+genuinely stale version) with both lineages, work occurrences and side effects compared
+around each refusal; W07/G04's primary control is `c.guarded` (protected tables by row
+value and identity around EVERY `apply_` and `pass_`), the grep is supplementary; G05a
+derives its expectation from the pre-publication assessment and takes `created` without a
+default; G05f captures the t191 grants from an independently provisioned t191 tenant. C00
+is a new CONTROL that runs the corrected accounting, both races and the guard on t191
+(passes on a648c45). Also corrected at v2: the M02 event table is `patient_events`
+(v1 read `m02_events`, a table that does not exist); W13's trace-id UPDATE of a
+non-existent column is withdrawn; `b3.result_for` gains the additive `inconclusive` kind
+so `FileSimPayer` (C04) answers inconclusive like `SimPayerC1`.
+
 Expected first cause on a648c45: `build_synthetic_registry()` has no `include_d3c`
 (TypeError at installation) for every row; in witness mode (`D3C_WITNESS=1`, test-side
 only) every row reaches its next missing interface (`m05_av_staff_prepare`,
@@ -91,6 +108,16 @@ def routing_no_benefit(inst: Any) -> dict[str, Any]:
         permissions=b3.ALL_PERMISSIONS, readiness=b3.readiness_for(b3.N_OP))
 
 
+def routing_staff_b_and_n(inst: Any) -> dict[str, Any]:
+    """W12: M automatic; B has no automatic route and N is staff-assisted, so ONE appointment
+    carries two distinct staff evidence lineages (K_B and K_N)."""
+    return b3.routing_put(inst, [
+        {"capability_key": "membership", "operation_ref": M_OP},
+        {"capability_key": "network_participation", "operation_ref": b3.N_OP,
+         "execution_mode": "staff_assisted"}],
+        permissions=[*b3.ALL_PERMISSIONS, "PORTAL"], readiness=b3.readiness_for(b3.N_OP))
+
+
 def routing_b_via(inst: Any, *ops: str) -> dict[str, Any]:
     """C04b: service_benefit through the given catalogued operations, M on membership."""
     caps = [{"capability_key": "membership", "operation_ref": M_OP}]
@@ -101,20 +128,26 @@ def routing_b_via(inst: Any, *ops: str) -> dict[str, Any]:
 
 def setup(install: Any, *, types: tuple[str, ...] = ("M", "B", "N"),
           services: list[dict[str, Any]] | None = None, routing: Any = routing_staff_network,
-          days: float = 3, settle_b: bool = True, **cov: Any) -> tuple[Any, str, str, int]:
+          days: float = 3, settle_b: bool = True, m_script: str = "ok",
+          **cov: Any) -> tuple[Any, str, str, int]:
     """Ready E2, policy, routing, staff, one appointment (default S1, member MEM-0001),
-    synced and published; the automatic M (and B, `settle_b`) are settled first so the
-    zero-call oracle is attributable to the action under test (Codex W01-W06)."""
+    synced and published, with a representative patient-channel record seeded for the
+    protected-state control; the automatic M (and B, `settle_b`) are settled first so the
+    zero-call oracle is attributable to the action under test (Codex W01-W06). `m_script`
+    is the payer's answer to the single M submit (`negative` for the AP2 fixtures: one M
+    receipt total, as W14 pins)."""
     inst = d.ready(install)
     d.set_policy(inst, c.policy_bundle(types))
     assert d.outcome(routing(inst)) == "applied"
     c.seed_staff(inst)
     cov.setdefault("member_id", c.MEMBER_ID)
     ref, patient, _rev = d.appointment(inst, days=days, **cov)
+    c.seed_protected(inst, patient)
     assert d.outcome(d.services_put(inst, ref, 1, services or [S1])) == "applied"
     rev = int(d.sync(inst, ref)["revision"])
     assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
     payer = b3.SimPayer3()
+    payer.script[(M_OP, 1)] = m_script
     keys = b3.keys_by_type(inst, ref)
     if keys.get("M"):                       # absent while the category is unconfirmed (W16)
         assert run(inst, payer, ref, keys["M"][0]) == "settled"
@@ -125,10 +158,20 @@ def setup(install: Any, *, types: tuple[str, ...] = ("M", "B", "N"),
 
 
 def pass_(inst: Any, ref: str) -> dict[str, Any]:
-    """One real publisher pass (publish_v2 -> observations -> items)."""
-    got = c.publish(inst, ref)
+    """One real publisher pass (publish_v2 -> observations -> items), under the
+    protected-state guard (no coverage / patient-channel / outbound / EHR row changes)."""
+    got = c.guarded(inst, lambda: c.publish(inst, ref))
     assert "refused" not in got, got
     return got
+
+
+def apply_(inst: Any, ref: str, key: str, action: str, body: dict[str, Any],
+           actor: str = c.ST1, idempotency_key: str | None = None) -> dict[str, Any]:
+    """`prepare_and_apply` under the protected-state guard: the primary W07/G04 control runs
+    across EVERY material staff action of the suite, accepted or refused (Codex red review:
+    values and row identities, in-place updates included)."""
+    return c.guarded(inst, lambda: c.prepare_and_apply(inst, ref, key, action, body, actor,
+                                                        idempotency_key))
 
 
 def key_n(inst: Any, ref: str) -> str:
@@ -202,7 +245,7 @@ def test_d3c_w02_staff_answer_closes_the_obligation_with_zero_calls(
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     before = receipts(inst)
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence",
+    got = apply_(inst, ref, k, "record_evidence",
                               answer("participating", provider="PRV1"), idempotency_key="w02")
     assert got["outcome"] == "ok", got
     (row,) = c.staff_evidence(inst, ref)
@@ -226,7 +269,7 @@ def test_d3c_w03_benefit_answer_without_procedure_scope_is_malformed(
     pass_(inst, ref)
     k = obligation_key(inst, ref, "B", "S1")
     before = c.table_counts(inst, ("m05_av_evidence", "m05_av_contacts"))
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", answer("covered"))
+    got = apply_(inst, ref, k, "record_evidence", answer("covered"))
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["scope.procedure_code"])
     assert c.table_counts(inst, ("m05_av_evidence", "m05_av_contacts")) == before
     assert c.audit_count(inst, ref, "staff_refused") == 1
@@ -237,13 +280,13 @@ def test_d3c_w04_contact_is_a_claim_not_evidence(install: c.D3CInstall) -> None:
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     rev_before = c.indicator(inst, ref)["assessment_revision"]
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence",
+    got = apply_(inst, ref, k, "record_evidence",
                               contact("emr_record", "staff_reported_completed"))
     assert got["outcome"] == "ok"
     assert len(c.contacts(inst, ref)) == 1 and c.staff_evidence(inst, ref) == []
     assert c.indicator(inst, ref)["assessment_revision"] == rev_before
     assert ws(inst, ref, k)["state"] == "open"
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence",
+    got = apply_(inst, ref, k, "record_evidence",
                               contact("emr_record", "independently_confirmed"))
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["claim_level"])
 
@@ -254,7 +297,7 @@ def test_d3c_w05_awaiting_reply_waits_then_wakes_once_at_review(install: c.D3CIn
     k = obligation_key(inst, ref, "N")
     before = receipts(inst)
     review_at = at(4 * 3600)
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence",
+    got = apply_(inst, ref, k, "record_evidence",
                               contact(awaiting=True, waiting_reason="payer", review_at=review_at))
     assert got["outcome"] == "ok"
     pass_(inst, ref)
@@ -287,14 +330,14 @@ def test_d3c_w05b_earlier_review_rearms_and_clearing_waiting_reopens(
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     first = at(3600)
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence", contact(
+    assert apply_(inst, ref, k, "record_evidence", contact(
         awaiting=True, waiting_reason="payer", review_at=first))["outcome"] == "ok"
     b.advance(inst, inst.payer, 3601)
     assert c.review_tick(inst)["woken"] == 1
     pass_(inst, ref)
     # move the review EARLIER than the woken instant, relative to the new now: re-arm
     earlier = at(0)
-    assert c.prepare_and_apply(inst, ref, k, "reassign", {
+    assert apply_(inst, ref, k, "reassign", {
         "queue": "verification", "waiting_reason": "payer",
         "review_at": earlier})["outcome"] == "ok"
     assert ws(inst, ref, k)["review_woken_at"] is None
@@ -302,7 +345,7 @@ def test_d3c_w05b_earlier_review_rearms_and_clearing_waiting_reopens(
     assert c.review_tick(inst)["woken"] == 1
     assert c.review_tick(inst)["woken"] == 0
     # clearing the wait returns the obligation to open and removes WAIT_REPLY
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                contact(awaiting=False))["outcome"] == "ok"
     assert (ws(inst, ref, k)["state"], d.current(inst, ref)[2]) == ("open", True)
     pass_(inst, ref)
@@ -316,10 +359,10 @@ def test_d3c_w06_waiting_needs_review_at_and_no_second_item(install: c.D3CInstal
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
-    got = c.prepare_and_apply(inst, ref, k, "reassign",
+    got = apply_(inst, ref, k, "reassign",
                               {"queue": "verification", "waiting_reason": "patient"})
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["review_at"])
-    got = c.prepare_and_apply(inst, ref, k, "reassign", {
+    got = apply_(inst, ref, k, "reassign", {
         "queue": "verification", "waiting_reason": "patient", "review_at": at(86400)})
     assert got["outcome"] == "ok" and ws(inst, ref, k)["version"] == 2
     b.advance(inst, inst.payer, 86401)
@@ -331,30 +374,20 @@ def test_d3c_w06_waiting_needs_review_at_and_no_second_item(install: c.D3CInstal
 @pytest.mark.parametrize("dtype", c.DISPOSITION_TYPES)
 def test_d3c_w07_each_owner_approved_disposition_type_is_accepted(
         install: c.D3CInstall, dtype: str) -> None:
-    inst, ref, _p, _rev = setup(install, types=("M",), settle_b=False, routing=routing_no_benefit)
-    inst.payer.script[(M_OP, 2)] = "negative"
-    d.q(inst, "DELETE FROM {s}.m05_av_evidence WHERE appointment_ref = %s", (ref,))
-    assert run(inst, inst.payer, ref, b3.key_of(inst, ref, "M"), d.W2) == "settled"
-    published(inst, ref)
-    pass_(inst, ref)
-    k = obligation_key(inst, ref, "M")
-    km = b3.key_of(inst, ref, "M")
-    got = c.prepare_and_apply(inst, ref, k, "disposition", {
+    """Each accepted disposition is a material staff action: `apply_` compares the protected
+    tables by value and identity around it (the W07/G04 primary control)."""
+    inst, ref, k, km = negative_m_fixture(install)
+    got = apply_(inst, ref, k, "disposition", {
         "type": dtype, "reason": "patient will self-attest",
         "remaining": {km: "accepted_unresolved"}})
     assert got["outcome"] == "ok", got
     assert [r[1] for r in c.dispositions(inst, ref)] == [dtype]
+    pass_(inst, ref)                                     # the closing pass, guarded as well
+    assert ws(inst, ref, k)["closed_basis"] == "disposition"
 
 
 def test_d3c_w07_disposition_type_and_reason_are_validated(install: c.D3CInstall) -> None:
-    inst, ref, _p, _rev = setup(install, types=("M",), settle_b=False, routing=routing_no_benefit)
-    inst.payer.script[(M_OP, 2)] = "negative"
-    d.q(inst, "DELETE FROM {s}.m05_av_evidence WHERE appointment_ref = %s", (ref,))
-    assert run(inst, inst.payer, ref, b3.key_of(inst, ref, "M"), d.W2) == "settled"
-    published(inst, ref)
-    pass_(inst, ref)
-    k = obligation_key(inst, ref, "M")
-    km = b3.key_of(inst, ref, "M")
+    inst, ref, k, km = negative_m_fixture(install)
     p = c.staff_prepare(inst, ref, k, "disposition")["packet"]
     ranked = [a["code"] for a in b3.actions(inst, ref)]
     assert p["authorized_actions"] == [x for x in ranked if x in p["authorized_actions"]]
@@ -363,14 +396,19 @@ def test_d3c_w07_disposition_type_and_reason_are_validated(install: c.D3CInstall
     for body, field in (({"type": "write_off", "reason": "x", "remaining": rem}, "type"),
                         ({"type": "reschedule", "remaining": rem}, "reason"),
                         ({"type": "reschedule", "reason": "   ", "remaining": rem}, "reason")):
-        got = c.prepare_and_apply(inst, ref, k, "disposition", body)
+        got = apply_(inst, ref, k, "disposition", body)
         assert (got["outcome"], got["fields"]) == ("MALFORMED", [field]), body
     assert c.dispositions(inst, ref) == []
-    # static control: no D3c statement body writes coverage, messages or EHR tables
+    # the protected tables the guard compared on this tenant (the composition's actual set)
+    present = c.protected_tables_present(inst)
+    assert {"m05_el_coverage", "m05_av_contexts", "m05_patient_contacts"} <= set(present), present
+    # SUPPLEMENTARY static scan (G04): no D3c statement body writes coverage, context,
+    # patient-channel, outbound-message or write-back tables
     from haloflow.m05 import av_staff_units as units  # the D3c-1 module (pin)
     rendered = "\n".join(str(v) for v in vars(units).values() if isinstance(v, str))
-    for forbidden in ("m05_el_coverages", "m05_av_contexts SET", "_messages", "patient_contacts"):
-        assert not re.search(rf"(INSERT INTO|UPDATE|DELETE FROM)\s+\{{schema\}}\.\w*{forbidden}",
+    for forbidden in ("m05_el_coverage", "m05_av_contexts", "m05_patient_contacts",
+                      "m05_contact_state", "m05_outbound_", "m05_writeback_", "m05_reminder_"):
+        assert not re.search(rf"(INSERT INTO|UPDATE|DELETE FROM)\s+\{{schema\}}\.{forbidden}",
                              rendered), forbidden
 
 
@@ -378,7 +416,7 @@ def test_d3c_w08_no_path_closes_an_obligation_without_evidence(install: c.D3CIns
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                contact("emr_record", "staff_reported_completed"))["outcome"] == "ok"
     # W08a unknown action
     assert c.code_of(lambda: c.staff_prepare(inst, ref, k, "close")) == "MALFORMED"
@@ -410,12 +448,12 @@ def st_attr() -> dict[str, Any]:
 
 def negative_m_fixture(install: Any, *, types: tuple[str, ...] = ("M",)
                        ) -> tuple[Any, str, str, str]:
-    """AP2: M answered inactive (negative) -> the assessment opens a `disposition` obligation
-    (OBL-BR-RESOLVED-DISPOSITION); returns (inst, ref, obligation key, M question key)."""
-    inst, ref, _p, _rev = setup(install, types=types, settle_b=False, routing=routing_no_benefit)
-    inst.payer.script[(M_OP, 2)] = "negative"
-    d.q(inst, "DELETE FROM {s}.m05_av_evidence WHERE appointment_ref = %s", (ref,))
-    assert run(inst, inst.payer, ref, b3.key_of(inst, ref, "M"), d.W2) == "settled"
+    """AP2: the single M submit answered inactive (`negative`) -> the assessment opens a
+    `disposition` obligation (OBL-DISPOSE); one M attempt, one receipt (W14 pins receipts =
+    1 total). Returns (inst, ref, obligation key, M question key)."""
+    inst, ref, _p, _rev = setup(install, types=types, settle_b=False, routing=routing_no_benefit,
+                                m_script="negative")
+    assert len(b.attempts_of(inst, ref)) == 1 and len(inst.payer.receipts) == 1
     published(inst, ref)
     pass_(inst, ref)
     rows = [o for o in b3.obligations(inst, ref) if o.get("state") != "closed"]
@@ -428,7 +466,7 @@ def test_d3c_w09_disposition_closes_with_basis_disposition(install: c.D3CInstall
     inst, ref, k, km = negative_m_fixture(install)
     (item,) = c.av_items(inst, ref)
     assert item[2] == "av_disposition"                           # derived from the real D1 output
-    got = c.prepare_and_apply(inst, ref, k, "disposition", {
+    got = apply_(inst, ref, k, "disposition", {
         "type": "proceed_clinic_risk", "reason": "patient will self-attest",
         "remaining": {km: "accepted_unresolved"}})
     assert got["outcome"] == "ok", got
@@ -449,7 +487,7 @@ def test_d3c_w09_disposition_closes_with_basis_disposition(install: c.D3CInstall
 
 def test_d3c_w10_remaining_must_cover_every_open_question(install: c.D3CInstall) -> None:
     inst, ref, k, km = negative_m_fixture(install)
-    got = c.prepare_and_apply(inst, ref, k, "disposition", {
+    got = apply_(inst, ref, k, "disposition", {
         "type": "proceed_clinic_risk", "reason": "x", "remaining": {}})
     assert (got["outcome"], got["fields"]) == ("MALFORMED", [km])
     assert c.dispositions(inst, ref) == [] and c.staff_text(inst, ref) == []
@@ -457,7 +495,7 @@ def test_d3c_w10_remaining_must_cover_every_open_question(install: c.D3CInstall)
 
 def test_d3c_w11_new_context_revision_keeps_the_historical_closure(install: c.D3CInstall) -> None:
     inst, ref, k, km = negative_m_fixture(install)
-    assert c.prepare_and_apply(inst, ref, k, "disposition", {
+    assert apply_(inst, ref, k, "disposition", {
         "type": "proceed_clinic_risk", "reason": "x",
         "remaining": {km: "accepted_unresolved"}})["outcome"] == "ok"
     pass_(inst, ref)
@@ -475,38 +513,103 @@ def test_d3c_w11_new_context_revision_keeps_the_historical_closure(install: c.D3
     assert not any(e.get("state") == "closed" for e in request["work"]["obligations"])
 
 
+def lineage_state(inst: Any, refs: list[str]) -> dict[str, Any]:
+    """Every staff lineage row, every work occurrence and the side-effect counts of the
+    given appointments - the W12 before/after oracle around each refusal."""
+    return {"evidence": {r: c.staff_evidence(inst, r) for r in refs},
+            "work": {r: c.work_state(inst, r) for r in refs},
+            "items": {r: c.av_items(inst, r) for r in refs},
+            "counts": c.table_counts(inst, ("m05_av_evidence", "m05_av_work_state",
+                                            "m05_followup_items", "patient_events",
+                                            "m05_av_contacts", "m05_av_staff_text"))}
+
+
 def test_d3c_w12_correction_after_closure_reopens_as_new_occurrence(
         install: c.D3CInstall) -> None:
-    inst, ref, _p, _rev = setup(install)
+    """Codex W12 + red review: the correction binds the superseded lineage row exactly, and
+    the refusals are exercised against REAL same-tenant rows - a staff row of another
+    obligation on the same appointment (K_B), a staff row of the same question on another
+    appointment (AP-B), the genuinely stale version after a real correction, and an
+    unauthorised actor - with both lineages, every work occurrence and the side-effect
+    counts compared before and after each refusal."""
+    inst, ref, _p, _rev = setup(install, routing=routing_staff_b_and_n, settle_b=False,
+                                services=[S1_CODED])
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
-                               answer("participating", provider="PRV1"))["outcome"] == "ok"
+    kb = obligation_key(inst, ref, "B", "S1")
+    assert apply_(inst, ref, kb, "record_evidence",
+                  answer("covered", procedure_code="99213"))["outcome"] == "ok"
+    assert apply_(inst, ref, k, "record_evidence",
+                  answer("participating", provider="PRV1"))["outcome"] == "ok"
     pass_(inst, ref)
-    (first,) = c.staff_evidence(inst, ref)
-    assert ws(inst, ref, k)["state"] == "closed"
-    # Codex W12: a fresh, authorised preparation path for the closed occurrence; the
-    # correction binds the superseded lineage row exactly
+    rows = {r["lineage_key"]: r for r in c.staff_evidence(inst, ref)}
+    first, other_key = rows[f"staff:{k}:1"], rows[f"staff:{kb}:1"]
+    assert ws(inst, ref, k)["state"] == "closed" and ws(inst, ref, kb)["state"] == "closed"
+    # AP-B: the same question answered by staff on a second appointment of the same tenant
+    ref_b, patient_b, _r = d.appointment(inst, days=4, member_id=c.MEMBER_ID)
+    c.seed_protected(inst, patient_b)
+    assert d.outcome(d.services_put(inst, ref_b, 1, [S1_CODED])) == "applied"
+    d.sync(inst, ref_b)
+    published(inst, ref_b)
+    assert run(inst, inst.payer, ref_b, b3.key_of(inst, ref_b, "M")) == "settled"
+    pass_(inst, ref_b)
+    k_b = obligation_key(inst, ref_b, "N")
+    assert apply_(inst, ref_b, k_b, "record_evidence",
+                  answer("participating", provider="PRV1"))["outcome"] == "ok"
+    pass_(inst, ref_b)
+    (other_appointment,) = [r for r in c.staff_evidence(inst, ref_b)
+                            if r["lineage_key"] == f"staff:{k_b}:1"]
+    assert other_appointment["seq"] != first["seq"] != other_key["seq"]
+    # a fresh, authorised preparation path for the CLOSED occurrence 1 of K_N
     tok = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["token"]
     body = {"kind": "answer", "finding": "not_participating", "observed_at": at(-1),
             "channel": "payer_phone", "scope": {"provider": "PRV1"},
             "supersedes": {"seq": first["seq"], "source_version": 1}}
-    for bad in ({**body, "supersedes": {"seq": first["seq"] + 99, "source_version": 1}},
-                {**body, "supersedes": {"seq": first["seq"], "source_version": 7}}):
-        got = c.staff_apply(inst, ref, k, "correct_evidence", tok, bad, c.ST1)
-        assert got["outcome"] == "MALFORMED", got
-    assert c.code_of(lambda: c.staff_apply(inst, ref, k, "correct_evidence", tok, body,
-                                           c.XT)) == "FORBIDDEN"
-    assert len(c.staff_evidence(inst, ref)) == 1
-    got = c.staff_apply(inst, ref, k, "correct_evidence", tok, body, c.ST1)
+
+    def refused(bad: dict[str, Any], actor: str, code: str, fields: list[str] | None) -> None:
+        before = lineage_state(inst, [ref, ref_b])
+        audits = c.audit_count(inst, ref, "staff_refused")
+        if fields is None:                                   # closed refusal (raises)
+            got = c.code_of(lambda: c.staff_apply(inst, ref, k, "correct_evidence", tok, bad,
+                                                  actor))
+            assert got == code, (got, bad)
+        else:
+            result = c.staff_apply(inst, ref, k, "correct_evidence", tok, bad, actor)
+            assert (result["outcome"], result["fields"]) == (code, fields), (result, bad)
+            assert c.audit_count(inst, ref, "staff_refused") == audits + 1
+        assert lineage_state(inst, [ref, ref_b]) == before, bad
+
+    # same tenant, same appointment, another obligation's staff row
+    refused({**body, "supersedes": {"seq": other_key["seq"], "source_version": 1}}, c.ST1,
+            "MALFORMED", ["supersedes"])
+    # same tenant, same question, another appointment's staff row
+    refused({**body, "supersedes": {"seq": other_appointment["seq"], "source_version": 1}},
+            c.ST1, "MALFORMED", ["supersedes"])
+    # an unauthorised actor with the exact, valid binding
+    refused(body, c.XT, "FORBIDDEN", None)
+    assert [r["source_version"] for r in c.staff_evidence(inst, ref)
+            if r["lineage_key"].startswith(f"staff:{k}:")] == [1]
+    got = c.guarded(inst, lambda: c.staff_apply(inst, ref, k, "correct_evidence", tok, body,
+                                                c.ST1))
     assert got["outcome"] == "ok", got
-    rows = c.staff_evidence(inst, ref)
-    assert [r["source_version"] for r in rows] == [1, 2]
+    n_rows = [r for r in c.staff_evidence(inst, ref) if r["lineage_key"].startswith(f"staff:{k}:")]
+    assert [r["source_version"] for r in n_rows] == [1, 2]
+    assert n_rows[1]["content"]["value"]["kind"] == "not_participating"
+    # the genuinely stale binding: version 1 is no longer the lineage's latest row
+    tok_stale = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["token"]
+    stale_before = lineage_state(inst, [ref, ref_b])
+    got = c.staff_apply(inst, ref, k, "correct_evidence", tok_stale, body, c.ST1)
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["supersedes"]), got
+    assert lineage_state(inst, [ref, ref_b]) == stale_before
+    # the other lineages are untouched by the accepted correction, too
+    assert rows[f"staff:{kb}:1"] in c.staff_evidence(inst, ref)
+    assert c.staff_evidence(inst, ref_b) == [other_appointment]
     pass_(inst, ref)
     second = ws(inst, ref, k, 2)
     assert second["predecessor_occurrence"] == 1 and second["state"] == "open"
     assert ws(inst, ref, k, 1)["state"] == "closed"
-    assert len({i[1] for i in c.av_items(inst, ref)}) == 2
+    assert ws(inst, ref, kb)["state"] == "closed" and ws(inst, ref_b, k_b)["state"] == "closed"
+    assert len({i[1] for i in c.av_items(inst, ref) if i[2] == "av_verification"}) == 3  # B, N1, N2
     # closed rows are immutable: ordinary staff actions and direct updates
     assert c.code_of(lambda: c.staff_apply(inst, ref, k, "claim", tok, {}, c.ST1)) in (
         "OCCURRENCE_CLOSED", "CONFLICT")
@@ -533,14 +636,18 @@ def test_d3c_w13_one_item_per_logical_obligation_and_trace(install: c.D3CInstall
     assert [e["question_type"] for e in p["known_evidence"]] == ["M"]
     assert p["residual_question"]["type"] == "B" and p["queue"] == "verification"
     assert p["owner"] is None and p["due"] is not None
-    d.q(inst, "UPDATE {s}.m05_av_contexts SET trace_id = 'trace-at46' WHERE appointment_ref = %s",
-        (ref,))
+    # Packet W13's "trace id trace-at46 set on AP3" is carried by D3c-2/3: `m05_av_contexts`
+    # has no trace column at D3c-1 and the context row is protected (W07/G04), so nothing
+    # is written here (v1 carried an UPDATE of a non-existent column - withdrawn at v2).
 
 
 def test_d3c_w14_negative_coverage_with_auth_needs_no_repeated_question(
         install: c.D3CInstall) -> None:
     inst, ref, _k, _km = negative_m_fixture(install, types=("M", "A"))
-    before = len(b.attempts_of(inst, ref))
+    attempts = b.attempts_of(inst, ref)
+    assert [a[1] for a in attempts] == ["settled"]                     # the one M attempt
+    (receipt,) = [(aid, req["operation_ref"]) for aid, req in inst.payer.requests]
+    assert receipt == (attempts[0][0], M_OP) and set(inst.payer.receipts) == {attempts[0][0]}
     ind = c.indicator(inst, ref)
     assert ind["follow_up"] == "yes"
     types = sorted(o["type"] for o in b3.obligations(inst, ref) if o.get("state") != "closed")
@@ -549,7 +656,7 @@ def test_d3c_w14_negative_coverage_with_auth_needs_no_repeated_question(
     assert set(codes) <= {"DISPOSE", "HANDOFF_AUTH"} and codes
     published(inst, ref)
     pass_(inst, ref)
-    assert len(b.attempts_of(inst, ref)) == before and len(receipts(inst)) == 1
+    assert b.attempts_of(inst, ref) == attempts and set(inst.payer.receipts) == {attempts[0][0]}
 
 
 def test_d3c_w15_documentation_counted_separately_and_ranking_deterministic(
@@ -568,7 +675,7 @@ def test_d3c_w15_documentation_counted_separately_and_ranking_deterministic(
     assert all(o["type"] != "documentation" for o in ind1["requires_staff"])
     assert c.indicator(inst, ref)["next_action"] == ind1["next_action"]
     k = obligation_key(inst, ref, "N")
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                answer("participating", provider="PRV1"))["outcome"] == "ok"
     pass_(inst, ref)
     ind2 = c.indicator(inst, ref)
@@ -591,7 +698,7 @@ def test_d3c_w16_clarification_answer_normalises_from_confirmed_input(
         install: c.D3CInstall) -> None:
     inst, ref, k = ambiguous_fixture(install)
     before = receipts(inst)                     # whatever ran under both readings (disclosed)
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", {
+    got = apply_(inst, ref, k, "record_evidence", {
         "kind": "clarification_answer", "dim": "category", "value": "office_visit",
         "channel": "emr_record", "observed_at": at(-1)})
     assert got["outcome"] == "ok", got
@@ -621,13 +728,13 @@ def test_d3c_w18_patient_report_cannot_confirm_a_clinical_service(install: c.D3C
     inst, ref, k = ambiguous_fixture(install)
     body = {"kind": "clarification_answer", "dim": "category", "value": "office_visit",
             "channel": "patient_provided", "observed_at": at(-1)}
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", body)
+    got = apply_(inst, ref, k, "record_evidence", body)
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"])
-    assert c.code_of(lambda: c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert c.code_of(lambda: apply_(inst, ref, k, "record_evidence",
                                                  {**body, "clinic_confirmed": True},
                                                  c.ST2)) == "FORBIDDEN"
     assert ws(inst, ref, k)["state"] == "open"
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", {**body, "clinic_confirmed": True},
+    got = apply_(inst, ref, k, "record_evidence", {**body, "clinic_confirmed": True},
                               c.ST3)
     assert got["outcome"] == "ok", got
     (row,) = c.staff_evidence(inst, ref)
@@ -637,12 +744,12 @@ def test_d3c_w18_patient_report_cannot_confirm_a_clinical_service(install: c.D3C
     assert ws(inst, ref, k)["closed_basis"] == "completed"
     # site via patient_provided is accepted without confirmation; an M answer is not
     n = obligation_key(inst, ref, "N")
-    got = c.prepare_and_apply(inst, ref, n, "record_evidence", {
+    got = apply_(inst, ref, n, "record_evidence", {
         "kind": "clarification_answer", "dim": "site", "value": "SITE1",
         "channel": "patient_provided", "observed_at": at(-1)})
     assert got["outcome"] == "ok" and c.staff_evidence(inst, ref)[-1]["content"][
         "clinic_confirmed_by"] is None
-    got = c.prepare_and_apply(inst, ref, n, "record_evidence",
+    got = apply_(inst, ref, n, "record_evidence",
                               answer("active", "patient_provided"))
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"])
 
@@ -653,7 +760,7 @@ def test_d3c_w19_channel_environment_mismatch_is_rejected_evidence(
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     c.set_channel_environment(inst, "payer_portal", "sandbox")
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence", answer(
+    assert apply_(inst, ref, k, "record_evidence", answer(
         "participating", "payer_portal", provider="PRV1"))["outcome"] == "ok"
     (row,) = c.staff_evidence(inst, ref)
     assert row["content"]["environment"] == "sandbox"
@@ -662,7 +769,7 @@ def test_d3c_w19_channel_environment_mismatch_is_rejected_evidence(
     p = c.packet(inst, ref, k)
     rejected = [e for e in p["known_evidence"] if e["status"] == "rejected"]
     assert rejected and rejected[0]["reason"] == "environment_mismatch"
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence", answer(
+    assert apply_(inst, ref, k, "record_evidence", answer(
         "participating", "payer_phone", provider="PRV1"))["outcome"] == "ok"
     pass_(inst, ref)
     assert ws(inst, ref, k)["state"] == "closed"
@@ -672,13 +779,13 @@ def test_d3c_w20_other_channel_requires_a_limitation_note(install: c.D3CInstall)
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", contact("other"))
+    got = apply_(inst, ref, k, "record_evidence", contact("other"))
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["limitations"])
     text = "left voicemail with payer rep, no ref"
-    got = c.prepare_and_apply(inst, ref, k, "record_evidence", contact("other", limitations=text))
+    got = apply_(inst, ref, k, "record_evidence", contact("other", limitations=text))
     assert got["outcome"] == "ok"
     assert [t[2:] for t in c.staff_text(inst, ref)] == [("limitations", text)]
-    rows = d.q(inst, "SELECT metadata FROM {s}.m02_events WHERE event_type = %s"
+    rows = d.q(inst, "SELECT metadata FROM {s}.patient_events WHERE event_type = %s"
                " ORDER BY occurred_at DESC LIMIT 1", (c.EVENT_STAFF_ACTION,))
     assert rows and text not in json.dumps(rows[0][0])
     assert rows[0][0]["limitations_digest"] == d.digest_of(text)
@@ -694,7 +801,7 @@ def test_d3c_k01_newer_evidence_by_another_actor_conflicts(install: c.D3CInstall
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     tok1 = c.staff_prepare(inst, ref, k, "claim")["token"]
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence", contact("emr_record"),
+    assert apply_(inst, ref, k, "record_evidence", contact("emr_record"),
                                c.ST2)["outcome"] == "ok"
     before = c.table_counts(inst, ("m05_av_evidence", "m05_av_contacts", "m05_av_work_state"))
     got = c.staff_apply(inst, ref, k, "claim", tok1, {"limitations": "secret text"})
@@ -946,7 +1053,7 @@ def test_d3c_p02_everything_answered_is_verified(install: c.D3CInstall) -> None:
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                answer("participating", provider="PRV1"))["outcome"] == "ok"
     pass_(inst, ref)
     ind = c.indicator(inst, ref)
@@ -967,7 +1074,7 @@ def test_d3c_p03_counts_match_an_independent_breakdown(install: c.D3CInstall) ->
         pass_(inst, ref)
         refs.append(ref)
     k = obligation_key(inst, refs[1], "N")
-    assert c.prepare_and_apply(inst, refs[1], k, "record_evidence", contact(
+    assert apply_(inst, refs[1], k, "record_evidence", contact(
         awaiting=True, waiting_reason="payer", review_at=at(3600)))["outcome"] == "ok"
     pass_(inst, refs[1])
     for ref in refs:
@@ -986,9 +1093,9 @@ def test_d3c_p04_privacy_surfaces(install: c.D3CInstall) -> None:
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     t1, t2 = "limits A: portal down", "limits A: portal down"
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                contact("other", limitations=t1), c.ST1, "p04-a")["outcome"] == "ok"
-    assert c.prepare_and_apply(inst, ref, k, "record_evidence",
+    assert apply_(inst, ref, k, "record_evidence",
                                contact("other", limitations=t2), c.ST1, "p04-b")["outcome"] == "ok"
     # P04a: the authorised packet carries the text, linked to the right actions, exact
     p = c.packet(inst, ref, k)
@@ -996,13 +1103,13 @@ def test_d3c_p04_privacy_surfaces(install: c.D3CInstall) -> None:
     assert [x["idempotency_key"] for x in p["contacts"]] == ["p04-a", "p04-b"]
     assert p["insurance"]["member_last4"] == c.MEMBER_ID[-4:]
     # P04b: sanitised surfaces
-    refused = c.prepare_and_apply(inst, ref, k, "record_evidence",
+    refused = apply_(inst, ref, k, "record_evidence",
                                   {**contact("other", limitations="zzz"), "channel": "bogus"})
     audit = d.q(inst, "SELECT versions::text FROM {s}.m05_av_audit WHERE appointment_ref = %s",
                 (ref,))
     idem = d.q(inst, "SELECT result::text FROM {s}.m05_av_staff_idempotency"
                " WHERE appointment_ref = %s", (ref,))
-    events = d.q(inst, "SELECT metadata::text FROM {s}.m02_events WHERE event_type = %s",
+    events = d.q(inst, "SELECT metadata::text FROM {s}.patient_events WHERE event_type = %s",
                  (c.EVENT_STAFF_ACTION,))
     blob = json.dumps(refused) + " ".join(r[0] for r in [*audit, *idem, *events])
     assert t1 not in blob and c.MEMBER_ID not in blob and "zzz" not in blob
@@ -1027,11 +1134,11 @@ def test_d3c_p05_replayed_publication_changes_no_identity(install: c.D3CInstall)
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     before = (c.work_state(inst, ref), c.av_items(inst, ref),
-              c.table_counts(inst, ("m02_events", "m05_followup_items", "m05_av_work_state")))
+              c.table_counts(inst, ("patient_events", "m05_followup_items", "m05_av_work_state")))
     got = c.publish(inst, ref)
     assert got.get("outcome") == "already_current" and got.get("opened") == []
     assert (c.work_state(inst, ref), c.av_items(inst, ref),
-            c.table_counts(inst, ("m02_events", "m05_followup_items",
+            c.table_counts(inst, ("patient_events", "m05_followup_items",
                                   "m05_av_work_state"))) == before
 
 
@@ -1040,8 +1147,11 @@ def test_d3c_p05_replayed_publication_changes_no_identity(install: c.D3CInstall)
 # ==================================================================================================
 
 
-def c1_setup(install: Any, *, days: float = 3) -> tuple[Any, str, str, int, c.SimPayerC1]:
-    """AP8: N automatic on route X; the C1 payer."""
+def c1_setup(install: Any, *, days: float = 3
+             ) -> tuple[Any, str, str, int, c.SimPayerC1, c.Baseline]:
+    """AP8: N automatic on route X; the C1 payer. The prerequisite M settles FIRST and the
+    returned `Baseline` records its attempt and receipt, so every C1 assertion counts what
+    the N question adds and names each attempt and receipt by id (Codex red review)."""
     inst = d.ready(install)
     d.set_policy(inst, c.policy_bundle(("M", "N")))
     assert d.outcome(b3.route_all(inst)) == "applied"
@@ -1051,23 +1161,42 @@ def c1_setup(install: Any, *, days: float = 3) -> tuple[Any, str, str, int, c.Si
     rev = int(d.sync(inst, ref)["revision"])
     assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
     payer = c.SimPayerC1()
-    assert run(inst, payer, ref, b3.key_of(inst, ref, "M")) == "settled"
+    m = b3.key_of(inst, ref, "M")
+    assert run(inst, payer, ref, m) == "settled"
+    base = c.baseline(inst, ref, payer)
+    assert len(base.attempts) == 1 and base.receipts == base.attempts       # M: one of each
+    assert c.attempts_for(inst, ref, m) and c.attempts_for(inst, ref, m)[0][2] == M_OP
     assert c.settings(inst)["inconclusive_cap"] == c.INCONCLUSIVE_CAP
-    return inst, ref, b3.key_of(inst, ref, "N"), rev, payer
+    return inst, ref, b3.key_of(inst, ref, "N"), rev, payer, base
+
+
+def incon(inst: Any, ref: str) -> list[tuple[Any, ...]]:
+    """`m05_av_inconclusive` rows with the attempt ids as text (identity comparisons)."""
+    return [(r[0], r[1], r[2], [str(x) for x in (r[3] or [])], r[4])
+            for r in c.inconclusive(inst, ref)]
+
+
+def n_attempts(inst: Any, ref: str, n: str, base: c.Baseline) -> list[str]:
+    """The N question's attempt ids beyond the baseline, all on route X, in order."""
+    rows = c.attempts_for(inst, ref, n, base)
+    assert all(r[2] == b3.N_OP for r in rows), rows
+    return [r[0] for r in rows]
 
 
 def test_d3c_c01_two_distinct_inconclusive_settles_reach_the_cap(install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer = c1_setup(install)
+    inst, ref, n, rev, payer, base = c1_setup(install)
     payer.script.update({(b3.N_OP, 1): "inconclusive", (b3.N_OP, 2): "inconclusive"})
     assert run(inst, payer, ref, n) == "settled"
-    (a1,) = b.attempts_of(inst, ref)
-    assert [r[2:] for r in c.inconclusive(inst, ref)] == [(1, [a1[0]], None)]
+    (a1,) = n_attempts(inst, ref, n, base)
+    assert [r[2:] for r in incon(inst, ref)] == [(1, [a1], None)]
     assert b3.staff_rows(inst, ref) == []
     assert run(inst, payer, ref, n, d.W2) == "settled"
-    (row,) = c.inconclusive(inst, ref)
-    assert (row[2], row[4]) == (2, "cap") and len(row[3]) == 2
+    a1_again, a2 = n_attempts(inst, ref, n, base)
+    assert a1_again == a1 and a2 != a1                           # two DISTINCT attempts
+    assert [r[2:] for r in incon(inst, ref)] == [(2, [a1, a2], "cap")]
     assert [(r[0], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, "inconclusive")]
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "inconclusive_exhausted"
+    assert n_attempts(inst, ref, n, base) == [a1, a2]            # no third attempt row
     (entry,) = [w for w in b3.work_entries(inst, ref) if w.get("question_type") == "N"]
     assert entry["recovery"] == "exhausted"
     published(inst, ref)
@@ -1075,59 +1204,65 @@ def test_d3c_c01_two_distinct_inconclusive_settles_reach_the_cap(install: c.D3CI
              and o.get("state") != "closed"]
     acts = [a for a in b3.actions(inst, ref) if a.get("obligation_key") == ob["key"]]
     assert (acts[0]["code"], ob["mode"], ob["state"]) == ("VERIFY", "staff", "ready")
-    assert len(payer.receipts) == 2
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP, a2: b3.N_OP}     # receipts = 2 (A1, A2)
 
 
 def test_d3c_c02_replayed_settle_counts_once(install: c.D3CInstall) -> None:
-    inst, ref, n, _rev, payer = c1_setup(install)
+    inst, ref, n, _rev, payer, base = c1_setup(install)
     payer.script[(b3.N_OP, 1)] = "inconclusive"
     assert run(inst, payer, ref, n) == "settled"
-    (a,) = b.attempts_of(inst, ref)
-    result = payer.receipts[str(a[0])]
-    (row,) = d.q(inst, "SELECT lease_epoch FROM {s}.m05_av_attempts WHERE attempt_id = %s", (a[0],))
-    got = b3.receive_v2(inst, str(a[0]), d.W1, int(row[0]), result)
+    (a1,) = n_attempts(inst, ref, n, base)
+    result = payer.receipts[a1]
+    (row,) = d.q(inst, "SELECT lease_epoch FROM {s}.m05_av_attempts WHERE attempt_id = %s", (a1,))
+    got = b3.receive_v2(inst, a1, d.W1, int(row[0]), result)
     assert d.outcome(got) == "already_settled"
-    assert c.inconclusive(inst, ref)[0][2] == 1
+    assert [r[2:] for r in incon(inst, ref)] == [(1, [a1], None)]
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP}
 
 
 def test_d3c_c03a_fresh_scope_just_before_the_deadline_claims(install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer = c1_setup(install, days=(b.DEADLINE_LEAD_S + 1) / 86400)
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 1) / 86400)
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "inserted"
+    assert len(n_attempts(inst, ref, n, base)) == 1
     assert c.inconclusive(inst, ref) == [] and b3.staff_rows(inst, ref) == []
 
 
 def test_d3c_c03b_c03c_deadline_refuses_a_fresh_scope_once(install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer = c1_setup(install, days=b.DEADLINE_LEAD_S / 86400)
+    inst, ref, n, rev, payer, base = c1_setup(install, days=b.DEADLINE_LEAD_S / 86400)
     got = b3.claim_v3(inst, ref, n, rev)
     assert d.outcome(got) == "deadline_passed", got                          # >= at the deadline
     assert [r[2:] for r in c.inconclusive(inst, ref)] == [(0, [], "deadline")]
     assert [(r[0], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, "deadline")]
-    assert b.attempts_of(inst, ref) == [] and payer.receipts == {}
+    assert n_attempts(inst, ref, n, base) == [] and c.new_receipts(payer, base) == {}
     b.advance(inst, payer, 3600)                                              # C03c
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "deadline_passed"
-    assert len(b3.staff_rows(inst, ref)) == 1 and payer.receipts == {}
+    assert len(b3.staff_rows(inst, ref)) == 1
+    assert n_attempts(inst, ref, n, base) == [] and c.new_receipts(payer, base) == {}
 
 
 def test_d3c_c03d_open_dispatched_attempt_is_joined_past_the_deadline(
         install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer = c1_setup(install, days=(b.DEADLINE_LEAD_S + 60) / 86400)
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 60) / 86400)
     payer.script[(b3.N_OP, 1)] = "timeout_after_accept"
-    assert run(inst, payer, ref, n).startswith(("crashed", "failed", "reconciling", "timeout"))
+    assert run(inst, payer, ref, n).startswith(("crashed", "failed", "reconciling", "timeout",
+                                                "ambiguous"))
+    (a1,) = n_attempts(inst, ref, n, base)
     b.advance(inst, payer, 120)
     got = b3.claim_v3(inst, ref, n, rev)
-    assert d.outcome(got) == "joined", got
-    assert len(payer.receipts) == 1
+    assert (d.outcome(got), str(got["attempt_id"])) == ("joined", a1), got
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP}                      # receipts = 1 (A1)
     assert not any(r[2] == "deadline" for r in b3.staff_rows(inst, ref))
 
 
 def test_d3c_c03e_genuinely_fresh_after_deadline_scope_escalates_durably(
         install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer = c1_setup(install, days=(b.DEADLINE_LEAD_S - 60) / 86400)
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S - 60) / 86400)
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "deadline_passed"
+    assert n_attempts(inst, ref, n, base) == [] and c.new_receipts(payer, base) == {}
     with psycopg.connect(inst.ids.admin) as fresh:                           # fresh connection
-        rows = fresh.execute(f"SELECT reason FROM {inst.schema}.m05_av_staff_work WHERE"
-                             " appointment_ref = %s", (ref,)).fetchall()
-        assert [r[0] for r in rows] == ["deadline"]
+        rows = fresh.execute(f"SELECT reason, question_key FROM {inst.schema}.m05_av_staff_work"
+                             " WHERE appointment_ref = %s", (ref,)).fetchall()
+        assert [(r[0], r[1]) for r in rows] == [("deadline", n)]
         (state,) = fresh.execute(f"SELECT {inst.schema}.av_recovery_state(%s, %s, %s)",
                                  (ref, rev, n)).fetchone()
         assert state == "exhausted"
@@ -1137,26 +1272,27 @@ def test_d3c_c04_restart_joins_and_reconciles_then_cap_refuses_only_new_claims(
         install: c.D3CInstall, tmp_path: Any) -> None:
     import os
     import signal
-    inst, ref, n, rev, _p = c1_setup(install)
-    payer = b3.FileSimPayer(tmp_path / "payer.json")
+    inst, ref, n, rev, _m_payer, base = c1_setup(install)
+    payer = b3.FileSimPayer(tmp_path / "payer.json")          # the N payer: M is not in it
     payer.script.update({(b3.N_OP, 1): "inconclusive", (b3.N_OP, 2): "inconclusive_reply_lost"})
     assert asyncio.run(b.run_once(inst, payer, ref, n, d.W1)) == "settled"
-    assert c.inconclusive(inst, ref)[0][2] == 1
+    (a1,) = n_attempts(inst, ref, n, base)
+    assert [r[2:] for r in incon(inst, ref)] == [(1, [a1], None)]
     barrier = tmp_path / "after_accept"
     job = b3.job_file(inst, payer, ref, n, d.W2, barrier=str(barrier), barrier_kind="after_accept")
     proc = b3.spawn_runner(job)
     b3.wait_for(barrier)
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait()
-    assert len(payer.receipts) == 2
+    a1_again, a2 = n_attempts(inst, ref, n, base)
+    assert a1_again == a1 and set(payer.receipts) == {a1, a2}            # receipts = 2 (A1, A2)
     got = b3.claim_v3(inst, ref, n, rev, d.W1)
-    assert d.outcome(got) == "joined"
+    assert (d.outcome(got), str(got["attempt_id"])) == ("joined", a2)
     assert asyncio.run(b.run_once(inst, payer, ref, n, d.W1)) == "settled"
-    (row,) = c.inconclusive(inst, ref)
-    assert (row[2], row[4]) == (2, "cap")
+    assert [r[2:] for r in incon(inst, ref)] == [(2, [a1, a2], "cap")]
     assert [(r[0], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, "inconclusive")]
     assert d.outcome(b3.claim_v3(inst, ref, n, rev, d.W2)) == "inconclusive_exhausted"
-    assert len(payer.receipts) == 2
+    assert n_attempts(inst, ref, n, base) == [a1, a2] and set(payer.receipts) == {a1, a2}
 
 
 def test_d3c_c04b_cap_on_one_operation_leaves_the_other_claimable(
@@ -1164,7 +1300,7 @@ def test_d3c_c04b_cap_on_one_operation_leaves_the_other_claimable(
     """Codex C04b: question B(S1), two catalogued operations - Y = SIM.generic_elig.v1
     (partial service_benefit), X = SIM.benefit.v1 (direct). One unambiguous mapping per
     phase; the real evaluator's route is recorded; a routing change alone does not touch the
-    Y scope's durable cap."""
+    Y scope's durable cap. Receipts are named per attempt and operation: M, Y, Y, then X."""
     inst = d.ready(install)
     d.set_policy(inst, c.policy_bundle(("M", "B")))
     assert d.outcome(routing_b_via(inst, b3.G_OP)) == "applied"               # phase Y
@@ -1175,59 +1311,171 @@ def test_d3c_c04b_cap_on_one_operation_leaves_the_other_claimable(
     assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
     payer = c.SimPayerC1()
     assert run(inst, payer, ref, b3.key_of(inst, ref, "M")) == "settled"
+    base = c.baseline(inst, ref, payer)
+    assert len(base.attempts) == 1
     bk = b3.key_of(inst, ref, "B", "S1")
     assert b3.assessed(inst, ref, bk)["route"]["operation_ref"] == b3.G_OP
     payer.script.update({(b3.G_OP, 1): "inconclusive", (b3.G_OP, 2): "inconclusive"})
     assert run(inst, payer, ref, bk) == "settled" and run(inst, payer, ref, bk, d.W2) == "settled"
-    assert [(r[1], r[2], r[4]) for r in c.inconclusive(inst, ref)] == [(b3.G_OP, 2, "cap")]
+    y1, y2 = [r[0] for r in c.attempts_for(inst, ref, bk, base)]
+    assert [r[2] for r in c.attempts_for(inst, ref, bk, base)] == [b3.G_OP, b3.G_OP]
+    assert [r[1:] for r in incon(inst, ref)] == [(b3.G_OP, 2, [y1, y2], "cap")]
+    assert c.new_receipts(payer, base) == {y1: b3.G_OP, y2: b3.G_OP}
     assert d.outcome(b3.claim_v3(inst, ref, bk, rev)) == "inconclusive_exhausted"
     assert d.outcome(routing_b_via(inst, b3.B_OP)) == "applied"               # phase X
-    assert [(r[1], r[2], r[4]) for r in c.inconclusive(inst, ref)] == [(b3.G_OP, 2, "cap")]
+    assert [r[1:] for r in incon(inst, ref)] == [(b3.G_OP, 2, [y1, y2], "cap")]
     published(inst, ref)
     assert b3.assessed(inst, ref, bk)["route"]["operation_ref"] == b3.B_OP
     assert d.q(inst, "SELECT {s}.av_scope_verdict(%s, %s, %s, %s)",
                (ref, rev, b3.B_OP, bk))[0][0] is None
     assert run(inst, payer, ref, bk, d.W1) == "settled"
-    assert len(payer.receipts) == 3
-    assert [r for r in payer.requests if r[1]["operation_ref"] == b3.B_OP]
-    assert len(c.inconclusive(inst, ref)) == 1 and len(b3.staff_rows(inst, ref)) == 1
+    (x1,) = [r[0] for r in c.attempts_for(inst, ref, bk, base) if r[2] == b3.B_OP]
+    assert c.new_receipts(payer, base) == {y1: b3.G_OP, y2: b3.G_OP, x1: b3.B_OP}
+    assert c.new_receipts(payer, base, b3.B_OP) == {x1: b3.B_OP}           # exactly one on X
+    assert len(incon(inst, ref)) == 1 and len(b3.staff_rows(inst, ref)) == 1
 
 
 def test_d3c_c05_concurrent_settles_count_exactly_once_each(install: c.D3CInstall) -> None:
-    import sa_support as sa
-    inst, ref, n, rev, payer = c1_setup(install)
-    payer.script.update({(b3.N_OP, 1): "inconclusive", (b3.N_OP, 2): "inconclusive"})
+    """Frozen C05: two sessions race the replay of A1's settle (both hold, release together);
+    then A2 settles under the same contention. Red review: synchronized INDEPENDENT sessions
+    for each contention case (`c.race`: own connection and transaction each, released at a
+    barrier); exactly one contribution per distinct attempt and one escalation."""
+    inst, ref, n, rev, payer, base = c1_setup(install)
+    payer.script.update({(b3.N_OP, 1): "inconclusive", (b3.N_OP, 2): "inconclusive_reply_lost"})
     assert run(inst, payer, ref, n) == "settled"
-    (a1,) = b.attempts_of(inst, ref)
-    (epoch,) = d.q(inst, "SELECT lease_epoch FROM {s}.m05_av_attempts WHERE attempt_id = %s",
-                   (a1[0],))[0]
-    result = payer.receipts[str(a1[0])]
-    with sa.runtime_conn(inst) as s1, sa.runtime_conn(inst) as s2:
-        for s in (s1, s2):
-            s.execute("SET lock_timeout = '5s'")
-            s.execute("BEGIN")
-        r1 = d.outcome(d.gw_in(s1, inst, "m05_av_receive_v2", attempt_id=str(a1[0]), worker=d.W1,
-                               lease_epoch=int(epoch), result=result))
-        s1.execute("COMMIT")
-        r2 = d.outcome(d.gw_in(s2, inst, "m05_av_receive_v2", attempt_id=str(a1[0]), worker=d.W1,
-                               lease_epoch=int(epoch), result=result))
-        s2.execute("COMMIT")
-    assert {r1, r2} <= {"already_settled"} and c.inconclusive(inst, ref)[0][2] == 1
-    assert run(inst, payer, ref, n, d.W2) == "settled"
-    assert c.inconclusive(inst, ref)[0][2] == 2 and len(b3.staff_rows(inst, ref)) == 1
+    (a1,) = n_attempts(inst, ref, n, base)
+    (epoch1,) = d.q(inst, "SELECT lease_epoch FROM {s}.m05_av_attempts WHERE attempt_id = %s",
+                    (a1,))[0]
+    result1 = payer.receipts[a1]
+
+    def replay(conn: Any) -> str:
+        return d.outcome(d.gw_in(conn, inst, "m05_av_receive_v2", attempt_id=a1, worker=d.W1,
+                                 lease_epoch=int(epoch1), result=result1))
+
+    assert c.race(inst, [replay, replay]) == ["already_settled", "already_settled"]
+    assert [r[2:] for r in incon(inst, ref)] == [(1, [a1], None)]
+    # A2: receipt written, reply lost; the lookup answers `unknown` once so A2 is left
+    # `reconciling` under a known owner and epoch (B05 technique) - then two sessions race
+    # its first settle through the real reconcile path
+    payer.lookup_script.append("unknown")
+    assert run(inst, payer, ref, n, d.W2) in ("ambiguous", "reconciling")
+    a1_again, a2 = n_attempts(inst, ref, n, base)
+    assert a1_again == a1
+    d.expire_lease(inst, a2)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
+    if d.attempt_row(inst, a2)[0] != "reconciling":
+        assert run(inst, payer, ref, n, b.W3) == "reconciling"
+    state, owner, epoch2 = d.attempt_row(inst, a2)[:3]
+    assert state == "reconciling", (state, owner, epoch2)
+    result2 = payer.receipts[a2]
+    assert result2 == result1                                   # the same inconclusive answer
+
+    def settle(conn: Any) -> str:
+        return d.outcome(c.reconciled_v2_in(conn, inst, a2, str(owner), int(epoch2),
+                                            "received", result2))
+
+    outcomes = c.race(inst, [settle, settle])
+    assert sorted(outcomes) == sorted(["settled", C05_LOSER]), outcomes
+    assert d.attempt_row(inst, a2)[0] == "settled"
+    assert [r[2:] for r in incon(inst, ref)] == [(2, [a1, a2], "cap")]    # one per attempt
+    assert [(r[0], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, "inconclusive")]
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "inconclusive_exhausted"
-    assert len(payer.receipts) == 2
+    assert n_attempts(inst, ref, n, base) == [a1, a2]
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP, a2: b3.N_OP}       # receipts = 2
 
 
 def test_d3c_c06_transient_then_inconclusive_keep_separate_accounts(
         install: c.D3CInstall) -> None:
-    inst, ref, n, _rev, payer = c1_setup(install)
+    inst, ref, n, _rev, payer, base = c1_setup(install)
     payer.script.update({(b3.N_OP, 1): "transient", (b3.N_OP, 2): "inconclusive"})
     assert run(inst, payer, ref, n) == "failed:transient"
     b.advance(inst, payer, 61)
     assert run(inst, payer, ref, n, d.W2) == "settled"
+    t1, a2 = n_attempts(inst, ref, n, base)
     assert b3.scope_budget(inst, ref, n, b3.N_OP)["used"] == 1
-    assert c.inconclusive(inst, ref)[0][2] == 1
+    assert [r[2:] for r in incon(inst, ref)] == [(1, [a2], None)]          # not the transient
+    assert c.new_receipts(payer, base) == {t1: b3.N_OP, a2: b3.N_OP}
+
+
+def test_d3c_c00_control_accounting_race_and_guard_on_t191(t191: c.BaselineInstall) -> None:
+    """CONTROL (passes on a648c45; Codex red review: demonstrate the corrected fixture
+    accounting and helper mechanics independently of the missing publisher). On a t191
+    tenant: (1) the C1 baseline names the M attempt and receipt, and the N attempts and
+    receipts are identified by id and operation; (2) `c.race` runs two INDEPENDENT sessions
+    against the replay of A1's settle (both `already_settled`) and against A2's first settle
+    through the real reconcile path (exactly one `settled`); (3) the protected-state guard
+    passes around a real publication and FAILS on an in-place coverage update."""
+    import sa_support as sa
+    inst = d.ready(t191)
+    d.set_policy(inst, c.policy_bundle(("M", "N")))
+    assert d.outcome(b3.route_all(inst)) == "applied"
+    ref, patient, _rev = d.appointment(inst, days=3, member_id=c.MEMBER_ID)
+    c.seed_protected(inst, patient)
+    assert d.outcome(d.services_put(inst, ref, 1, [S1])) == "applied"
+    assert d.outcome(d.sync(inst, ref)) == "created"
+    assert d.outcome(d.reassess(inst, ref, at(-5))) == "published"
+    payer = c.SimPayerC1()
+    m, n = b3.key_of(inst, ref, "M"), b3.key_of(inst, ref, "N")
+    assert run(inst, payer, ref, m) == "settled"
+    base = c.baseline(inst, ref, payer)
+    assert len(base.attempts) == 1 and base.receipts == base.attempts
+    assert [r[2] for r in c.attempts_for(inst, ref, m)] == [M_OP]
+    assert c.attempts_for(inst, ref, m, base) == [] and c.new_receipts(payer, base) == {}
+    # (1) A1: the ordinary `inconclusive` answer settles on main (evidence only)
+    payer.script.update({(b3.N_OP, 1): "inconclusive", (b3.N_OP, 2): "inconclusive_reply_lost"})
+    assert run(inst, payer, ref, n) == "settled"
+    (a1,) = n_attempts(inst, ref, n, base)
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP}
+    assert payer.receipts[a1]["answers"][0]["finding"] == "inconclusive"
+    (epoch1,) = d.q(inst, "SELECT lease_epoch FROM {s}.m05_av_attempts WHERE attempt_id = %s",
+                    (a1,))[0]
+    result1 = payer.receipts[a1]
+
+    def replay(conn: Any) -> str:
+        return d.outcome(d.gw_in(conn, inst, "m05_av_receive_v2", attempt_id=a1, worker=d.W1,
+                                 lease_epoch=int(epoch1), result=result1))
+
+    assert c.race(inst, [replay, replay]) == ["already_settled", "already_settled"]
+    assert d.attempt_row(inst, a1)[0] == "settled"
+    # (2) A2 left `reconciling` under a known owner and epoch; two sessions race its settle
+    payer.lookup_script.append("unknown")
+    assert run(inst, payer, ref, n, d.W2) in ("ambiguous", "reconciling")
+    a1_again, a2 = n_attempts(inst, ref, n, base)
+    assert a1_again == a1
+    d.expire_lease(inst, a2)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
+    if d.attempt_row(inst, a2)[0] != "reconciling":
+        assert run(inst, payer, ref, n, b.W3) == "reconciling"
+    state, owner, epoch2 = d.attempt_row(inst, a2)[:3]
+    assert state == "reconciling"
+    result2 = payer.receipts[a2]
+    assert result2 == result1
+
+    def settle(conn: Any) -> str:
+        return d.outcome(c.reconciled_v2_in(conn, inst, a2, str(owner), int(epoch2),
+                                            "received", result2))
+
+    outcomes = c.race(inst, [settle, settle])
+    assert sorted(outcomes) == sorted(["settled", C05_LOSER]), outcomes
+    assert d.attempt_row(inst, a2)[0] == "settled"
+    assert n_attempts(inst, ref, n, base) == [a1, a2]
+    assert c.new_receipts(payer, base) == {a1: b3.N_OP, a2: b3.N_OP}
+    assert [r[1] for r in c.attempts_for(inst, ref, n)] == ["settled", "settled"]
+    # (3) the protected-state guard: a real publication passes, an in-place update fails
+    c.guarded(inst, lambda: d.reassess(inst, ref, later()))
+    present = c.protected_tables_present(inst)
+    assert {"m05_el_coverage", "m05_av_contexts", "m05_patient_contacts",
+            "m05_contact_state"} <= set(present), present
+    with pytest.raises(AssertionError, match="m05_el_coverage"):
+        c.guarded(inst, lambda: sa.admin(inst, sa.q(
+            inst, "UPDATE {s}.m05_el_coverage SET patient_name = 'changed in place'"
+                  " WHERE appointment_ref = %s"), (ref,)))
+
+
+# The loser of the A2 first-settle race through `m05_av_reconciled_v2` (measured on a648c45
+# by C00; the replay branch of the reconcile path is disabled, so the second session sees
+# the settled row as terminal).
+C05_LOSER = "already_terminal"
 
 
 def test_d3c_c07_default_catalog_has_one_automatic_network_operation() -> None:
@@ -1284,11 +1532,17 @@ def test_d3c_g03_rendered_constants_and_the_f6_vector(install: c.D3CInstall) -> 
 
 
 def test_d3c_g04_direct_write_paths_absent_supplementary() -> None:
+    """SUPPLEMENTARY (Δ10): the import/static scan. The PRIMARY G04 control is durable: every
+    `apply_` and `pass_` of this module compares the protected coverage, context,
+    patient-channel, outbound and write-back tables by row value and identity before and
+    after (`c.guarded`), which catches in-place updates a count or a grep cannot."""
     import importlib
     import inspect
-    mod = importlib.import_module("haloflow.m05.av_staff")
-    src = inspect.getsource(mod)
-    assert not re.search(r"\b(extraction|emr_client|ehr)\b", src)
+    for name in ("haloflow.m05.av_staff", "haloflow.m05.av_staff_units", "haloflow.m05.av_worker"):
+        src = inspect.getsource(importlib.import_module(name))
+        assert not re.search(r"\b(extraction|emr_client|ehr|writeback|outbound)\b", src), name
+    assert set(c.PROTECTED_TABLES) >= {"m05_el_coverage", "m05_patient_contacts",
+                                       "m05_writeback_ops", "m05_outbound_ops"}
 
 
 def four_kinds_fixture(install: Any) -> tuple[Any, list[str]]:
@@ -1337,33 +1591,64 @@ def four_kinds_fixture(install: Any) -> tuple[Any, list[str]]:
     return inst, [ref_a, ref_b]
 
 
+def expected_openings(inst: Any, ref: str) -> dict[str, tuple[str, str]]:
+    """INDEPENDENT expectation, read from the published assessment BEFORE the publisher
+    runs: {F6 id re-derived in Python: (obligation_key, type)} for every open staff-mode
+    obligation of the appointment at occurrence 1 (Codex red review: not from the
+    publisher's returned subset)."""
+    rows = [o for o in b3.obligations(inst, ref)
+            if o.get("mode") == "staff" and o.get("state") != "closed"]
+    out = {c.det_id(inst.schema, ref, str(o["key"]), 1): (str(o["key"]), str(o["type"]))
+           for o in rows}
+    assert len(out) == len(rows), rows                           # distinct ids per obligation
+    return out
+
+
 def test_d3c_g05a_four_creates_through_the_real_publisher(install: c.D3CInstall) -> None:
     inst, refs = four_kinds_fixture(install)
-    seen: set[str] = set()
-    for ref in refs:
+    expectations = {ref: expected_openings(inst, ref) for ref in refs}
+    # attempt ii as disclosed and accepted (Codex red review): AP11a opens 1 (clarification),
+    # AP11b opens 4 (verification x2, disposition, handoff_auth); attempt i would be one of 4
+    assert [len(expectations[r]) for r in refs] == ([4] if len(refs) == 1 else [1, 4]), {
+        r: sorted(t for _k, t in e.values()) for r, e in expectations.items()}
+    assert {t for e in expectations.values() for _k, t in e.values()} == {
+        k[3:] for k in c.AV_KINDS}
+    for ref in refs:                                             # one publisher transaction each
+        expected = expectations[ref]
+        events_before = c.table_counts(inst, ("patient_events", "m05_followup_items",
+                                              "m05_av_work_state"))
         got = pass_(inst, ref)
-        opened = got["opened"]
-        assert opened, got
-        for o in opened:
-            expected = c.det_id(inst.schema, ref, o["obligation_key"], o["occurrence"])
-            assert o["source_event_id"] == expected, o
-            w = ws(inst, ref, o["obligation_key"], o["occurrence"])
-            assert w["item_id"] is not None and w["source_event_id"] == expected
-            seen.add(f"av_{o['obligation_type']}")
-        ids = [o["source_event_id"] for o in opened]
-        events = c.events_for(inst, ids)
-        assert len(events) == len(ids)
-        for e in events:
+        assert got["outcome"] == "published", got
+        opened = {o["source_event_id"]: o for o in got["opened"]}
+        assert set(opened) == set(expected), (set(opened) ^ set(expected))
+        assert len(got["opened"]) == len(expected)
+        for sid, (key, otype) in expected.items():
+            o = opened[sid]
+            assert (o["obligation_key"], o["occurrence"], o["obligation_type"]) == (key, 1, otype)
+            assert o["created_or_existing"] == "created", o    # the actual first create
+            w = ws(inst, ref, key, 1)
+            assert (w["source_event_id"], w["item_id"]) == (sid, o["item_id"])
+            assert w["item_id"] is not None
+        assert got["created"] == len(expected)                   # no default (red review)
+        # exact event / item / link correspondence for this transaction
+        events = {e["event_id"]: e for e in c.events_for(inst, list(expected))}
+        assert set(events) == set(expected)
+        (patient,) = d.q(inst, "SELECT patient_id::text FROM {s}.m05_el_appointments"
+                         " WHERE appointment_ref = %s", (ref,))[0]
+        for sid, e in events.items():
             assert e["event_type"] == c.EVENT_OPENED
-            assert e["producer_dedupe_key"] == c.dedupe_key(e["event_id"])
-            assert e["workload_id"] == c.W_AV and e["correlation_id"] == ref
-            (patient,) = d.q(inst, "SELECT patient_id::text FROM {s}.m05_el_appointments"
-                             " WHERE appointment_ref = %s", (ref,))[0]
-            assert e["patient_id"] == patient
+            assert e["producer_dedupe_key"] == c.dedupe_key(sid)
+            assert (e["workload_id"], e["correlation_id"], e["patient_id"]) == (c.W_AV, ref,
+                                                                                patient)
         items = {i[1]: i for i in c.av_items(inst, ref)}
-        assert set(items) == set(ids)
-        assert got.get("created", len(ids)) == len(ids)
-    assert seen == set(c.AV_KINDS)
+        assert set(items) == set(expected)
+        assert {sid: items[sid][2] for sid in expected} == {
+            sid: f"av_{t}" for sid, (_k, t) in expected.items()}
+        assert {sid: items[sid][0] for sid in expected} == {
+            sid: opened[sid]["item_id"] for sid in expected}
+        after = c.table_counts(inst, ("patient_events", "m05_followup_items", "m05_av_work_state"))
+        assert {t: after[t] - events_before[t] for t in after} == {
+            t: len(expected) for t in after}                     # k new rows per table, no more
 
 
 def test_d3c_g05b_replay_and_duplicate_create(install: c.D3CInstall) -> None:
@@ -1393,7 +1678,7 @@ def test_d3c_g05c_i_late_create_refusal_rolls_the_whole_transaction_back(
     assert len(kinds) >= 2
     last = kinds[-1]                                       # opened[] is ordered by type text
     d.q(inst, "DELETE FROM {s}.m05_intake_map WHERE item_kind = %s", (f"av_{last}",))
-    before = c.table_counts(inst, ("m05_av_work_state", "m02_events", "m05_followup_items",
+    before = c.table_counts(inst, ("m05_av_work_state", "patient_events", "m05_followup_items",
                                    "m05_av_obligations"))
     cur = d.current(inst, ref)
     got = c.publish(inst, ref)
@@ -1427,7 +1712,7 @@ def test_d3c_g05c_ii_fault_after_append_and_lost_commit_ack(install: c.D3CInstal
     got = c.publish(inst, ref)
     assert "refused" in got
     with psycopg.connect(inst.ids.admin) as fresh:
-        (cnt,) = fresh.execute(f"SELECT count(*) FROM {inst.schema}.m02_events WHERE event_id ="
+        (cnt,) = fresh.execute(f"SELECT count(*) FROM {inst.schema}.patient_events WHERE event_id ="
                                " ANY(%s::uuid[])", (ids,)).fetchone()
         assert cnt == 0                                             # {0, k}: nothing durable
     c.arm_fault(inst, None)
@@ -1450,14 +1735,14 @@ def test_d3c_g05c_ii_fault_after_append_and_lost_commit_ack(install: c.D3CInstal
     assert got.get("error") == "LostCommitAck", got
     c.arm_fault(inst, None)
     with psycopg.connect(inst.ids.admin) as fresh:
-        (cnt,) = fresh.execute(f"SELECT count(*) FROM {inst.schema}.m02_events WHERE event_id ="
+        (cnt,) = fresh.execute(f"SELECT count(*) FROM {inst.schema}.patient_events WHERE event_id ="
                                " ANY(%s::uuid[])", (expected,)).fetchone()
         assert cnt == len(expected)                                 # committed despite the client
     links2 = {w["source_event_id"]: w["item_id"] for w in c.work_state(inst, ref2)}
-    before = (c.table_counts(inst, ("m02_events", "m05_followup_items")), links2)
+    before = (c.table_counts(inst, ("patient_events", "m05_followup_items")), links2)
     got = pass_(inst, ref2)
     assert got["outcome"] == "already_current"
-    assert (c.table_counts(inst, ("m02_events", "m05_followup_items")),
+    assert (c.table_counts(inst, ("patient_events", "m05_followup_items")),
             {w["source_event_id"]: w["item_id"] for w in c.work_state(inst, ref2)}) == before
 
 
@@ -1499,52 +1784,91 @@ def test_d3c_g05c_iii_zero_row_link_refuses_and_linked_replay_returns_the_item(
     assert ws(inst, ref, w["obligation_key"], w["occurrence"])["item_id"] == w["item_id"]
 
 
+def durable_counts(inst: Any) -> dict[str, int]:
+    """Fresh-connection counts of every table a publish or create could touch (G05d)."""
+    tables = ("patient_events", "m05_followup_items", "m05_followup_history", "m05_av_work_state",
+              "m05_av_assessments", "m05_av_current", "m05_av_obligations", "m05_av_audit")
+    with psycopg.connect(inst.ids.admin) as fresh:
+        return {t: int(fresh.execute(f"SELECT count(*) FROM {inst.schema}.{t}").fetchone()[0])
+                for t in tables}
+
+
 def test_d3c_g05d_entry_points_and_capabilities(install: c.D3CInstall) -> None:
+    """Red review: `events_for(install, ids)` with its real signature and a non-empty id
+    list; each denial names its specific code; the direct statement is a VALID command
+    (the create of an existing linked item) so the only reason it can fail is the
+    capability; durable state is compared on a fresh connection before and after."""
+    from psycopg.types.json import Jsonb
+
     from haloflow.m05.av_statements import WORKER_CAPABILITY
     inst, refs = four_kinds_fixture(install)
-    ref = refs[0]
+    ref = refs[-1]                                                  # AP11b: four items
+    expected = expected_openings(inst, ref)
+    assert len(expected) == 4
     calls = c.publisher_calls()
     got = c.runner_pass(inst, ref)                                  # (a) the normal runner
     assert got and c.publisher_calls() == calls + 1
-    for e in c.events_for([w["source_event_id"] for w in c.work_state(inst, ref)]):
-        assert e["workload_id"] == c.W_AV
+    ids = [w["source_event_id"] for w in c.work_state(inst, ref)]
+    assert set(ids) == set(expected)
+    events = c.events_for(inst, ids)
+    assert len(events) == 4 and all(e["workload_id"] == c.W_AV for e in events), events
+    before = durable_counts(inst)
     worker_only = frozenset({WORKER_CAPABILITY})
+    w = c.work_state(inst, ref)[0]
+    import sa_support as sa
+    valid_create = {"schema_version": 1, "source_event_id": w["source_event_id"],
+                    "item_kind": f"av_{kind_of(inst, ref, w)}",
+                    "attribution": sa.attribution(c.W_AV)}       # exactly `c.create_item`'s
 
-    async def entry_points() -> tuple[str, str, str, str]:
+    def code(error: BaseException) -> tuple[str, str | None]:
+        return type(error).__name__, getattr(error, "reason_code", None)
+
+    async def entry_points() -> dict[str, Any]:
+        out: dict[str, Any] = {}
         async with c.publisher_runtime(inst, caps=worker_only) as (pub, svc, ctx):
             context = await ctx()
             try:
                 await svc.call(context, "publish_v2", appointment_ref=ref)
-                b_ = "ok"
+                out["b"] = "ok"
             except Exception as error:  # noqa: BLE001
-                b_ = str(getattr(error, "code", error))
+                out["b"] = str(getattr(error, "code", error))
             try:
                 await pub.publish(context, uuid.UUID(ref))
-                c_ = "ok"
+                out["c"] = "ok"
             except Exception as error:  # noqa: BLE001
-                c_ = str(getattr(error, "code", error))
-            try:
-                async def direct(binding: Any) -> Any:
-                    return await binding.handle.fetch_all("m05.verification.publish_v2",
-                                                          {"command": {}})
-                foundation = svc._AppointmentVerificationService__foundation  # noqa: SLF001
-                await foundation.run_in_transaction(context, direct)
-                e_ = "ok"
-            except Exception as error:  # noqa: BLE001
-                e_ = type(error).__name__
+                out["c"] = str(getattr(error, "code", error))
+            foundation = svc._AppointmentVerificationService__foundation  # noqa: SLF001
+            for label, key, command in (("e_create", "m05.verification.create_item",
+                                         valid_create),
+                                        ("e_publish", "m05.verification.publish_v2",
+                                         {"schema_version": 1, "appointment_ref": ref})):
+                async def direct(binding: Any, key: str = key, command: Any = command) -> Any:
+                    return await binding.handle.fetch_all(key, {"command": Jsonb(command)})
+                try:
+                    out[label] = ("ok", await foundation.run_in_transaction(context, direct))
+                except Exception as error:  # noqa: BLE001 - the pinned pair is the assertion
+                    out[label] = code(error)
         async with c.publisher_runtime(inst, kind="actor") as (pub, _svc, ctx):
             try:
                 await pub.publish(await ctx(), uuid.UUID(ref))
-                d_ = "ok"
+                out["d"] = "ok"
             except Exception as error:  # noqa: BLE001
-                d_ = str(getattr(error, "code", error))
-        return b_, c_, d_, e_
-    b_, c_, d_, e_ = asyncio.run(entry_points())
-    assert b_ == "FUNCTION_UNKNOWN"                                 # closed name set first
-    assert c_ == "CAPABILITIES_INVALID" and d_ == "PRINCIPAL_NOT_WORKLOAD"
-    assert e_ != "ok"                                               # statement capability denied
+                out["d"] = str(getattr(error, "code", error))
+        return out
+    got = asyncio.run(entry_points())
+    assert got["b"] == "FUNCTION_UNKNOWN", got                      # closed name set first
+    assert got["c"] == "CAPABILITIES_INVALID" and got["d"] == "PRINCIPAL_NOT_WORKLOAD", got
+    # (e) the m01 statement layer refuses the capability for a VALID command - the exact
+    # exception and reason, not "any exception"
+    assert got["e_create"] == ("CapabilityDenied", "STATEMENT_CAPABILITY_DENIED"), got
+    assert got["e_publish"] == ("CapabilityDenied", "STATEMENT_CAPABILITY_DENIED"), got
     (statements,) = d.q(inst, "SELECT {s}.m05_av_test_counter('statements_after_refusal')")[0]
     assert int(statements) == 0
+    assert durable_counts(inst) == before                           # nothing written
+    assert c.work_state(inst, ref)[0] == w                          # the link is untouched
+    # the SAME valid create succeeds under the full publisher capabilities (existing)
+    got_ok = c.create_item(inst, w["source_event_id"], valid_create["item_kind"])
+    assert (got_ok["created_or_existing"], got_ok["item_id"]) == ("existing", w["item_id"])
     # (f) command variants through the publisher context (create_item)
     w = c.work_state(inst, ref)[0]
     sid = w["source_event_id"]
@@ -1580,13 +1904,32 @@ def test_d3c_g05e_eligibility_control_holds_on_v4_and_v3(install: c.D3CInstall) 
     assert len(e3.el_items(inst)) == 1
 
 
+@pytest.fixture
+def t191(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
+         m05_reset: Any) -> Iterator[c.BaselineInstall]:
+    """A second tenant provisioned at the t191 baseline in the same composition - the
+    INDEPENDENT source of the installed t191 grants (G05f; red review)."""
+    yield from c.module_install_baseline(request, m02_ids, m05_reset,
+                                         f"d3c1b:{request.node.name}")
+
+
 def test_d3c_g05f_execute_allowlist_by_signature_and_no_table_privilege(
-        install: c.D3CInstall) -> None:
+        install: c.D3CInstall, t191: c.BaselineInstall) -> None:
+    """Runtime EXECUTE at t205 == the grants CAPTURED from an installed t191 tenant plus the
+    frozen signature delta (the seven new `p_command jsonb` gateways, review_tick included),
+    by (name, identity arguments); nothing imported from the implementation."""
+    base = d.ready(t191)
+    baseline_grants = c.execute_set(base)
+    assert baseline_grants, "t191 tenant exposes no runtime EXECUTE"
+    assert ("m05_av_claim_v3", "p_command jsonb") in baseline_grants      # installed, not read
+    assert not any(name in c.NEW_GATEWAYS for name, _a in baseline_grants)
+    assert not any(name in (*c.HELPERS, *c.EXISTING_HELPERS) for name, _a in baseline_grants)
+    delta = {(g, "p_command jsonb") for g in c.NEW_GATEWAYS}
+    expected = baseline_grants | delta
     inst = d.ready(install)
-    from haloflow.m05.av_staff_units import BASELINE_RUNTIME_GATEWAYS  # the t191 set (pin)
-    expected = set(BASELINE_RUNTIME_GATEWAYS) | {(g, "p_command jsonb") for g in c.NEW_GATEWAYS}
     got = c.execute_set(inst)
     assert got == expected, (got ^ expected)
+    assert got - baseline_grants == delta                      # the replaced six keep theirs
     for helper in c.HELPERS:
         assert helper in c.all_functions(inst)
     for helper in (*c.HELPERS, *c.EXISTING_HELPERS):

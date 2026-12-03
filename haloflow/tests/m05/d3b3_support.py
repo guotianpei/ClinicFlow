@@ -125,6 +125,11 @@ def result_for(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         return {"status": "answered",
                 "answers": [_answer(q["question_key"], NEGATIVE.get(q.get("type", "M"), "inactive"))
                             for q in questions]}
+    if base == "inconclusive":
+        # D3c-1 C1 (additive; no slice-3 row uses it): the ordinary answered result whose
+        # finding is the explicit `inconclusive`, for every requested question
+        return {"status": "answered",
+                "answers": [_answer(q["question_key"], "inconclusive") for q in questions]}
     if base == "partial":
         wanted = set(kind.split(":", 1)[1].split(",")) if ":" in kind else set()
         answers = [_answer(q["question_key"], POSITIVE.get(q.get("type", "M"), "active"))

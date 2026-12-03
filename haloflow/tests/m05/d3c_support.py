@@ -48,8 +48,15 @@ Registry / catalogue
   exactly `PUBLISH_CAPABILITIES = {m05.verification.worker, m05.verification.publish,
   m02.observation.append}`; `.publish(context, appointment_ref)` = publish_v2 ->
   one M02 observation per opened occurrence -> create_item per occurrence, one
-  TransactionBinding. `av_runner` publishes through it on D3c registries.
+  TransactionBinding. Result: `{outcome: 'published' | 'already_current', opened: [
+  {obligation_key, occurrence, obligation_type, source_event_id, item_id,
+  created_or_existing}], created: <count of 'created'>}` - `created` is NOT defaulted by
+  the test (Codex red review: G05a). `av_runner` publishes through it on D3c registries.
   `AppointmentVerificationService.ALL_KEYS` does NOT gain publish_v2 (FUNCTION_UNKNOWN).
+- Direct statement execution under a worker-only context refuses at the m01 statement
+  layer: `CapabilityDenied(reason_code='STATEMENT_CAPABILITY_DENIED')` (gateway.py
+  `_resolve_statement`), the SAME exception for a VALID command - pinned in G05d (red
+  review: the catch must not accept malformed input or a missing statement key).
 
 Identity (F6 as corrected by Codex: SHA-256 name-based = UUIDv8, RFC 9562 5.5)
 - canonical = schema_key + U+001F + str(appointment_ref) + U+001F + obligation_key + U+001F
@@ -60,10 +67,11 @@ Identity (F6 as corrected by Codex: SHA-256 name-based = UUIDv8, RFC 9562 5.5)
   be6ad3a9-602c-875f-b403-8db047550310 (Codex-verified; pinned in G03).
 
 Observation (per opened occurrence)
-- event_type m05_av_obligation_opened v1; event_id = source_event_id; correlation_id =
-  appointment_ref; producer_dedupe_key = 'avobl:' + source_event_id.hex; top-level
-  patient_id = m05_el_appointments.patient_id; metadata {appointment_ref, obligation_key,
-  occurrence, obligation_type, patient_id}; workload = W_TIMER (= the intake-map producer).
+- one `patient_events` row (the M02 table): event_type m05_av_obligation_opened v1;
+  event_id = source_event_id; correlation_id = appointment_ref; producer_dedupe_key =
+  'avobl:' + source_event_id.hex; top-level patient_id = m05_el_appointments.patient_id;
+  metadata {appointment_ref, obligation_key, occurrence, obligation_type, patient_id};
+  workload = W_TIMER (= the intake-map producer).
 
 Staff authorization: actor principals are active m01 staff of the tenant with `act` access
 (seeded through the staff admin gateway); `m05.clinic_confirm` = the m01 role `supervisor`
@@ -76,9 +84,12 @@ import asyncio
 import hashlib
 import importlib
 import os
+import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Final
 
 import d3a_support as d
@@ -428,6 +439,25 @@ def publish_v2_sql(install: Any, ref: str, assessment: dict[str, Any], *, finger
                 read_generation=generation)
 
 
+def reconciled_v2(install: Any, attempt_id: str, worker: str, epoch: int, found: str,
+                  result: dict[str, Any] | None = None) -> dict[str, Any]:
+    """t189 `m05_av_reconciled_v2` (replaced at t200 with the C1 count at settle); the
+    slice-2 `b.reconciled` field set (transport named, authoritative)."""
+    fields: dict[str, Any] = {"attempt_id": attempt_id, "worker": worker, "lease_epoch": epoch,
+                              "found": found, "send_transport": b.SIM_TRANSPORT,
+                              "authoritative": True}
+    if result is not None:
+        fields["result"] = result
+    return d.gw(install, "m05_av_reconciled_v2", **fields)
+
+
+def reconciled_v2_in(conn: Any, install: Any, attempt_id: str, worker: str, epoch: int,
+                     found: str, result: dict[str, Any]) -> dict[str, Any]:
+    return d.gw_in(conn, install, "m05_av_reconciled_v2", attempt_id=attempt_id, worker=worker,
+                   lease_epoch=epoch, found=found, send_transport=b.SIM_TRANSPORT,
+                   authoritative=True, result=result)
+
+
 def create_item(install: Any, source_event_id: str, kind: str, *,
                 principal: str = W_AV, principal_kind: str = "workload") -> dict[str, Any]:
     command = {"schema_version": 1, "source_event_id": source_event_id, "item_kind": kind,
@@ -490,7 +520,7 @@ def events_for(install: Any, ids: list[str]) -> list[dict[str, Any]]:
         return []
     rows = d.q(install, "SELECT event_id::text, event_type, producer_dedupe_key,"
                " patient_id::text, workload_id::text, correlation_id::text FROM"
-               " {s}.m02_events WHERE event_id = ANY(%s::uuid[]) ORDER BY event_id", (ids,))
+               " {s}.patient_events WHERE event_id = ANY(%s::uuid[]) ORDER BY event_id", (ids,))
     return [dict(zip(("event_id", "event_type", "producer_dedupe_key", "patient_id",
                       "workload_id", "correlation_id"), r, strict=True)) for r in rows]
 
@@ -582,30 +612,166 @@ def set_channel_environment(install: Any, channel: str, environment: str) -> Non
         " COALESCE(channel_environments, '{}'::jsonb) || %s", (Jsonb({channel: environment}),))
 
 
+# --- protected durable state (W07/G04 primary control; Codex red review) ----------------------
+
+# Every coverage, patient-channel, outbound-message and EHR write-back table a staff action or
+# publisher pass must never touch - by VALUE and row identity, not by count (an in-place
+# update keeps the count). Only the tables present in the installed schema are snapshotted;
+# the snapshot records which, so a composition without a table is visible, not silent.
+PROTECTED_TABLES: Final = ("m05_el_coverage", "m05_el_appointments", "m05_av_contexts",
+                           "m05_patient_contacts", "m05_contact_state", "m05_appointments",
+                           "m05_reminder_windows", "m05_contact_entries", "m05_outbound_ops",
+                           "m05_outbound_schedule", "m05_outbound_send_tickets",
+                           "m05_outbound_render_inputs", "m05_writeback_ops",
+                           "m05_writeback_permits", "m05_writeback_baselines")
+
+
+def protected_tables_present(install: Any) -> tuple[str, ...]:
+    rows = d.q(install, "SELECT table_name FROM information_schema.tables WHERE table_schema"
+               " = %s AND table_name = ANY(%s) ORDER BY table_name",
+               (install.schema, list(PROTECTED_TABLES)))
+    return tuple(str(r[0]) for r in rows)
+
+
+def protected_snapshot(install: Any) -> dict[str, tuple[str, ...]]:
+    """{table: every row as ordered JSON text} for the protected tables present - a value and
+    identity oracle (a changed column, a replaced row or a new row all differ)."""
+    out: dict[str, tuple[str, ...]] = {}
+    for table in protected_tables_present(install):
+        rows = d.q(install, "SELECT row_to_json(t)::text FROM {s}." + table + " t ORDER BY 1")
+        out[table] = tuple(str(r[0]) for r in rows)
+    return out
+
+
+def seed_protected(install: Any, patient: str) -> str:
+    """Representative patient-channel records for the appointment's patient
+    (`m05_patient_contacts`, `m05_contact_state`), seeded as fixture rows (the directory
+    gateway is not executable by the D3 test role on these tenants); the coverage row and the
+    context row already exist from enrolment and sync. Returns the phone."""
+    from psycopg import sql
+
+    phone = sa.fresh_phone()
+    sa.admin(install, sql.SQL(
+        "INSERT INTO {s}.m05_patient_contacts (phone, patient_id) VALUES (%s, %s::uuid)"
+    ).format(s=sql.Identifier(install.schema)), (phone, patient))
+    sa.admin(install, sql.SQL(
+        "INSERT INTO {s}.m05_contact_state (phone, opted_out) VALUES (%s, false)"
+        " ON CONFLICT DO NOTHING").format(s=sql.Identifier(install.schema)), (phone,))
+    return phone
+
+
+def guarded(install: Any, thunk: Callable[[], Any]) -> Any:
+    """Run one staff action or publisher pass and assert the protected tables are
+    byte-identical before and after (W07/G04 primary control)."""
+    before = protected_snapshot(install)
+    assert before, "no protected table present"
+    assert any(before.get(t) for t in ("m05_el_coverage", "m05_patient_contacts")), before
+    got = thunk()
+    after = protected_snapshot(install)
+    assert after == before, {t: (before.get(t), after.get(t)) for t in set(before) | set(after)
+                             if before.get(t) != after.get(t)}
+    return got
+
+
+# --- C1 accounting (baseline after M; attempts and receipts by id; Codex red review) --------------
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """Attempt ids and payer receipt ids present when the prerequisite M settled; every C1
+    assertion counts what is NEW relative to this and names it by question / operation."""
+    attempts: frozenset[str]
+    receipts: frozenset[str]
+
+
+def baseline(install: Any, ref: str, payer: Any) -> Baseline:
+    return Baseline(frozenset(str(a[0]) for a in b.attempts_of(install, ref)),
+                    frozenset(str(k) for k in payer.receipts))
+
+
+def attempts_for(install: Any, ref: str, key: str, base: Baseline | None = None
+                 ) -> list[tuple[str, str, str]]:
+    """(attempt_id, state, operation_ref) of the question's attempts in creation order,
+    excluding the baseline's."""
+    rows = d.q(install, "SELECT attempt_id::text, state, operation_ref FROM {s}.m05_av_attempts"
+               " WHERE appointment_ref = %s AND question_key = %s ORDER BY created_at,"
+               " attempt_id", (ref, key))
+    return [(str(r[0]), str(r[1]), str(r[2])) for r in rows
+            if base is None or str(r[0]) not in base.attempts]
+
+
+def new_receipts(payer: Any, base: Baseline, operation_ref: str | None = None) -> dict[str, str]:
+    """{attempt_id: operation_ref} of the payer receipts not in the baseline, each identified
+    through the accepted request it answered (optionally only one operation)."""
+    ops = {aid: str(req["operation_ref"]) for aid, req in payer.requests}
+    out = {str(k): ops[str(k)] for k in payer.receipts if str(k) not in base.receipts}
+    assert all(v for v in out.values()), out                   # every receipt has its request
+    if operation_ref is not None:
+        out = {k: v for k, v in out.items() if v == operation_ref}
+    return out
+
+
+def race(install: Any, calls: list[Callable[[Any], Any]], *, lock_timeout: str = "10s"
+         ) -> list[Any]:
+    """Synchronized INDEPENDENT sessions: every call runs on its own runtime connection in
+    its own transaction, released together at a barrier; returns the outcomes in call order
+    and re-raises the first thread error. Asserts the calls genuinely overlapped (every call
+    started before the first one finished)."""
+    n = len(calls)
+    barrier = threading.Barrier(n)
+    results: list[Any] = [None] * n
+    started: list[float] = [0.0] * n
+    finished: list[float] = [0.0] * n
+    errors: list[BaseException] = []
+
+    def runner(i: int, fn: Callable[[Any], Any]) -> None:
+        try:
+            with sa.runtime_conn(install) as conn:
+                conn.execute(f"SET lock_timeout = '{lock_timeout}'")
+                with conn.transaction():
+                    barrier.wait(10)
+                    started[i] = time.monotonic()
+                    results[i] = fn(conn)
+                    finished[i] = time.monotonic()
+        except BaseException as error:  # noqa: BLE001 - re-raised in the caller
+            errors.append(error)
+            barrier.abort()                         # release the others (BrokenBarrierError)
+
+    threads = [threading.Thread(target=runner, args=(i, fn)) for i, fn in enumerate(calls)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    if errors:
+        raise errors[0]
+    assert max(started) <= min(finished), (started, finished)
+    return results
+
+
 # --- the simulated payer with the ordinary `inconclusive` answer (C1) ---------------------------
 
 
 class SimPayerC1(b3.SimPayer3):
-    """Slice-3 payer plus the script kind `inconclusive`: an answered result whose finding
-    for the request's own question is the explicit `inconclusive` (settle v2 accepts it for
-    every type and, on main, settles it as evidence only - the C1 target behaviour counts
-    it; the negative-N escalation is untouched)."""
+    """Slice-3 payer plus the script kinds `inconclusive` / `inconclusive_reply_lost`: an
+    answered result whose finding for the request's own question is the explicit
+    `inconclusive` (settle v2 accepts it for every type and, on main, settles it as evidence
+    only - the C1 target behaviour counts it; the negative-N escalation is untouched). The
+    result comes from `b3.result_for`, the same generator `FileSimPayer` uses (C04)."""
 
     async def submit(self, attempt_id: str, request: Any) -> Any:
         op = str(request["operation_ref"])
         n = self._per_op.get(op, 0) + 1
-        if self.script.get((op, n)) != "inconclusive":
+        kind = self.script.get((op, n))
+        if kind not in ("inconclusive", "inconclusive_reply_lost"):
             return await super().submit(attempt_id, request)
         self.submits.append(str(attempt_id))
         self._per_op[op] = n
-        questions = request.get("request", {}).get("questions") or [
-            {"question_key": str(request["question_key"]), "type": "M"}]
-        result = {"status": "answered",
-                  "answers": [{"question_key": q["question_key"], "finding": "inconclusive",
-                               "value": {"kind": "inconclusive"}} for q in questions]}
+        result = b3.result_for("inconclusive", dict(request))   # one generator (FileSimPayer too)
         async with self._lock:
             self.requests.append((str(attempt_id), dict(request)))
             self.receipts[str(attempt_id)] = result
+        if kind == "inconclusive_reply_lost":           # receipt written, reply lost (C05)
+            raise TimeoutError()
         return dict(result)
 
 
