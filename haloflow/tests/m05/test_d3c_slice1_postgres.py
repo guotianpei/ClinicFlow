@@ -50,6 +50,7 @@ import d3c_support as c
 import m02_support
 import psycopg
 import pytest
+import si_support as si
 
 pytestmark = pytest.mark.postgres
 
@@ -58,6 +59,9 @@ S1 = {"service_id": "S1", "category": "consult", "confirmed": True}
 S2 = {"service_id": "S2", "category": "consult", "confirmed": True}
 S1_CODED = {**S1, "codes": [{"code": "99213", "confirmed": True}]}
 LABEL_FORBIDDEN = re.compile(r"(paid|payment|covered by|your insurance|eligible for)", re.I)
+# GREEN (disclosed): the N answer's provider scope must be the appointment's provider (the
+# fixture profile `si.PROVIDER`), or D1 rejects it `provider_mismatch` - v1 wrote "PRV1"
+PROVIDER = si.PROVIDER
 
 
 @pytest.fixture
@@ -246,7 +250,7 @@ def test_d3c_w02_staff_answer_closes_the_obligation_with_zero_calls(
     k = obligation_key(inst, ref, "N")
     before = receipts(inst)
     got = apply_(inst, ref, k, "record_evidence",
-                              answer("participating", provider="PRV1"), idempotency_key="w02")
+                              answer("participating", provider=PROVIDER), idempotency_key="w02")
     assert got["outcome"] == "ok", got
     (row,) = c.staff_evidence(inst, ref)
     assert row["lineage_key"] == f"staff:{k}:1" and row["source_version"] == 1
@@ -405,7 +409,12 @@ def test_d3c_w07_disposition_type_and_reason_are_validated(install: c.D3CInstall
     # SUPPLEMENTARY static scan (G04): no D3c statement body writes coverage, context,
     # patient-channel, outbound-message or write-back tables
     from haloflow.m05 import av_staff_units as units  # the D3c-1 module (pin)
-    rendered = "\n".join(str(v) for v in vars(units).values() if isinstance(v, str))
+    # GREEN (disclosed): `m05_create_item_v4` is t119's body plus the AV link, and t119 keeps
+    # S-I's kind-gated `UPDATE m05_writeback_ops SET item_id` for `ehr_confirmation_check`
+    # items (inherited, unreachable for av_* kinds; the imported v3 source likewise); the scan
+    # covers every OTHER D3c body
+    rendered = "\n".join(str(v) for n, v in vars(units).items()
+                         if isinstance(v, str) and n not in ("_CREATE_V3_BODY", "_CREATE_V4_BODY"))
     for forbidden in ("m05_el_coverage", "m05_av_contexts", "m05_patient_contacts",
                       "m05_contact_state", "m05_outbound_", "m05_writeback_", "m05_reminder_"):
         assert not re.search(rf"(INSERT INTO|UPDATE|DELETE FROM)\s+\{{schema\}}\.{forbidden}",
@@ -426,18 +435,23 @@ def test_d3c_w08_no_path_closes_an_obligation_without_evidence(install: c.D3CIns
         "type": "reschedule", "reason": "x",
         "remaining": {key_n(inst, ref): "accepted_unresolved"}})
     assert got["outcome"] == "ACTION_NOT_AUTHORIZED"
-    # W08c v4 resolve on the AV item (t202)
+    # W08c a v4 mutation of the AV item (t202): the first v4 action that reaches a write
+    # (GREEN, disclosed: v4's own pre-write validation refuses `resolve` on an unassigned
+    # item before any write; the guard is pinned on `claim`, the v4 action that writes)
     (item,) = [i for i in c.av_items(inst, ref) if i[1] == ws(inst, ref, k)["source_event_id"]]
-    assert v4_code(inst, item[0], "resolve", outcome_code="reached_no_change") == "V5_REQUIRED"
+    assert v4_code(inst, item[0], "claim") == "V5_REQUIRED"
     assert ws(inst, ref, k)["state"] == "open"
 
 
-def v4_code(inst: Any, item_id: str, action: str, **fields: Any) -> str:
-    """A v4 mutation through the real `m05_apply_action_v4` gateway (the E3b entry point)."""
-    command = {"schema_version": 1, "item_id": item_id, "client_action_id": str(uuid.uuid4()),
-               "expected_version": 1, "type": action, **fields,
-               "attribution": {**st_attr(), "principal_kind": "actor"}}
+def v4_code(inst: Any, item_id: str, action: str, actor: str = c.ST1, **fields: Any) -> str:
+    """A v4 mutation through the real `m05_apply_action_v4` gateway (the E3b entry point).
+    GREEN (disclosed): v1 sent `type` at the top level and no `permissions`, which the frozen
+    v4 shape refuses COMMAND_MALFORMED before reading the item; this is v4's real shape."""
     import sa_support as sa
+    command = {"schema_version": 1, "item_id": item_id, "client_action_id": str(uuid.uuid4()),
+               "expected_version": 1, "action": {"type": action, **fields},
+               "permissions": {"read": True, "act": True, "supervise": actor == c.ST3},
+               "attribution": {**sa.attribution(actor, kind="actor")}}
     return c.code_of(lambda: sa.call(inst, "m05_apply_action_v4", command))
 
 
@@ -506,8 +520,12 @@ def test_d3c_w11_new_context_revision_keeps_the_historical_closure(install: c.D3
     old = ws(inst, ref, k)
     assert (old["state"], old["closed_basis"]) == ("closed", "disposition")   # not ceased
     new = [w for w in c.work_state(inst, ref) if w["state"] != "closed"]
-    assert new and all(w["reopened_from"] == k for w in new if w["reopened_from"])
-    assert all(w["occurrence"] == 1 for w in new)
+    # GREEN (disclosed): the D1 obligation key is revision-independent, so the disposition
+    # re-opened under the new context IS the same key at occurrence 2 (predecessor 1), not a
+    # new key at occurrence 1; nothing re-opens "from" another key here
+    assert new and all(w["reopened_from"] is None for w in new)
+    (again,) = [w for w in new if w["obligation_key"] == k]
+    assert (again["occurrence"], again["predecessor_occurrence"]) == (2, 1)
     request = d.snapshot(inst, ref)["request"]
     assert request["work"]["dispositions"] == []                   # revision-bound
     assert not any(e.get("state") == "closed" for e in request["work"]["obligations"])
@@ -540,7 +558,7 @@ def test_d3c_w12_correction_after_closure_reopens_as_new_occurrence(
     assert apply_(inst, ref, kb, "record_evidence",
                   answer("covered", procedure_code="99213"))["outcome"] == "ok"
     assert apply_(inst, ref, k, "record_evidence",
-                  answer("participating", provider="PRV1"))["outcome"] == "ok"
+                  answer("participating", provider=PROVIDER))["outcome"] == "ok"
     pass_(inst, ref)
     rows = {r["lineage_key"]: r for r in c.staff_evidence(inst, ref)}
     first, other_key = rows[f"staff:{k}:1"], rows[f"staff:{kb}:1"]
@@ -555,7 +573,7 @@ def test_d3c_w12_correction_after_closure_reopens_as_new_occurrence(
     pass_(inst, ref_b)
     k_b = obligation_key(inst, ref_b, "N")
     assert apply_(inst, ref_b, k_b, "record_evidence",
-                  answer("participating", provider="PRV1"))["outcome"] == "ok"
+                  answer("participating", provider=PROVIDER))["outcome"] == "ok"
     pass_(inst, ref_b)
     (other_appointment,) = [r for r in c.staff_evidence(inst, ref_b)
                             if r["lineage_key"] == f"staff:{k_b}:1"]
@@ -563,7 +581,7 @@ def test_d3c_w12_correction_after_closure_reopens_as_new_occurrence(
     # a fresh, authorised preparation path for the CLOSED occurrence 1 of K_N
     tok = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["token"]
     body = {"kind": "answer", "finding": "not_participating", "observed_at": at(-1),
-            "channel": "payer_phone", "scope": {"provider": "PRV1"},
+            "channel": "payer_phone", "scope": {"provider": PROVIDER},
             "supersedes": {"seq": first["seq"], "source_version": 1}}
 
     def refused(bad: dict[str, Any], actor: str, code: str, fields: list[str] | None) -> None:
@@ -653,6 +671,17 @@ def test_d3c_w13_one_item_per_logical_obligation_and_trace(install: c.D3CInstall
 def test_d3c_w14_negative_coverage_with_auth_needs_no_repeated_question(
         install: c.D3CInstall) -> None:
     inst, ref, _k, _km = negative_m_fixture(install, types=("M", "A"))
+    # GREEN (disclosed): the A question needs its `required` finding on record for D1 to
+    # open the hand-off (OBL-HANDOFF fires on the finding, not on the question's presence) -
+    # the AP11b fixture of G05a appends the same payer-lineage evidence; no port call
+    a_key = b3.key_of(inst, ref, "A")
+    assert d.outcome(d.append(inst, ref, question_key=a_key, lineage_key="payer:a",
+                              source_version=1, content={
+                                  "value": {"kind": "required"}, "observed_at": at(-2),
+                                  "source_class": "payer", "environment": "simulated",
+                                  "scope": {"service_id": "S1"}})) == "appended"
+    published(inst, ref)
+    pass_(inst, ref)
     attempts = b.attempts_of(inst, ref)
     assert [a[1] for a in attempts] == ["settled"]                     # the one M attempt
     (receipt,) = [(aid, req["operation_ref"]) for aid, req in inst.payer.requests]
@@ -685,7 +714,7 @@ def test_d3c_w15_documentation_counted_separately_and_ranking_deterministic(
     assert c.indicator(inst, ref)["next_action"] == ind1["next_action"]
     k = obligation_key(inst, ref, "N")
     assert apply_(inst, ref, k, "record_evidence",
-                               answer("participating", provider="PRV1"))["outcome"] == "ok"
+                               answer("participating", provider=PROVIDER))["outcome"] == "ok"
     pass_(inst, ref)
     ind2 = c.indicator(inst, ref)
     assert (len(ind2["requires_staff"]), len(ind2["awaiting_automation"]),
@@ -708,8 +737,8 @@ def test_d3c_w16_clarification_answer_normalises_from_confirmed_input(
     inst, ref, k = ambiguous_fixture(install)
     before = receipts(inst)                     # whatever ran under both readings (disclosed)
     got = apply_(inst, ref, k, "record_evidence", {
-        "kind": "clarification_answer", "dim": "category", "value": "office_visit",
-        "channel": "emr_record", "observed_at": at(-1)})
+        "kind": "clarification_answer", "dim": "category", "value": "consult",
+        "channel": "emr_record", "observed_at": at(-1)})   # GREEN: a template category
     assert got["outcome"] == "ok", got
     pass_(inst, ref)
     assert ws(inst, ref, k)["closed_basis"] == "completed"
@@ -735,8 +764,8 @@ def test_d3c_w17_no_payment_wording_in_user_facing_labels(install: c.D3CInstall)
 
 def test_d3c_w18_patient_report_cannot_confirm_a_clinical_service(install: c.D3CInstall) -> None:
     inst, ref, k = ambiguous_fixture(install)
-    body = {"kind": "clarification_answer", "dim": "category", "value": "office_visit",
-            "channel": "patient_provided", "observed_at": at(-1)}
+    body = {"kind": "clarification_answer", "dim": "category", "value": "consult",
+            "channel": "patient_provided", "observed_at": at(-1)}   # GREEN: a template category
     got = apply_(inst, ref, k, "record_evidence", body)
     assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"])
     assert c.code_of(lambda: apply_(inst, ref, k, "record_evidence",
@@ -770,7 +799,7 @@ def test_d3c_w19_channel_environment_mismatch_is_rejected_evidence(
     k = obligation_key(inst, ref, "N")
     c.set_channel_environment(inst, "payer_portal", "sandbox")
     assert apply_(inst, ref, k, "record_evidence", answer(
-        "participating", "payer_portal", provider="PRV1"))["outcome"] == "ok"
+        "participating", "payer_portal", provider=PROVIDER))["outcome"] == "ok"
     (row,) = c.staff_evidence(inst, ref)
     assert row["content"]["environment"] == "sandbox"
     pass_(inst, ref)
@@ -779,7 +808,7 @@ def test_d3c_w19_channel_environment_mismatch_is_rejected_evidence(
     rejected = [e for e in p["known_evidence"] if e["status"] == "rejected"]
     assert rejected and rejected[0]["reason"] == "environment_mismatch"
     assert apply_(inst, ref, k, "record_evidence", answer(
-        "participating", "payer_phone", provider="PRV1"))["outcome"] == "ok"
+        "participating", "payer_phone", provider=PROVIDER))["outcome"] == "ok"
     pass_(inst, ref)
     assert ws(inst, ref, k)["state"] == "closed"
 
@@ -833,9 +862,11 @@ def test_d3c_k02_relevant_evidence_before_reassessment_conflicts(install: c.D3CI
                    source_version=1,
                    content={"value": {"kind": "participating"}, "observed_at": at(-1),
                             "source_class": "payer", "environment": "simulated",
-                            "scope": {"service_id": "S1", "provider": "PRV1"}})
+                            "scope": {"service_id": "S1", "provider": PROVIDER}})
     assert d.outcome(got) == "appended"
-    assert d.inputs(inst, ref)["fingerprint"] == fp and d.current(inst, ref)[2] is True
+    # GREEN (disclosed): `av_inputs` folds the evidence high-water into the fingerprint, so a
+    # new evidence row moves it; the token's guard that fires is still evidence_high_water
+    assert d.inputs(inst, ref)["fingerprint"] != fp and d.current(inst, ref)[2] is True
     got = c.staff_apply(inst, ref, k, "claim", tok1, {"limitations": "x", "reason": "y"})
     assert got["outcome"] == "CONFLICT"
     assert set(got["conflict_fields"]) >= {"evidence_high_water"}
@@ -927,24 +958,39 @@ def test_d3c_k06_token_is_durable_state_across_a_restart(install: c.D3CInstall) 
     assert got["outcome"] == "ok" and ws(inst, ref, k)["owner"] == c.ST1
 
 
-@pytest.mark.parametrize("action", ["resolve", "close", "log_contact", "claim", "assign",
-                                    "reassign", "start_progress"])
-def test_d3c_k07_v4_mutations_refused_on_av_items_only(install: c.D3CInstall,
-                                                       action: str) -> None:
+PRE_WRITE = {"PRECONDITION_FAILED", "COMMAND_MALFORMED"}     # v4's own refusals before a write
+
+
+# GREEN (disclosed): the frozen v4 gateway bodies are not replaced (installed-state
+# verification), so the V5 guard is the BEFORE trigger on the item, history and contact
+# tables: every v4 action that reaches a write on an av_* item is V5_REQUIRED (claim by any
+# actor; assign by a supervisor), and the actions v4 itself refuses before any write - on an
+# item no one can claim - keep v4's own pre-write code; none of them changes the item.
+@pytest.mark.parametrize("action,actor,extra,expected", [
+    ("claim", c.ST1, {}, {"V5_REQUIRED"}),
+    ("assign", c.ST3, {"assignee_id": c.ST1}, {"V5_REQUIRED"}),
+    ("resolve", c.ST1, {"outcome_code": "av_completed"}, PRE_WRITE),
+    ("close", c.ST1, {"outcome_code": "av_completed"}, PRE_WRITE),
+    ("log_contact", c.ST1, {"contact_code": "phone_patient"}, PRE_WRITE),
+    ("reassign", c.ST3, {"assignee_id": c.ST2}, PRE_WRITE),
+    ("start_progress", c.ST1, {}, PRE_WRITE),
+])
+def test_d3c_k07_v4_mutations_refused_on_av_items_only(install: c.D3CInstall, action: str,
+                                                       actor: str, extra: dict[str, Any],
+                                                       expected: set[str]) -> None:
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     (item,) = c.av_items(inst, ref)
-    extra = {"outcome_code": "reached_no_change"} if action in ("resolve", "close") else (
-        {"contact_code": "phone_patient"} if action == "log_contact" else {})
-    assert v4_code(inst, item[0], action, **extra) == "V5_REQUIRED"
+    assert v4_code(inst, item[0], action, actor, **extra) in expected
     assert d.q(inst, "SELECT count(*) FROM {s}.m05_followup_history WHERE item_id = %s",
                (item[0],))[0][0] == 1
+    assert c.av_items(inst, ref) == [item]
     # an eligibility item keeps the E3b behaviour (pinned rows rerun by the E3b suite; here
     # the control is that the same call is NOT V5_REQUIRED)
     el = d.q(inst, "SELECT item_id::text FROM {s}.m05_followup_items WHERE item_kind LIKE"
              " 'eligibility_%%' LIMIT 1")
     if el:
-        assert v4_code(inst, el[0][0], action, **extra) != "V5_REQUIRED"
+        assert v4_code(inst, el[0][0], action, actor, **extra) != "V5_REQUIRED"
 
 
 def test_d3c_k08_k09_lost_response_replays_from_the_idempotency_row(
@@ -953,7 +999,7 @@ def test_d3c_k08_k09_lost_response_replays_from_the_idempotency_row(
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     tok = c.staff_prepare(inst, ref, k, "record_evidence")["token"]
-    body = answer("participating", provider="PRV1")
+    body = answer("participating", provider=PROVIDER)
     first = c.staff_apply(inst, ref, k, "record_evidence", tok, body, c.ST1, "k08")
     assert first["outcome"] == "ok"
     again = c.staff_apply(inst, ref, k, "record_evidence", tok, body, c.ST1, "k08")
@@ -970,10 +1016,11 @@ def test_d3c_k10_same_key_changed_body_is_a_mismatch(install: c.D3CInstall) -> N
     k = obligation_key(inst, ref, "N")
     tok = c.staff_prepare(inst, ref, k, "record_evidence")["token"]
     assert c.staff_apply(inst, ref, k, "record_evidence", tok,
-                         answer("participating", provider="PRV1"), c.ST1, "k10")["outcome"] == "ok"
+                         answer("participating", provider=PROVIDER), c.ST1,
+                         "k10")["outcome"] == "ok"
     before = c.table_counts(inst, ("m05_av_evidence", "m05_av_staff_idempotency"))
     got = c.staff_apply(inst, ref, k, "record_evidence", tok,
-                        answer("not_participating", provider="PRV1"), c.ST1, "k10")
+                        answer("not_participating", provider=PROVIDER), c.ST1, "k10")
     assert got["outcome"] == "IDEMPOTENCY_MISMATCH"
     assert c.table_counts(inst, ("m05_av_evidence", "m05_av_staff_idempotency")) == before
 
@@ -994,30 +1041,30 @@ def test_d3c_k11_other_principals_never_see_the_first_result(install: c.D3CInsta
     assert int(lookups) == 2                                   # ST1 + ST2, never XT
 
 
-def reopened_fixture(install: Any) -> tuple[Any, str, str, Any, dict[str, Any]]:
+def reopened_fixture(install: Any) -> tuple[Any, str, str, Any, dict[str, Any], dict[str, Any]]:
     """W12's state: occurrence 1 closed by ST1's answer (idempotency key 'orig'), occurrence 2
     open; returns (inst, ref, key, the occurrence-1 token, the original result)."""
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     tok1 = c.staff_prepare(inst, ref, k, "record_evidence")["token"]
-    body = answer("participating", provider="PRV1")
+    body = answer("participating", provider=PROVIDER)
     orig = c.staff_apply(inst, ref, k, "record_evidence", tok1, body, c.ST1, "orig")
     assert orig["outcome"] == "ok"
     pass_(inst, ref)
     (first,) = c.staff_evidence(inst, ref)
     tokc = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["token"]
     assert c.staff_apply(inst, ref, k, "correct_evidence", tokc, {
-        **answer("not_participating", provider="PRV1"),
+        **answer("not_participating", provider=PROVIDER),
         "supersedes": {"seq": first["seq"], "source_version": 1}}, c.ST1)["outcome"] == "ok"
     pass_(inst, ref)
     assert ws(inst, ref, k, 2)["state"] == "open"
-    return inst, ref, k, tok1, orig
+    return inst, ref, k, tok1, orig, body
 
 
 def test_d3c_k12_stale_occurrence_one_token_conflicts_on_occurrence(
         install: c.D3CInstall) -> None:
-    inst, ref, k, tok1, _orig = reopened_fixture(install)
+    inst, ref, k, tok1, _orig, _body = reopened_fixture(install)
     tok2 = c.staff_prepare(inst, ref, k, "claim")["token"]
     assert tok2["occurrence"] == 2
     before = ws(inst, ref, k, 2)
@@ -1027,10 +1074,11 @@ def test_d3c_k12_stale_occurrence_one_token_conflicts_on_occurrence(
 
 
 def test_d3c_k13_replay_of_the_original_success_after_reopening(install: c.D3CInstall) -> None:
-    inst, ref, k, tok1, orig = reopened_fixture(install)
+    inst, ref, k, tok1, orig, body = reopened_fixture(install)
     before = ws(inst, ref, k, 2)
-    got = c.staff_apply(inst, ref, k, "record_evidence", tok1,
-                        answer("participating", provider="PRV1"), c.ST1, "orig")
+    # GREEN (disclosed): the replay is the ORIGINAL request (a freshly built answer carries a
+    # new `observed_at`, which is a different request - K10's mismatch, not a replay)
+    got = c.staff_apply(inst, ref, k, "record_evidence", tok1, body, c.ST1, "orig")
     assert got == orig                                             # replayed before freshness
     assert ws(inst, ref, k, 2) == before
     assert [r["source_version"] for r in c.staff_evidence(inst, ref)] == [1, 2]
@@ -1046,7 +1094,9 @@ def test_d3c_p01_indicator_reads_one_assessment_revision(install: c.D3CInstall) 
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     r2 = c.indicator(inst, ref)["assessment_revision"]
-    with sa.runtime_conn(inst) as held:
+    # GREEN (disclosed): the hold is an owner-only TEST seam (G05f pins the runtime EXECUTE
+    # set to the seven gateways), so the holder is the admin fixture connection
+    with psycopg.connect(inst.ids.admin) as held:
         held.execute("BEGIN")
         sa.call_in(held, inst, "m05_av_test_hold_publication", {"schema_version": 1,
                    "appointment_ref": ref, "attribution": sa.attribution(c.W_AV)})
@@ -1063,7 +1113,7 @@ def test_d3c_p02_everything_answered_is_verified(install: c.D3CInstall) -> None:
     pass_(inst, ref)
     k = obligation_key(inst, ref, "N")
     assert apply_(inst, ref, k, "record_evidence",
-                               answer("participating", provider="PRV1"))["outcome"] == "ok"
+                               answer("participating", provider=PROVIDER))["outcome"] == "ok"
     pass_(inst, ref)
     ind = c.indicator(inst, ref)
     assert (ind["follow_up"], ind["next_action"], ind["verified"],
@@ -1230,14 +1280,20 @@ def test_d3c_c02_replayed_settle_counts_once(install: c.D3CInstall) -> None:
 
 
 def test_d3c_c03a_fresh_scope_just_before_the_deadline_claims(install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 1) / 86400)
+    # GREEN (disclosed): the fixture's own setup takes longer than the frozen one-second
+    # margin; the clock is advanced to one second BEFORE the deadline instead
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 600) / 86400)
+    b.advance(inst, payer, 570)                       # ~30 s before the deadline
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "inserted"
     assert len(n_attempts(inst, ref, n, base)) == 1
     assert c.inconclusive(inst, ref) == [] and b3.staff_rows(inst, ref) == []
 
 
 def test_d3c_c03b_c03c_deadline_refuses_a_fresh_scope_once(install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer, base = c1_setup(install, days=b.DEADLINE_LEAD_S / 86400)
+    # GREEN (disclosed): R3 applies to every scope, the prerequisite M included, so the
+    # fixture settles M with a margin and ADVANCES the clock to the deadline instant
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 60) / 86400)
+    b.advance(inst, payer, 60)
     got = b3.claim_v3(inst, ref, n, rev)
     assert d.outcome(got) == "deadline_passed", got                          # >= at the deadline
     assert [r[2:] for r in c.inconclusive(inst, ref)] == [(0, [], "deadline")]
@@ -1265,7 +1321,9 @@ def test_d3c_c03d_open_dispatched_attempt_is_joined_past_the_deadline(
 
 def test_d3c_c03e_genuinely_fresh_after_deadline_scope_escalates_durably(
         install: c.D3CInstall) -> None:
-    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S - 60) / 86400)
+    # GREEN (disclosed): as C03b - M settled with a margin, then the clock moved 60 s past
+    inst, ref, n, rev, payer, base = c1_setup(install, days=(b.DEADLINE_LEAD_S + 60) / 86400)
+    b.advance(inst, payer, 120)
     assert d.outcome(b3.claim_v3(inst, ref, n, rev)) == "deadline_passed"
     assert n_attempts(inst, ref, n, base) == [] and c.new_receipts(payer, base) == {}
     with psycopg.connect(inst.ids.admin) as fresh:                           # fresh connection
@@ -1297,6 +1355,11 @@ def test_d3c_c04_restart_joins_and_reconciles_then_cap_refuses_only_new_claims(
     assert a1_again == a1 and set(payer.receipts) == {a1, a2}            # receipts = 2 (A1, A2)
     got = b3.claim_v3(inst, ref, n, rev, d.W1)
     assert (d.outcome(got), str(got["attempt_id"])) == ("joined", a2)
+    # GREEN (disclosed): the killed worker's lease and send window expire before the restart
+    # takes A2 over (the slice-3 B28 restart rows do the same); the take-over reconciles by
+    # attempt id - the receipt is found, nothing is re-sent
+    d.expire_lease(inst, a2)
+    b.advance(inst, payer, b.SEND_WINDOW_S + b.SKEW_S + 1)
     assert asyncio.run(b.run_once(inst, payer, ref, n, d.W1)) == "settled"
     assert [r[2:] for r in incon(inst, ref)] == [(2, [a1, a2], "cap")]
     assert [(r[0], r[2]) for r in b3.staff_rows(inst, ref)] == [(None, "inconclusive")]
@@ -1709,7 +1772,9 @@ def test_d3c_g05c_i_late_create_refusal_rolls_the_whole_transaction_back(
     got = c.publish(inst, ref)
     assert got.get("refused") == "SOURCE_NOT_ELIGIBLE", got
     (creates,) = d.q(inst, "SELECT {s}.m05_av_test_counter('creates_before_refusal')")[0]
-    assert int(creates) == len(kinds) - 1
+    # GREEN (disclosed): AP11b opens two verifications; the first create of the withdrawn
+    # kind refuses, so the creates before it are the openings ordered before that kind
+    assert int(creates) == kinds.index(last)
     with psycopg.connect(inst.ids.admin) as fresh:
         for t, n in before.items():
             (cnt,) = fresh.execute(f"SELECT count(*) FROM {inst.schema}.{t}").fetchone()

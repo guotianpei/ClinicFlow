@@ -42,3 +42,32 @@ D3A_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
 D3B_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
     D3B_KEYS[name]: (StatementMode.WRITE, WORKER_CAPABILITY, f"SELECT m05_av_{name}(%(command)s)")
     for name in _D3B_FUNCTIONS})
+
+# D3c-1 (behind `include_d3c`): the publisher's two keys under the publish capability (held
+# only by the appointment-verification publisher's workload context, beside the worker and
+# append capabilities), the review tick under the worker capability, and the staff keys
+# under `m05.staff` (an authorised staff actor context).
+PUBLISH_CAPABILITY: Final = "m05.verification.publish"
+STAFF_CAPABILITY: Final = "m05.staff"
+PUBLISH_V2_KEY: Final = "m05.verification.publish_v2"
+CREATE_ITEM_KEY: Final = "m05.verification.create_item"
+REVIEW_TICK_KEY: Final = "m05.verification.review_tick"
+STAFF_KEYS: Final = MappingProxyType({
+    "prepare": "m05.staff.av_prepare", "apply": "m05.staff.av_apply",
+    "packet": "m05.staff.av_packet", "indicator": "m05.staff.av_indicator"})
+D3C_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
+    PUBLISH_V2_KEY: (StatementMode.WRITE, PUBLISH_CAPABILITY,
+                     "SELECT m05_av_publish_v2(%(command)s)"),
+    CREATE_ITEM_KEY: (StatementMode.WRITE, PUBLISH_CAPABILITY,
+                      "SELECT m05_create_item_v4(%(command)s)"),
+    REVIEW_TICK_KEY: (StatementMode.WRITE, WORKER_CAPABILITY,
+                      "SELECT m05_av_review_tick(%(command)s)"),
+    STAFF_KEYS["prepare"]: (StatementMode.WRITE, STAFF_CAPABILITY,
+                            "SELECT m05_av_staff_prepare(%(command)s)"),
+    STAFF_KEYS["apply"]: (StatementMode.WRITE, STAFF_CAPABILITY,
+                          "SELECT m05_av_staff_apply(%(command)s)"),
+    STAFF_KEYS["packet"]: (StatementMode.READ, STAFF_CAPABILITY,
+                           "SELECT m05_av_packet(%(command)s)"),
+    STAFF_KEYS["indicator"]: (StatementMode.READ, STAFF_CAPABILITY,
+                              "SELECT m05_av_indicator(%(command)s)"),
+})

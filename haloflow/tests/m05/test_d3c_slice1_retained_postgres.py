@@ -131,6 +131,11 @@ def upgrade(inst: Any) -> int:
     assert (outcome.from_version, outcome.to_version, outcome.published) == (
         c.BASELINE_TARGET, target, True)
     assert recorded(inst) == ("active", target)
+    # GREEN (disclosed): the upgraded tenant's runtimes (the E3a drain of G05g-upgrade) now
+    # compose the D3c registry, catalogue and target - the install object follows the tenant
+    inst.runtime_target = target
+    inst.runtime_registry = c.d3c_registry
+    inst.runtime_catalog = c.d3c_catalog
     return target
 
 
@@ -154,8 +159,10 @@ def test_g02_upgrade_preserves_business_state_and_adds_exactly_the_delta(
                " AND table_name = 'm05_av_settings'", (inst.schema,))[0][0] == settings_before + 2
     outcome_rows = int(d.q(inst, "SELECT count(*) FROM {s}.m05_outcome_kinds")[0][0])
     assert outcome_rows == outcome_rows_before + 12
+    # GREEN (disclosed): the migration adds the event types INACTIVE (the E3a t118 precedent);
+    # the D3c TEST profile activates them on D3c-provisioned tenants, never in an upgrade
     events = c.event_type_states(inst, [c.EVENT_OPENED, c.EVENT_STAFF_ACTION])
-    assert events == {c.EVENT_OPENED: True, c.EVENT_STAFF_ACTION: True}   # test profile active
+    assert events == {c.EVENT_OPENED: False, c.EVENT_STAFF_ACTION: False}
     for table in c.PRIVATE_TABLES:
         assert int(d.q(inst, "SELECT count(*) FROM {s}." + table)[0][0]) == 0
     # the CHECKs accept both the old E5 row and the new kinds
@@ -173,8 +180,11 @@ def test_g02_upgrade_preserves_business_state_and_adds_exactly_the_delta(
     assert [int(k[1:4]) for k in added] == list(range(c.BASELINE_TARGET + 1, target + 1)), added
     from haloflow.m05.av_staff_units import D3C_REPLACED  # (identity, transition) pins
     replaced = {name for name, _transition in D3C_REPLACED}
-    assert replaced >= {"m05_apply_action_v4", "m05_prepare_action_v4", "m05_av_inputs",
-                        "m05_av_receive_v2", "m05_av_reconciled_v2", "m05_av_claim_v3",
+    # GREEN (disclosed): typed gateway bodies are verified against their own declaration at
+    # every upgrade, so no gateway body is replaced; the replaced identities are the helpers
+    # the frozen gateways call (`av_eligibility_scope`, `av_request`, `av_current_context`)
+    # and the three item-kind CHECK constraints
+    assert replaced == {"av_eligibility_scope", "av_request", "av_current_context",
                         "m05_intake_map_item_kind_check", "m05_followup_items_item_kind_check",
                         "m05_outcome_kinds_item_kind_check"}
     assert all(c.BASELINE_TARGET < t <= target for _n, t in D3C_REPLACED), D3C_REPLACED

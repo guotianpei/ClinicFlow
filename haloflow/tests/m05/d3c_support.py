@@ -303,6 +303,13 @@ def apply_e_chain_profiles(install: Any) -> None:
 
     sa.admin(install, RESOLUTION_PROFILE_SQL.format(schema=install.schema))
     sa.admin(install, e3.el3a_profile_sql().format(schema=install.schema))
+    # GREEN (disclosed): the D3c TEST profile - the two AV event types activated and the four
+    # intake-map rows (the E3a precedent: the migration leaves event types inactive) - applied
+    # to a tenant provisioned at the D3c target only (never the t191 baseline tenant)
+    if int(getattr(install, "runtime_target", 0)) == D3C_TARGET and not witness():
+        from haloflow.m05.av_staff_units import D3C_TEST_PROFILE_SQL
+
+        sa.admin(install, D3C_TEST_PROFILE_SQL.format(schema=install.schema))
 
 
 def module_install(request: Any, ids: m02_support.Identities,
@@ -379,8 +386,13 @@ OBLIGATION_RULES: Final = (
     _rule("OBL-CLARIFY", _eq("question.applicability", "unresolved"),
           {"outcome": "clarification", "queue": "verification"},
           {"outcome": "unresolved", "reason": "applicability_unknown"}, types=("policy",)),
-    _rule("OBL-REVIEW", {"op": "ge", "left": {"op": "field", "path": "evaluation_instant"},
-                         "right": {"op": "field", "path": "obligation.review"}},
+    # GREEN (disclosed): `present(obligation.review)` first - without it a question with no
+    # review set evaluates Unknown and the `unknown` branch (`waiting`) would make every
+    # automatic question staff work (the D1 Kleene semantics; test fixture only)
+    _rule("OBL-REVIEW", {"op": "and", "args": [
+                             {"op": "present", "path": "obligation.review"},
+                             {"op": "ge", "left": {"op": "field", "path": "evaluation_instant"},
+                              "right": {"op": "field", "path": "obligation.review"}}]},
           {"outcome": "review_due", "queue": "verification"},
           {"outcome": "waiting", "reason": "review_not_set"}, types=("*",), priority=60),
 )
@@ -414,9 +426,17 @@ def staff_prepare(install: Any, ref: str, key: str, action: str, actor: str = ST
 
 def staff_apply(install: Any, ref: str, key: str, action: str, token: Any, body: dict[str, Any],
                 actor: str = ST1, idempotency_key: str | None = None) -> dict[str, Any]:
-    return sa.call(install, "m05_av_staff_apply", actor_cmd(
-        actor, appointment_ref=ref, obligation_key=key, action=action, token=token, body=body,
-        idempotency_key=idempotency_key or f"idem-{uuid.uuid4().hex[:12]}"))
+    """GREEN (disclosed): through the real staff service (`haloflow.m05.av_staff`), which
+    runs the `m05_av_staff_apply` gateway and appends the `m05_av_staff_action` observation
+    in ONE transaction (M02's append is runtime-only, so the SQL gateway cannot). Database
+    refusals surface as the psycopg error `code_of` reads."""
+    async def run_apply() -> dict[str, Any]:
+        async with staff_runtime(install, actor) as (svc, ctx):
+            return dict(await svc.apply(await ctx(), appointment_ref=ref, obligation_key=key,
+                                        action=action, token=token, body=body,
+                                        idempotency_key=idempotency_key
+                                        or f"idem-{uuid.uuid4().hex[:12]}"))
+    return asyncio.run(run_apply())
 
 
 def packet(install: Any, ref: str, key: str, actor: str = ST1) -> dict[str, Any]:
@@ -630,7 +650,7 @@ def settings(install: Any) -> dict[str, Any]:
 
 def set_channel_environment(install: Any, channel: str, environment: str) -> None:
     d.q(install, "UPDATE {s}.m05_av_settings SET channel_environments ="
-        " COALESCE(channel_environments, '{}'::jsonb) || %s", (Jsonb({channel: environment}),))
+        " COALESCE(channel_environments, '{{}}'::jsonb) || %s", (Jsonb({channel: environment}),))
 
 
 # --- protected durable state (W07/G04 primary control; Codex red review) ----------------------
@@ -869,12 +889,60 @@ def publish(install: Any, ref: str, *, caps: frozenset[str] | None = None,
 
 def runner_pass(install: Any, ref: str) -> dict[str, Any]:
     """The normal runner pass on the D3c registry (`av_runner` publishes through the
-    publisher); the test counts publisher calls with `publisher_calls`."""
+    publisher); the test counts publisher calls with `publisher_calls`. GREEN (disclosed):
+    the runner holds no gateway, so the pass receives the publisher it publishes through."""
     async def body() -> dict[str, Any]:
         runner = importlib.import_module("haloflow.m05.av_runner")
-        async with publisher_runtime(install) as (_pub, _svc, ctx):
-            return dict(await runner.reassess_one(await ctx(), uuid.UUID(ref)))
+        async with publisher_runtime(install) as (pub, _svc, ctx):
+            return dict(await runner.reassess_one(await ctx(), uuid.UUID(ref), publisher=pub))
     return asyncio.run(body())
+
+
+@asynccontextmanager
+async def staff_runtime(install: Any, actor: str
+                        ) -> AsyncIterator[tuple[Any, Any]]:
+    """Yields (AppointmentVerificationStaffService, context factory) for an ACTOR principal
+    holding the staff and append capabilities on the D3c registry."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    import service_support as sv
+
+    from haloflow.m01.activation import ActivationPolicy
+    from haloflow.m01.context import CorrelationSource, Principal, PrincipalKind, TrustedSource
+    from haloflow.m01.control_store import PsycopgControlStore
+    from haloflow.m01.pool import TenantPool
+    from haloflow.m01.runtime import TenantRuntimeDependencies, compose_tenant_runtime
+    from haloflow.m02.observation import EventFoundation
+    from haloflow.m05.av_staff import AppointmentVerificationStaffService
+
+    capabilities = frozenset({STAFF_CAPABILITY, APPEND_CAPABILITY})
+    pool = TenantPool(install.ids.logins[sa.RUNTIME], min_size=1, max_size=3)
+    await pool.open()
+    try:
+        rt = compose_tenant_runtime(
+            TenantRuntimeDependencies(
+                pool=pool, control_store=PsycopgControlStore(pool),
+                migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
+                provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
+            registry=d3c_registry(), catalog=d3c_catalog(),
+            supported_schema_versions=d3c_supported(),
+            activation_policy=ActivationPolicy.ENFORCE)
+
+        async def context() -> Any:
+            return await rt.resolver.resolve(
+                principal=Principal(kind=PrincipalKind.ACTOR, id=actor, auth_method="test",
+                                    authorized_tenant_ids=frozenset({install.tenant[0]}),
+                                    capabilities=capabilities),
+                tenant_hint=install.tenant[0], purpose="operations", capabilities=capabilities,
+                source=TrustedSource.HTTP,
+                execution_id=uuid5(NAMESPACE_URL, f"haloflow-test:d3c-staff:{uuid.uuid4()}"),
+                correlation_id=uuid.uuid4(),
+                correlation_source=CorrelationSource.TRUSTED_INFRASTRUCTURE)
+
+        yield AppointmentVerificationStaffService(
+            EventFoundation(rt.gateway, producer_service=sa.PRODUCER)), context
+    finally:
+        await pool.close()
 
 
 def publisher_calls() -> int:
