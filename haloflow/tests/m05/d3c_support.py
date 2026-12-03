@@ -507,12 +507,33 @@ def work_state(install: Any, ref: str) -> list[dict[str, Any]]:
 def av_items(install: Any, ref: str | None = None) -> list[tuple[str, str, str, str | None, int]]:
     """(item_id, source_event_id, item_kind, outcome_code, version) of every av_* item."""
     rows = d.q(install, "SELECT item_id::text, source_event_id::text, item_kind, outcome_code,"
-               " version FROM {s}.m05_followup_items WHERE item_kind IN %s ORDER BY created_at",
-               (AV_KINDS,))
+               " version FROM {s}.m05_followup_items WHERE item_kind = ANY(%s::text[])"
+               " ORDER BY created_at", (list(AV_KINDS),))
     if ref is not None:
         wanted = {w["source_event_id"] for w in work_state(install, ref)}
         rows = [r for r in rows if r[1] in wanted]
     return [(str(r[0]), str(r[1]), str(r[2]), r[3], int(r[4])) for r in rows]
+
+
+def items_of_kinds(install: Any, kinds: list[str]) -> list[tuple[str, str]]:
+    """(item_id, item_kind) of every follow-up item of the given kinds - the same read shape
+    as `av_items` (`= ANY(%s::text[])` with a list), usable on t191 for any kind (C00)."""
+    rows = d.q(install, "SELECT item_id::text, item_kind FROM {s}.m05_followup_items WHERE"
+               " item_kind = ANY(%s::text[]) ORDER BY created_at", (list(kinds),))
+    return [(str(r[0]), str(r[1])) for r in rows]
+
+
+def event_type_states(install: Any, types: list[str]) -> dict[str, bool]:
+    """{event_type: is_active} for the named event types (absent names are absent keys)."""
+    rows = d.q(install, "SELECT event_type, is_active FROM {s}.event_types WHERE event_type"
+               " = ANY(%s::text[])", (list(types),))
+    return {str(r[0]): bool(r[1]) for r in rows}
+
+
+def create_item_calls(install: Any) -> int:
+    """Counted TEST seam (D3c pin): `m05_av_test_counter('create_item_calls')` = the number
+    of `m05_create_item_v4` invocations on the tenant (any outcome)."""
+    return int(d.q(install, "SELECT {s}.m05_av_test_counter('create_item_calls')")[0][0])
 
 
 def events_for(install: Any, ids: list[str]) -> list[dict[str, Any]]:

@@ -154,9 +154,7 @@ def test_g02_upgrade_preserves_business_state_and_adds_exactly_the_delta(
                " AND table_name = 'm05_av_settings'", (inst.schema,))[0][0] == settings_before + 2
     outcome_rows = int(d.q(inst, "SELECT count(*) FROM {s}.m05_outcome_kinds")[0][0])
     assert outcome_rows == outcome_rows_before + 12
-    events = {r[0]: r[1] for r in d.q(inst, "SELECT event_type, is_active FROM {s}.event_types"
-                                       " WHERE event_type IN %s",
-                                       ((c.EVENT_OPENED, c.EVENT_STAFF_ACTION),))}
+    events = c.event_type_states(inst, [c.EVENT_OPENED, c.EVENT_STAFF_ACTION])
     assert events == {c.EVENT_OPENED: True, c.EVENT_STAFF_ACTION: True}   # test profile active
     for table in c.PRIVATE_TABLES:
         assert int(d.q(inst, "SELECT count(*) FROM {s}." + table)[0][0]) == 0

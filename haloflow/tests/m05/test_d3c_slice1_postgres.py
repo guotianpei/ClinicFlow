@@ -625,17 +625,26 @@ def test_d3c_w13_one_item_per_logical_obligation_and_trace(install: c.D3CInstall
     k = obligation_key(inst, ref, "B", "S1")
     first = c.av_items(inst, ref)
     assert [i[2] for i in first] == ["av_verification"]
+    assert c.create_item_calls(inst) == 1                        # the one real create
     calls = c.publisher_calls()
     got = pass_(inst, ref)                                        # W13a normal replay
-    assert got["outcome"] == "already_current" and got.get("creates", 0) == 0
+    assert got["outcome"] == "already_current" and got["created"] == 0 and got["opened"] == []
+    assert c.create_item_calls(inst) == 1                        # NO create on replay (v2 review)
     assert c.av_items(inst, ref) == first and c.publisher_calls() == calls + 1
     w = ws(inst, ref, k)
     got = c.create_item(inst, w["source_event_id"], "av_verification")   # W13b duplicate
     assert (got["created_or_existing"], got["item_id"]) == ("existing", first[0][0])
+    assert c.create_item_calls(inst) == 2                        # exactly one deliberate call
+    assert c.av_items(inst, ref) == first
     p = c.packet(inst, ref, k)
-    assert [e["question_type"] for e in p["known_evidence"]] == ["M"]
+    (m_evidence,) = p["known_evidence"]
+    assert (m_evidence["question_type"], m_evidence["finding"]) == ("M", "active")
     assert p["residual_question"]["type"] == "B" and p["queue"] == "verification"
-    assert p["owner"] is None and p["due"] is not None
+    (start_at,) = d.q(inst, "SELECT start_at FROM {s}.m05_el_appointments WHERE"
+                      " appointment_ref = %s", (ref,))[0]
+    assert p["owner"] is None
+    assert datetime.fromisoformat(str(p["due"]).replace("Z", "+00:00")) == (
+        start_at - timedelta(hours=2))                           # due = start_at - 2h (frozen)
     # Packet W13's "trace id trace-at46 set on AP3" is carried by D3c-2/3: `m05_av_contexts`
     # has no trace column at D3c-1 and the context row is protected (W07/G04), so nothing
     # is written here (v1 carried an UPDATE of a non-existent column - withdrawn at v2).
@@ -1461,6 +1470,22 @@ def test_d3c_c00_control_accounting_race_and_guard_on_t191(t191: c.BaselineInsta
     assert n_attempts(inst, ref, n, base) == [a1, a2]
     assert c.new_receipts(payer, base) == {a1: b3.N_OP, a2: b3.N_OP}
     assert [r[1] for r in c.attempts_for(inst, ref, n)] == ["settled", "settled"]
+    # (2b) the list-bound reads (`= ANY(%s::text[])`) on actual t191 tables, matching and
+    # absent values (v2 review: `IN %s` with a tuple is not valid under psycopg binding)
+    import el3a_support as e3
+    assert c.av_items(inst) == [] and c.items_of_kinds(inst, list(c.AV_KINDS)) == []
+    cref, _ = e3.manual(inst, datetime.now(UTC) + timedelta(days=2))   # one real E3a item
+    e3.drain(inst)
+    (case,) = e3.cases(inst, cref)
+    assert c.items_of_kinds(inst, ["eligibility_manual", "av_verification"]) == [
+        (str(case["item_id"]), "eligibility_manual")]
+    assert c.items_of_kinds(inst, ["av_verification"]) == [] and c.av_items(inst) == []
+    types = [str(r[0]) for r in d.q(inst, "SELECT event_type FROM {s}.event_types ORDER BY 1"
+                                       " LIMIT 2")]
+    assert len(types) == 2
+    states = c.event_type_states(inst, [*types, c.EVENT_OPENED, "no_such_event_type"])
+    assert set(states) == set(types) and c.EVENT_OPENED not in states
+    assert c.event_type_states(inst, ["no_such_event_type"]) == {}
     # (3) the protected-state guard: a real publication passes, an in-place update fails
     c.guarded(inst, lambda: d.reassess(inst, ref, later()))
     present = c.protected_tables_present(inst)
