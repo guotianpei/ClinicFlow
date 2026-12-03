@@ -294,6 +294,28 @@ CREATE TABLE {schema}.m05_av_staff_text (
     body varchar(500) NOT NULL,
     actor text NOT NULL,
     idempotency_key text NOT NULL,
+    contact_id bigint REFERENCES {schema}.m05_av_contacts (contact_id),
+    created_at timestamptz NOT NULL,
+    CHECK (kind <> 'limitations' OR contact_id IS NOT NULL OR occurrence >= 1)
+);
+-- Every state change of a staff-facing AV item on the owner path, attributed (a staff
+-- principal, or the system path that made it): the item lifecycle is reconstructible
+-- without a fabricated staff action (the history CHECK reserves `resolve` rows for a
+-- staff resolution event).
+CREATE TABLE {schema}.m05_av_item_transitions (
+    transition_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    item_id uuid NOT NULL REFERENCES {schema}.m05_followup_items (item_id),
+    appointment_ref uuid NOT NULL,
+    obligation_key char(64) NOT NULL,
+    occurrence integer NOT NULL,
+    from_version integer,
+    to_version integer NOT NULL,
+    from_state varchar(16),
+    to_state varchar(16) NOT NULL,
+    assignee_id uuid,
+    outcome_code varchar(32),
+    basis varchar(16) NOT NULL,
+    attributed_to text NOT NULL,
     created_at timestamptz NOT NULL
 );
 CREATE TABLE {schema}.m05_av_staff_idempotency (
@@ -363,11 +385,21 @@ INSERT INTO {schema}.m02_envelope_path_allowlist
     + r""";
 
 -- t192:step:helpers
--- The D3c owner path marker: the v4 guard (t202) admits item writes made under it.
-CREATE FUNCTION {schema}.av_v5_path() RETURNS void
+-- One item transition record (owner path), keyed to item, occurrence, version and outcome.
+CREATE FUNCTION {schema}.av_item_transition(p_item uuid, p_ref uuid, p_key text,
+                                            p_occurrence integer, p_from_version integer,
+                                            p_from_state text, p_basis text, p_actor text,
+                                            p_now timestamptz) RETURNS void
     LANGUAGE sql VOLATILE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
-    AS $body$ SELECT pg_catalog.set_config('haloflow.av_v5', 'on', true) $body$;
+    AS $body$
+INSERT INTO {schema}.m05_av_item_transitions (item_id, appointment_ref, obligation_key,
+    occurrence, from_version, to_version, from_state, to_state, assignee_id, outcome_code,
+    basis, attributed_to, created_at)
+SELECT i.item_id, p_ref, p_key, p_occurrence, p_from_version, i.version, p_from_state,
+       i.state, i.assignee_id, i.outcome_code, p_basis, p_actor, p_now
+  FROM {schema}.m05_followup_items AS i WHERE i.item_id = p_item
+$body$;
 -- Counted TEST seams: a sequence per name (non-transactional, so calls of a rolled-back
 -- transaction stay countable) beside the committed table count.
 CREATE SEQUENCE {schema}.m05_av_tc_create_item_calls;
@@ -472,8 +504,9 @@ DECLARE
     v_patient uuid;
     v_current_keys jsonb := '[]'::jsonb;
     v_changed boolean := false;
+    v_iv integer;
+    v_is text;
 BEGIN
-    PERFORM {schema}.av_v5_path();
     SELECT * INTO v_a FROM {schema}.av_current_assessment(p_ref);
     IF v_a.revision IS NULL THEN
         RETURN pg_catalog.jsonb_build_object('opened', '[]'::jsonb, 'changed', false);
@@ -500,11 +533,17 @@ BEGIN
                    AND occurrence = v_open.occurrence;
                 v_changed := true;
                 IF v_open.item_id IS NOT NULL THEN
+                    SELECT i.version, i.state INTO v_iv, v_is FROM {schema}.m05_followup_items AS i
+                     WHERE i.item_id = v_open.item_id;
                     UPDATE {schema}.m05_followup_items
                        SET state = 'resolved', version = version + 1,
                            outcome_code = CASE v_basis WHEN 'disposition' THEN 'av_disposition'
                                                        ELSE 'av_completed' END
                      WHERE item_id = v_open.item_id AND state <> 'resolved';
+                    IF FOUND THEN
+                        PERFORM {schema}.av_item_transition(v_open.item_id, p_ref, v_key,
+                            v_open.occurrence, v_iv, v_is, v_basis, 'system:projection', p_now);
+                    END IF;
                 END IF;
                 PERFORM {schema}.av_audit('work_closed', NULL, p_ref, NULL, v_a.context_revision,
                     v_a.generation, pg_catalog.jsonb_build_object('obligation_key', v_key,
@@ -562,11 +601,18 @@ BEGIN
            AND occurrence = v_open.occurrence;
         v_changed := true;
         IF v_open.item_id IS NOT NULL THEN
+            SELECT i.version, i.state INTO v_iv, v_is FROM {schema}.m05_followup_items AS i
+             WHERE i.item_id = v_open.item_id;
             UPDATE {schema}.m05_followup_items
                SET state = 'resolved', version = version + 1,
                    outcome_code = CASE v_basis WHEN 'ceased' THEN 'av_ceased'
                                                ELSE 'av_completed' END
              WHERE item_id = v_open.item_id AND state <> 'resolved';
+            IF FOUND THEN
+                PERFORM {schema}.av_item_transition(v_open.item_id, p_ref,
+                    (v_open.obligation_key)::text, v_open.occurrence, v_iv, v_is, v_basis,
+                    'system:projection', p_now);
+            END IF;
         END IF;
         PERFORM {schema}.av_audit('work_closed', NULL, p_ref, NULL, v_a.context_revision,
             v_a.generation, pg_catalog.jsonb_build_object('obligation_key',
@@ -596,7 +642,9 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION {schema}.av_uuid_det(text),
     {schema}.av_obligation_canon(text, uuid, text, integer), {schema}.av_work_state_immutable(),
-    {schema}.av_v5_path(), {schema}.av_count(text), {schema}.av_seq_value(text),
+    {schema}.av_item_transition(uuid, uuid, text, integer, integer, text, text, text,
+                                timestamptz),
+    {schema}.av_count(text), {schema}.av_seq_value(text),
     {schema}.av_text_digest(text),
     {schema}.av_current_assessment(uuid), {schema}.av_obligation(uuid, text),
     {schema}.av_obligation_question(uuid, jsonb), {schema}.av_project_work(uuid, timestamptz)
@@ -606,14 +654,19 @@ REVOKE ALL ON FUNCTION {schema}.av_uuid_det(text),
 REVOKE ALL ON {schema}.m05_av_work_state, {schema}.m05_av_contacts, {schema}.m05_av_dispositions,
     {schema}.m05_av_inconclusive, {schema}.m05_av_staff_text, {schema}.m05_av_staff_idempotency,
     {schema}.m05_av_test_counters, {schema}.m05_av_test_injected_work,
-    {schema}.m05_av_evidence_contracts, {schema}.m05_av_capture_fields FROM haloflow_runtime;
+    {schema}.m05_av_evidence_contracts, {schema}.m05_av_capture_fields,
+    {schema}.m05_av_item_transitions FROM haloflow_runtime;
 
 -- t192:step:grants
 GRANT SELECT, INSERT, UPDATE ON {schema}.m05_av_work_state, {schema}.m05_av_inconclusive,
     {schema}.m05_av_test_counters TO haloflow_m05_owner;
 GRANT SELECT, INSERT ON {schema}.m05_av_contacts, {schema}.m05_av_dispositions,
     {schema}.m05_av_staff_text, {schema}.m05_av_staff_idempotency,
-    {schema}.m05_av_test_injected_work TO haloflow_m05_owner;
+    {schema}.m05_av_test_injected_work, {schema}.m05_av_item_transitions
+    TO haloflow_m05_owner;
+-- the clinic-confirm capability reads the m01 role row (supervisor / clinic_admin) beside
+-- the verified standing; read-only, the m01 role surface exposes supervisor alone
+GRANT SELECT ON {schema}.m01_staff_roles TO haloflow_m05_owner;
 GRANT SELECT ON {schema}.m05_av_evidence_contracts, {schema}.m05_av_capture_fields
     TO haloflow_m05_owner;
 GRANT SELECT, UPDATE ON {schema}.m05_followup_items TO haloflow_m05_owner;
@@ -621,7 +674,9 @@ GRANT USAGE ON SEQUENCE {schema}.m05_av_tc_create_item_calls,
     {schema}.m05_av_tc_idempotency_lookup, {schema}.m05_av_tc_created,
     {schema}.m05_av_tc_statements TO haloflow_m05_owner;
 GRANT EXECUTE ON FUNCTION {schema}.av_uuid_det(text),
-    {schema}.av_obligation_canon(text, uuid, text, integer), {schema}.av_v5_path(),
+    {schema}.av_obligation_canon(text, uuid, text, integer),
+    {schema}.av_item_transition(uuid, uuid, text, integer, integer, text, text, text,
+                                timestamptz),
     {schema}.av_count(text), {schema}.av_seq_value(text), {schema}.av_text_digest(text),
     {schema}.av_current_assessment(uuid), {schema}.av_obligation(uuid, text),
     {schema}.av_obligation_question(uuid, jsonb), {schema}.av_project_work(uuid, timestamptz)
@@ -691,6 +746,11 @@ _STAFF_HEAD_DECLARE: Final = r"""
     v_s record;
     v_state text;
     v_prev_review timestamptz;
+    v_contact_id bigint;
+    v_item record;
+    v_hseq integer;
+    v_svc_id text;
+    v_candidates integer;
 """
 
 
@@ -767,7 +827,46 @@ CREATE FUNCTION {schema}.av_staff_can_confirm(p_actor uuid) RETURNS boolean
     LANGUAGE sql VOLATILE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT COALESCE(({schema}.m01_staff_member_standing(p_actor) ->> 'supervisor')::boolean, false)
+SELECT COALESCE(({schema}.m01_staff_member_standing(p_actor) ->> 'assignable')::boolean, false)
+       AND EXISTS (SELECT 1 FROM {schema}.m01_staff_roles AS r
+                    WHERE r.staff_id = p_actor AND r.role IN ('supervisor', 'clinic_admin'))
+$body$;
+-- The linked item follows the work owner: assignee, version, a `claim` / `reassign` history
+-- row (a real staff actor) and the transition record; nothing when the occurrence has no
+-- item yet or the item is already resolved.
+CREATE FUNCTION {schema}.av_item_assign(p_item uuid, p_ref uuid, p_key text, p_occurrence integer,
+                                        p_assignee uuid, p_action text, p_actor text,
+                                        p_now timestamptz) RETURNS void
+    LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+DECLARE
+    v_i record;
+    v_seq integer;
+BEGIN
+    IF p_item IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT i.state, i.assignee_id, i.outcome_code, i.version INTO v_i
+      FROM {schema}.m05_followup_items AS i WHERE i.item_id = p_item FOR UPDATE;
+    IF NOT FOUND OR v_i.state = 'resolved' OR v_i.assignee_id IS NOT DISTINCT FROM p_assignee THEN
+        RETURN;
+    END IF;
+    UPDATE {schema}.m05_followup_items SET assignee_id = p_assignee, version = version + 1
+     WHERE item_id = p_item;
+    SELECT COALESCE(max(h.seq), 0) + 1 INTO v_seq FROM {schema}.m05_followup_history AS h
+     WHERE h.item_id = p_item;
+    INSERT INTO {schema}.m05_followup_history (history_id, item_id, seq, action, actor_id, before,
+        after, resolution_event_id, assertion_kind, created_at)
+    VALUES (pg_catalog.gen_random_uuid(), p_item, v_seq, p_action, (p_actor)::uuid,
+        pg_catalog.jsonb_build_object('state', v_i.state, 'assignee_id', v_i.assignee_id,
+                                      'outcome_code', v_i.outcome_code),
+        pg_catalog.jsonb_build_object('state', v_i.state, 'assignee_id', p_assignee,
+                                      'outcome_code', v_i.outcome_code),
+        NULL, NULL, p_now);
+    PERFORM {schema}.av_item_transition(p_item, p_ref, p_key, p_occurrence, v_i.version, v_i.state,
+                                        p_action, p_actor, p_now);
+END;
 $body$;
 -- The ranked action codes of one obligation key in the current assessment.
 CREATE FUNCTION {schema}.av_authorized_actions(p_ref uuid, p_key text) RETURNS jsonb
@@ -874,10 +973,8 @@ BEGIN
                'awaiting_reply', c.awaiting_reply, 'actor', c.actor,
                'idempotency_key', c.idempotency_key, 'created_at', {schema}.av_iso(c.created_at),
                'limitations', (SELECT t.body FROM {schema}.m05_av_staff_text AS t
-                                WHERE t.appointment_ref = p_ref AND t.obligation_key = p_key
-                                  AND t.kind = 'limitations'
-                                  AND t.idempotency_key = c.idempotency_key
-                                  AND t.actor = c.actor ORDER BY t.text_id DESC LIMIT 1))
+                                WHERE t.contact_id = c.contact_id AND t.kind = 'limitations'
+                                ORDER BY t.text_id DESC LIMIT 1))
                ORDER BY c.contact_id), '[]'::jsonb)
       INTO v_contacts
       FROM {schema}.m05_av_contacts AS c
@@ -1018,10 +1115,12 @@ END;
 $body$;
 -- The clock-free D1 instant text for `review` / `due` work fields.
 REVOKE ALL ON FUNCTION {schema}.av_staff_token(uuid, text, integer),
+    {schema}.av_item_assign(uuid, uuid, text, integer, uuid, text, text, timestamptz),
     {schema}.av_staff_can_confirm(uuid), {schema}.av_authorized_actions(uuid, text),
     {schema}.av_staff_labels(text[]), {schema}.av_staff_packet(uuid, text, integer),
     {schema}.av_staff_indicator(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION {schema}.av_staff_token(uuid, text, integer),
+    {schema}.av_item_assign(uuid, uuid, text, integer, uuid, text, text, timestamptz),
     {schema}.av_staff_can_confirm(uuid), {schema}.av_authorized_actions(uuid, text),
     {schema}.av_staff_labels(text[]), {schema}.av_staff_packet(uuid, text, integer),
     {schema}.av_staff_indicator(uuid) TO haloflow_m05_owner;
@@ -1167,7 +1266,6 @@ _APPLY_BODY: Final = _staff_gateway(
     IF v_w.state = 'closed' AND v_action <> 'correct_evidence' THEN
         RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'OCCURRENCE_CLOSED';
     END IF;
-    PERFORM {schema}.av_v5_path();
     SELECT * INTO v_a FROM {schema}.av_current_assessment(v_ref);
     v_ob := COALESCE({schema}.av_obligation(v_ref, v_key), pg_catalog.jsonb_build_object(
         'key', v_key, 'type', v_w.obligation_type, 'question_type', v_w.question_type,
@@ -1184,6 +1282,8 @@ _APPLY_BODY: Final = _staff_gateway(
         UPDATE {schema}.m05_av_work_state SET owner = v_actor, version = version + 1,
                updated_at = v_now
          WHERE appointment_ref = v_ref AND obligation_key = v_key AND occurrence = v_w.occurrence;
+        PERFORM {schema}.av_item_assign(v_w.item_id, v_ref, v_key, v_w.occurrence, v_actor_id,
+                                        'claim', v_actor, v_now);
     ELSIF v_action = 'reassign' THEN
         v_queue := v_body ->> 'queue';
         v_wreason := v_body ->> 'waiting_reason';
@@ -1191,7 +1291,10 @@ _APPLY_BODY: Final = _staff_gateway(
         IF v_queue IS NOT NULL AND v_queue !~ '^[a-z_]{1,16}$' THEN
             v_fields := v_fields || '"queue"'::jsonb;
         END IF;
-        IF v_owner IS NOT NULL AND v_owner !~ c_uuid THEN
+        -- the proposed owner must be active staff of the tenant with read and act (t022,
+        -- the membership lock); the shape alone proves nothing
+        IF v_owner IS NOT NULL AND (v_owner !~ c_uuid
+                                    OR NOT {schema}.m01_staff_assignable((v_owner)::uuid)) THEN
             v_fields := v_fields || '"owner"'::jsonb;
         END IF;
         IF v_wreason IS NOT NULL AND v_wreason NOT IN (__WAITING__) THEN
@@ -1220,6 +1323,10 @@ _APPLY_BODY: Final = _staff_gateway(
                                       ELSE review_woken_at END,
                version = version + 1, updated_at = v_now
          WHERE appointment_ref = v_ref AND obligation_key = v_key AND occurrence = v_w.occurrence;
+        IF v_owner IS NOT NULL AND v_owner IS DISTINCT FROM v_w.owner THEN
+            PERFORM {schema}.av_item_assign(v_w.item_id, v_ref, v_key, v_w.occurrence,
+                                            (v_owner)::uuid, 'reassign', v_actor, v_now);
+        END IF;
         PERFORM {schema}.av_mark_stale(v_ref);
     ELSIF v_action IN ('record_evidence', 'correct_evidence') THEN
         v_kind := v_body ->> 'kind';
@@ -1269,12 +1376,13 @@ _APPLY_BODY: Final = _staff_gateway(
             INSERT INTO {schema}.m05_av_contacts (appointment_ref, obligation_key, occurrence,
                 channel, claim_level, awaiting_reply, actor, idempotency_key, created_at)
             VALUES (v_ref, v_key, v_w.occurrence, v_channel, v_level, v_awaiting, v_actor, v_idem,
-                    v_now);
+                    v_now)
+            RETURNING contact_id INTO v_contact_id;
             IF v_limit IS NOT NULL THEN
                 INSERT INTO {schema}.m05_av_staff_text (appointment_ref, obligation_key,
-                    occurrence, kind, body, actor, idempotency_key, created_at)
+                    occurrence, kind, body, actor, idempotency_key, contact_id, created_at)
                 VALUES (v_ref, v_key, v_w.occurrence, 'limitations', v_limit, v_actor, v_idem,
-                        v_now);
+                        v_contact_id, v_now);
             END IF;
             v_state := CASE WHEN v_awaiting THEN 'waiting' ELSE 'open' END;
             UPDATE {schema}.m05_av_work_state
@@ -1303,13 +1411,35 @@ _APPLY_BODY: Final = _staff_gateway(
             IF {schema}.av_parse_instant(v_body ->> 'observed_at') IS NULL THEN
                 v_fields := v_fields || '"observed_at"'::jsonb;
             END IF;
-            -- OD-D3C2: a patient's report cannot confirm a clinical service category; a
-            -- supervisor's clinic confirmation can carry it (any other actor: FORBIDDEN)
-            IF v_dim = 'category' AND v_channel = 'patient_provided' THEN
+            -- R6 / OD-D3C2: a value that adds or confirms a clinical service (the category,
+            -- a procedure code) needs an EMR record or the explicit confirmation of an
+            -- authorised principal (verified standing with a supervisor or clinic_admin
+            -- role); a patient's report alone never confirms one. Any other actor who
+            -- claims the confirmation is FORBIDDEN.
+            IF v_dim IN ('category', 'procedure_code') AND v_channel <> 'emr_record' THEN
                 IF NOT v_confirmed THEN
                     v_fields := v_fields || '"channel"'::jsonb;
                 ELSIF NOT {schema}.av_staff_can_confirm(v_actor_id) THEN
                     RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'FORBIDDEN';
+                END IF;
+            END IF;
+            -- the clarification binds to exactly one unresolved service: the named one, or
+            -- the only candidate; several candidates without a name stay ambiguous
+            IF v_dim = 'category' THEN
+                v_svc_id := v_body ->> 'service_id';
+                SELECT count(*) INTO v_candidates
+                  FROM pg_catalog.jsonb_array_elements(COALESCE(v_material -> 'services',
+                                                                 '[]'::jsonb)) AS sv(value)
+                 WHERE COALESCE((sv.value ->> 'confirmed')::boolean, false) = false
+                   AND (v_svc_id IS NULL OR sv.value ->> 'service_id' = v_svc_id);
+                IF v_svc_id IS NULL AND v_candidates = 1 THEN
+                    SELECT sv.value ->> 'service_id' INTO v_svc_id
+                      FROM pg_catalog.jsonb_array_elements(COALESCE(v_material -> 'services',
+                                                                     '[]'::jsonb)) AS sv(value)
+                     WHERE COALESCE((sv.value ->> 'confirmed')::boolean, false) = false;
+                END IF;
+                IF v_svc_id IS NULL OR v_candidates <> 1 THEN
+                    v_fields := v_fields || '"service_id"'::jsonb;
                 END IF;
             END IF;
             IF v_dim = 'category' AND v_value IS NOT NULL AND NOT EXISTS (
@@ -1330,7 +1460,7 @@ _APPLY_BODY: Final = _staff_gateway(
             v_content := pg_catalog.jsonb_build_object(
                 'value', pg_catalog.jsonb_build_object('kind', 'clarification'),
                 'finding', 'clarified', 'dim', v_dim, 'clarification', v_value,
-                'service_id', v_body -> 'service_id',
+                'service_id', v_svc_id,
                 'scope', COALESCE(v_q -> 'scope', '{}'::jsonb),
                 'observed_at', v_body ->> 'observed_at', 'source_class', 'staff',
                 'environment', v_env,
@@ -1508,9 +1638,16 @@ _APPLY_BODY: Final = _staff_gateway(
              WHERE appointment_ref = v_ref AND obligation_key = v_x.obligation_key
                AND occurrence = v_x.occurrence;
             IF v_x.item_id IS NOT NULL THEN
+                SELECT i.version, i.state INTO v_item FROM {schema}.m05_followup_items AS i
+                 WHERE i.item_id = v_x.item_id;
                 UPDATE {schema}.m05_followup_items
                    SET state = 'resolved', version = version + 1, outcome_code = 'av_disposition'
                  WHERE item_id = v_x.item_id AND state <> 'resolved';
+                IF FOUND THEN
+                    PERFORM {schema}.av_item_transition(v_x.item_id, v_ref,
+                        (v_x.obligation_key)::text, v_x.occurrence, v_item.version, v_item.state,
+                        'disposition', v_actor, v_now);
+                END IF;
             END IF;
             v_covered := v_covered || pg_catalog.jsonb_build_object('obligation_key',
                 (v_x.obligation_key)::text, 'occurrence', v_x.occurrence);
@@ -1705,6 +1842,10 @@ _V4_LINK: Final = (
     "        IF NOT FOUND THEN\n"
     "            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'SOURCE_NOT_ELIGIBLE';\n"
     "        END IF;\n"
+    "        PERFORM {schema}.av_item_transition(v_item, w.appointment_ref,\n"
+    "            (w.obligation_key)::text, w.occurrence, NULL, NULL, 'created',\n"
+    "            'system:publisher', v_now4)\n"
+    "           FROM {schema}.m05_av_work_state AS w WHERE w.item_id = v_item;\n"
     "    END IF;\n"
     "    PERFORM {schema}.av_count('created');\n" + _CREATE_CREATED_RETURN_V4)
 
@@ -1721,8 +1862,7 @@ def _derive_create_v4(source: str) -> str:
                         "    v_existing record;\n"
                         "    v_now4 timestamptz := pg_catalog.clock_timestamp();\n"
                         "BEGIN\n    PERFORM {schema}.av_count('create_item_calls');\n"
-                        "    PERFORM {schema}.av_count('statements');\n"
-                        "    PERFORM {schema}.av_v5_path();\n")
+                        "    PERFORM {schema}.av_count('statements');\n")
     assert out.count(_CREATE_CREATED_RETURN_V4) == 1, "created return"
     return out.replace(_CREATE_CREATED_RETURN_V4, _V4_LINK)
 
@@ -1931,8 +2071,10 @@ $body$;
 T202_SQL: Final = r"""
 -- t202:step:v4_guard
 -- Every item, history and contact-entry write of an `av_*` item outside the D3c owner path
--- (the publisher's create, the projection, the staff gateways set `haloflow.av_v5`) is
--- refused V5_REQUIRED before it lands: the frozen v4 gateways need no body change.
+-- (the publisher's create, the projection, the staff apply - identified by the call stack of
+-- the write itself) is refused V5_REQUIRED before it lands: the frozen v4 gateways need no
+-- body change. A legacy write in a transaction that also ran an owner-path operation is
+-- still refused (the stack is per write).
 CREATE FUNCTION {schema}.av_v4_guard() RETURNS trigger
     LANGUAGE plpgsql SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
@@ -1940,8 +2082,19 @@ CREATE FUNCTION {schema}.av_v4_guard() RETURNS trigger
 DECLARE
     v_kind text;
     v_item uuid;
+    v_stack text;
 BEGIN
-    IF pg_catalog.current_setting('haloflow.av_v5', true) = 'on' THEN
+    -- the owner path is established by the PL/pgSQL call stack of THIS write (a trusted,
+    -- operation-scoped fact: callers cannot set it, and it ends with the operation), never
+    -- by a session or transaction setting
+    GET DIAGNOSTICS v_stack = PG_CONTEXT;
+    -- the tenant schema's own functions only (a visible function prints unqualified; one
+    -- in another schema, pg_temp included, prints qualified and does not match)
+    IF v_stack ~ ('(^|\n)PL/pgSQL function ({schema}[.])?(m05_av_publish_v2[(]jsonb[)]'
+                  '|m05_create_item_v4[(]jsonb[)]|m05_av_staff_apply[(]jsonb[)]'
+                  '|av_project_work[(]uuid,timestamptz[)]'
+                  '|av_item_assign[(]uuid,uuid,text,integer,uuid,text,text,timestamptz[)])'
+                  ' line ') THEN
         RETURN NEW;
     END IF;
     IF TG_TABLE_NAME = 'm05_followup_items' THEN

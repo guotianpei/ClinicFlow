@@ -133,6 +133,7 @@ W_AV: Final = sa.W_TIMER
 ST1: Final = "00000000-0000-4000-8000-0000000d3c01"
 ST2: Final = "00000000-0000-4000-8000-0000000d3c02"
 ST3: Final = "00000000-0000-4000-8000-0000000d3c03"     # supervisor: m05.clinic_confirm
+ST4: Final = "00000000-0000-4000-8000-0000000d3c06"     # clinic_admin: m05.clinic_confirm
 XT: Final = "00000000-0000-4000-8000-0000000a00ff"      # not staff of the tenant
 MEMBER_ID: Final = "MEM-0001"
 REFUSALS: Final = ("FORBIDDEN", "CONFLICT", "MALFORMED", "NOT_OPEN", "ACTION_NOT_AUTHORIZED",
@@ -351,12 +352,13 @@ def seed_staff(install: Any) -> None:
     XT is deliberately not seeded (K05, P04c)."""
     from psycopg import sql
 
-    for actor in (ST1, ST2, ST3):
+    for actor in (ST1, ST2, ST3, ST4):
         st.seed_staff(install, actor, name=f"D3c staff {actor[-2:]}")
-    st.admin_rows(install, sql.SQL(
-        "INSERT INTO {}.m01_staff_roles (staff_id, role, granted_by, granted_at)"
-        " VALUES (%s, 'supervisor', 'fixture', clock_timestamp()) ON CONFLICT DO NOTHING"
-    ).format(sql.Identifier(install.schema)), (ST3,))
+    for actor, role in ((ST3, "supervisor"), (ST4, "clinic_admin")):   # green v2: both roles
+        st.admin_rows(install, sql.SQL(
+            "INSERT INTO {}.m01_staff_roles (staff_id, role, granted_by, granted_at)"
+            " VALUES (%s, %s, 'fixture', clock_timestamp()) ON CONFLICT DO NOTHING"
+        ).format(sql.Identifier(install.schema)), (actor, role))
 
 
 # --- the D3c fixture policy (clinic obligation rules; D1 rules unchanged) -------------------------
@@ -580,6 +582,34 @@ def dispositions(install: Any, ref: str) -> list[tuple[Any, ...]]:
 def staff_text(install: Any, ref: str) -> list[tuple[Any, ...]]:
     return d.q(install, "SELECT obligation_key, occurrence, kind, body FROM {s}.m05_av_staff_text"
                " WHERE appointment_ref = %s ORDER BY text_id", (ref,))
+
+
+def staff_text_bindings(install: Any, ref: str) -> list[tuple[Any, ...]]:
+    """(occurrence, body, contact occurrence, contact idempotency_key) per limitation text."""
+    return d.q(install, "SELECT t.occurrence, t.body, c.occurrence, c.idempotency_key FROM"
+               " {s}.m05_av_staff_text t LEFT JOIN {s}.m05_av_contacts c ON c.contact_id ="
+               " t.contact_id WHERE t.appointment_ref = %s AND t.kind = 'limitations'"
+               " ORDER BY t.text_id", (ref,))
+
+
+def item_row(install: Any, item_id: str) -> tuple[Any, ...]:
+    (row,) = d.q(install, "SELECT state, assignee_id::text, outcome_code, version FROM"
+                 " {s}.m05_followup_items WHERE item_id = %s", (item_id,))
+    return row
+
+
+def item_history(install: Any, item_id: str) -> list[tuple[Any, ...]]:
+    return d.q(install, "SELECT seq, action, actor_id::text, before::text, after::text FROM"
+               " {s}.m05_followup_history WHERE item_id = %s ORDER BY seq", (item_id,))
+
+
+def item_transitions(install: Any, item_id: str) -> list[dict[str, Any]]:
+    cols = ("occurrence", "from_version", "to_version", "from_state", "to_state", "assignee_id",
+            "outcome_code", "basis", "attributed_to")
+    rows = d.q(install, "SELECT " + ", ".join(cols) + " FROM {s}.m05_av_item_transitions WHERE"
+               " item_id = %s ORDER BY transition_id", (item_id,))
+    return [dict(zip(cols, (str(v) if isinstance(v, uuid.UUID) else v for v in r), strict=True))
+            for r in rows]
 
 
 def staff_evidence(install: Any, ref: str) -> list[dict[str, Any]]:

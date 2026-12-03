@@ -2035,3 +2035,237 @@ def test_d3c_g05g_doc_kind_preserved_and_not_creatable_through_the_gateway(
     assert "eligibility_doc_check" in definition and "av_verification" in definition
     assert c.code_of(lambda: c.create_item(inst, str(uuid.uuid4()), "eligibility_doc_check")
                      ) == "COMMAND_MALFORMED"
+
+
+# ==================================================================================================
+# R - green v2 corrections (Codex green v1 review 2026-12-03: four findings)
+# ==================================================================================================
+
+
+def two_service_fixture(install: Any) -> tuple[Any, str, str]:
+    """Two unconfirmed services (S1, S2): the category clarification is ambiguous until a
+    service is named."""
+    inst, ref, _p, _rev = setup(install, services=[{**S1, "confirmed": False},
+                                                   {**S2, "confirmed": False}], settle_b=False)
+    published(inst, ref)
+    pass_(inst, ref)
+    rows = [o for o in b3.obligations(inst, ref) if o.get("type") == "clarification"
+            and o.get("state") != "closed"]
+    assert len(rows) == 1, b3.obligations(inst, ref)
+    return inst, ref, str(rows[0]["key"])
+
+
+def clarification(value: str = "consult", channel: str = "emr_record", **extra: Any
+                  ) -> dict[str, Any]:
+    return {"kind": "clarification_answer", "dim": "category", "value": value,
+            "channel": channel, "observed_at": at(-1), **extra}
+
+
+def test_d3c_r01_category_needs_emr_or_authorized_clinic_confirmation(
+        install: c.D3CInstall) -> None:
+    """Finding 1 (R6): a category from any non-EMR channel without an authorised clinic
+    confirmation is refused; a claimed confirmation by an unauthorised actor is FORBIDDEN;
+    the supervisor and the clinic_admin roles both carry it (verified standing)."""
+    inst, ref, k = ambiguous_fixture(install)
+    before = (c.staff_evidence(inst, ref), ws(inst, ref, k))
+    for channel in ("payer_phone", "payer_portal", "payer_fax", "patient_provided"):
+        got = apply_(inst, ref, k, "record_evidence", clarification(channel=channel))
+        assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"]), channel
+    got = apply_(inst, ref, k, "record_evidence", clarification(channel="other",
+                                                                limitations="rep said consult"))
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"])
+    for actor in (c.ST1, c.ST2):                                   # read+act, no role
+        assert c.code_of(lambda a=actor: apply_(inst, ref, k, "record_evidence", clarification(
+            channel="payer_phone", clinic_confirmed=True), a)) == "FORBIDDEN"
+    assert (c.staff_evidence(inst, ref), ws(inst, ref, k)) == before     # nothing written
+    assert c.audit_count(inst, ref, "staff_refused") == 5
+    # clinic_admin confirms (ST4); the supervisor path (ST3) is W18's
+    got = apply_(inst, ref, k, "record_evidence", clarification(channel="payer_phone",
+                                                                clinic_confirmed=True), c.ST4)
+    assert got["outcome"] == "ok", got
+    (row,) = c.staff_evidence(inst, ref)
+    assert (row["content"]["clinic_confirmed_by"], row["content"]["service_id"]) == (c.ST4, "S1")
+    pass_(inst, ref)
+    assert ws(inst, ref, k)["closed_basis"] == "completed"
+    assert b3.keys_by_type(inst, ref).get("B")
+
+
+def test_d3c_r02_clarification_binds_to_one_service_and_keeps_ambiguity(
+        install: c.D3CInstall) -> None:
+    """Finding 1 (R6): two unresolved services - no service named is ambiguous (refused,
+    nothing confirmed); the named service alone is confirmed; the other stays unresolved."""
+    inst, ref, k = two_service_fixture(install)
+    got = apply_(inst, ref, k, "record_evidence", clarification())
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["service_id"])
+    got = apply_(inst, ref, k, "record_evidence", clarification(service_id="S9"))
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["service_id"])
+    assert c.staff_evidence(inst, ref) == []
+    got = apply_(inst, ref, k, "record_evidence", clarification(service_id="S2"))
+    assert got["outcome"] == "ok", got
+    (ctx,) = d.q(inst, "SELECT {s}.av_current_context(%s) -> 'services'", (ref,))[0]
+    assert {s_["service_id"]: s_.get("confirmed") for s_ in ctx} == {"S1": False, "S2": True}
+    pass_(inst, ref)
+    keys = b3.keys_by_type(inst, ref)
+    assert [b3.key_of(inst, ref, "B", "S2")] == keys.get("B")        # S2 only
+    assert ws(inst, ref, k)["closed_basis"] == "completed"
+    # a second clarification for S1 on the same key is a further observation, EMR-sourced
+    k2 = [o for o in b3.obligations(inst, ref) if o.get("type") == "clarification"
+          and o.get("state") != "closed"]
+    assert k2 == []                                                # applicability resolved by S2
+
+
+def test_d3c_r03_limitations_text_bound_to_its_contact_across_occurrences(
+        install: c.D3CInstall) -> None:
+    """Finding 3 (P04): the same actor and idempotency key on a reopened occurrence carries a
+    different limitation; each occurrence's packet shows its own text and the historical
+    row stays bound to its contact."""
+    inst, ref, _p, _rev = setup(install)
+    pass_(inst, ref)
+    k = obligation_key(inst, ref, "N")
+    text_a, text_b = "limits A: portal down", "limits B: fax queue"
+    assert apply_(inst, ref, k, "record_evidence", contact("other", limitations=text_a), c.ST1,
+                  "rx")["outcome"] == "ok"
+    assert apply_(inst, ref, k, "record_evidence",
+                  answer("participating", provider=PROVIDER))["outcome"] == "ok"
+    pass_(inst, ref)
+    assert ws(inst, ref, k, 1)["state"] == "closed"
+    (first,) = c.staff_evidence(inst, ref)
+    tok = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["token"]
+    assert c.staff_apply(inst, ref, k, "correct_evidence", tok, {
+        **answer("not_participating", provider=PROVIDER),
+        "supersedes": {"seq": first["seq"], "source_version": 1}}, c.ST1)["outcome"] == "ok"
+    pass_(inst, ref)
+    assert ws(inst, ref, k, 2)["state"] == "open"
+    assert apply_(inst, ref, k, "record_evidence", contact("other", limitations=text_b), c.ST1,
+                  "rx")["outcome"] == "ok"                           # same actor, same key
+    p2 = c.packet(inst, ref, k)
+    assert (p2["occurrence"], [x["limitations"] for x in p2["contacts"]]) == (2, [text_b])
+    p1 = c.staff_prepare(inst, ref, k, "correct_evidence", c.ST1, occurrence=1)["packet"]
+    assert (p1["occurrence"], [x["limitations"] for x in p1["contacts"]]) == (1, [text_a])
+    assert c.staff_text_bindings(inst, ref) == [(1, text_a, 1, "rx"), (2, text_b, 2, "rx")]
+
+
+def test_d3c_r04_ownership_agrees_between_work_and_item_with_history(
+        install: c.D3CInstall) -> None:
+    """Finding 4: claim and reassignment move the linked item with a staff-attributed history
+    row; a proposed owner without standing is refused with no change; the projection's
+    closure leaves system-attributed transition evidence keyed to item, occurrence, version
+    and outcome."""
+    inst, ref, _p, _rev = setup(install)
+    pass_(inst, ref)
+    k = obligation_key(inst, ref, "N")
+    (item,) = c.av_items(inst, ref)
+    item_id = item[0]
+    assert c.item_row(inst, item_id) == ("open", None, None, 1)
+    assert [t["basis"] for t in c.item_transitions(inst, item_id)] == ["created"]
+    assert apply_(inst, ref, k, "claim", {})["outcome"] == "ok"
+    assert ws(inst, ref, k)["owner"] == c.ST1
+    assert c.item_row(inst, item_id) == ("open", c.ST1, None, 2)
+    assert [(h[1], h[2]) for h in c.item_history(inst, item_id)] == [("created", c.W_AV),
+                                                                     ("claim", c.ST1)]
+    # an owner without standing (not staff; staff without act): refused, nothing moves
+    import staff_support as st
+    reader = "00000000-0000-4000-8000-0000000d3c07"
+    st.seed_staff(inst, reader, access=("read",))
+    for owner in (c.XT, reader, "not-a-uuid"):
+        got = apply_(inst, ref, k, "reassign", {"queue": "verification", "owner": owner})
+        assert (got["outcome"], got["fields"]) == ("MALFORMED", ["owner"]), owner
+    assert (ws(inst, ref, k)["owner"], c.item_row(inst, item_id)[1]) == (c.ST1, c.ST1)
+    got = apply_(inst, ref, k, "reassign", {"queue": "verification", "owner": c.ST2}, c.ST3)
+    assert got["outcome"] == "ok", got
+    assert (ws(inst, ref, k)["owner"], c.item_row(inst, item_id)) == (c.ST2,
+                                                                      ("open", c.ST2, None, 3))
+    assert [(h[1], h[2]) for h in c.item_history(inst, item_id)][-1] == ("reassign", c.ST3)
+    # closure by the projection: resolved with the av outcome, a system transition record
+    assert apply_(inst, ref, k, "record_evidence",
+                  answer("participating", provider=PROVIDER), c.ST2)["outcome"] == "ok"
+    pass_(inst, ref)
+    assert c.item_row(inst, item_id) == ("resolved", c.ST2, "av_completed", 4)
+    trail = c.item_transitions(inst, item_id)
+    assert [(t["basis"], t["attributed_to"]) for t in trail] == [
+        ("created", "system:publisher"), ("claim", c.ST1), ("reassign", c.ST3),
+        ("completed", "system:projection")]
+    last = trail[-1]
+    assert (last["occurrence"], last["from_version"], last["to_version"], last["from_state"],
+            last["to_state"], last["outcome_code"], last["assignee_id"]) == (
+        1, 3, 4, "open", "resolved", "av_completed", c.ST2)
+    assert [h[1] for h in c.item_history(inst, item_id)] == ["created", "claim", "reassign"]
+    # a disposition closure is attributed to the deciding staff member
+    inst2, ref2, kd, km = inst, *negative_m_fixture_on(inst)
+    sid = ws(inst2, ref2, kd)["source_event_id"]
+    (ditem,) = [i for i in c.av_items(inst2, ref2) if i[1] == sid]
+    remaining = {q["key"]: "accepted_unresolved"              # every open question (W10)
+                 for q in d.gw(inst2, "m05_av_questions", appointment_ref=ref2)["questions"]}
+    assert km in remaining
+    assert apply_(inst2, ref2, kd, "disposition", {"type": "reschedule", "reason": "x",
+                                                   "remaining": remaining},
+                  c.ST1)["outcome"] == "ok"
+    assert c.item_row(inst2, ditem[0])[:3] == ("resolved", None, "av_disposition")
+    assert [(t["basis"], t["attributed_to"]) for t in c.item_transitions(inst2, ditem[0])] == [
+        ("created", "system:publisher"), ("disposition", c.ST1)]
+
+
+def negative_m_fixture_on(inst: Any) -> tuple[str, str, str]:
+    """A second appointment on an existing tenant with a negative M (disposition open)."""
+    ref, _pt, _r = d.appointment(inst, days=5, member_id=c.MEMBER_ID)
+    assert d.outcome(d.services_put(inst, ref, 1, [S1])) == "applied"
+    d.sync(inst, ref)
+    published(inst, ref)
+    payer = inst.payer
+    payer.script[(M_OP, payer._per_op.get(M_OP, 0) + 1)] = "negative"  # noqa: SLF001
+    assert run(inst, payer, ref, b3.key_of(inst, ref, "M"), d.W2) == "settled"
+    published(inst, ref)
+    pass_(inst, ref)
+    disp = [o for o in b3.obligations(inst, ref) if o.get("type") == "disposition"
+            and o.get("state") != "closed"]
+    assert len(disp) == 1, b3.obligations(inst, ref)
+    return ref, str(disp[0]["key"]), b3.key_of(inst, ref, "M")
+
+
+def test_d3c_r05_legacy_boundary_is_per_write_not_per_transaction(
+        install: c.D3CInstall) -> None:
+    """Finding 2: the V5 boundary is decided by the call stack of each write. In ONE
+    transaction a D3c owner operation (staff claim) followed by a legacy v4 write on the same
+    av item is still V5_REQUIRED; a legacy prepare on an av item writes nothing; the same
+    legacy calls on an eligibility item keep the E3b behaviour."""
+    import sa_support as sa
+    inst, ref, _p, _rev = setup(install)
+    pass_(inst, ref)
+    k = obligation_key(inst, ref, "N")
+    (item,) = c.av_items(inst, ref)
+    tok = c.staff_prepare(inst, ref, k, "claim")["token"]
+    before = (c.item_row(inst, item[0]), c.item_history(inst, item[0]))
+    with sa.runtime_conn(inst) as conn:
+        conn.execute("BEGIN")
+        got = sa.call_in(conn, inst, "m05_av_staff_apply", c.actor_cmd(
+            c.ST1, appointment_ref=ref, obligation_key=k, action="claim", token=tok, body={},
+            idempotency_key="r05"))
+        assert got["outcome"] == "ok"
+        # the item is now assigned to ST1: v4 `start_progress` by ST1 passes v4's own
+        # preconditions and reaches its first write - refused there, per write
+        code = c.code_of(lambda: sa.call_in(conn, inst, "m05_apply_action_v4", {
+            "schema_version": 1, "item_id": item[0], "client_action_id": str(uuid.uuid4()),
+            "expected_version": 2, "action": {"type": "start_progress"},
+            "permissions": {"read": True, "act": True, "supervise": False},
+            "attribution": sa.attribution(c.ST1, kind="actor")}))
+        assert code == "V5_REQUIRED"
+        conn.execute("ROLLBACK")
+    assert (c.item_row(inst, item[0]), c.item_history(inst, item[0])) == before
+    # a legacy prepare on an av item: no write, so nothing to refuse; it reports the
+    # legacy decision ('NEW' here) and leaves no row (the investigation note explains)
+    counts = c.table_counts(inst, ("m05_followup_items", "m05_followup_history",
+                                   "m05_followup_actions"))
+    got = sa.call(inst, "m05_prepare_action_v4", {
+        "schema_version": 1, "item_id": item[0], "client_action_id": str(uuid.uuid4()),
+        "expected_version": 1, "action": {"type": "claim"},
+        "permissions": {"read": True, "act": True, "supervise": False},
+        "attribution": sa.attribution(c.ST1, kind="actor")})
+    assert isinstance(got.get("decision"), str), got
+    assert c.table_counts(inst, ("m05_followup_items", "m05_followup_history",
+                                 "m05_followup_actions")) == counts
+    # the E3b control on an eligibility item: claim through v4 proceeds (not V5_REQUIRED)
+    import el3a_support as e3
+    cref, _ = e3.manual(inst, datetime.now(UTC) + timedelta(days=2))
+    e3.drain(inst)
+    (case,) = e3.cases(inst, cref)
+    assert v4_code(inst, str(case["item_id"]), "claim") != "V5_REQUIRED"
