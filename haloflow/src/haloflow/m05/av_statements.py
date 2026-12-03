@@ -71,3 +71,10 @@ D3C_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
     STAFF_KEYS["indicator"]: (StatementMode.READ, STAFF_CAPABILITY,
                               "SELECT m05_av_indicator(%(command)s)"),
 })
+# OD-D3C1-4: the E3b staff action keys (capability = key) re-bound to the D3c-aware v5 gateways.
+D3C_REBOUND: Final[StatementDefinitions] = MappingProxyType({
+    "m05.followup.prepare": (StatementMode.WRITE, "m05.followup.prepare",
+                             "SELECT m05_prepare_action_v5(%(command)s)"),
+    "m05.followup.apply": (StatementMode.WRITE, "m05.followup.apply",
+                           "SELECT m05_apply_action_v5(%(command)s)"),
+})

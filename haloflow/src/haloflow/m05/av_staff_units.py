@@ -43,8 +43,10 @@ import uuid
 from types import MappingProxyType
 from typing import Final
 
+from haloflow.m01.provisioning.installed_state import AclAmendment
 from haloflow.m01.provisioning.roles import RUNTIME_ROLE
-from haloflow.m01.provisioning.units import UnitDefinition, UnitDefinitions
+from haloflow.m01.provisioning.units import ACL_CLOSURE_KIND, UnitDefinition, UnitDefinitions
+from haloflow.m02.roles import M05_OWNER_ROLE
 from haloflow.m05.av_units import (
     _HAS_CONTEXT,
     _INSTANT_RE,
@@ -56,6 +58,7 @@ from haloflow.m05.av_units import (
 )
 from haloflow.m05.eligibility_case_units import _CREATE_V3_BODY
 from haloflow.m05.eligibility_doc_units import _ALL_KINDS_SQL as _E5_KINDS_SQL
+from haloflow.m05.eligibility_staff_units import APPLY_V4_ID, PREPARE_V4_ID
 from haloflow.m05.eligibility_units import _MALFORMED, _in
 from haloflow.m05.eligibility_worker_units import _int_field, _out, _uuid_field
 from haloflow.m05.intake_units import _ATTRIBUTION, _DECLARE_COMMON, _TENANT, _contract
@@ -63,7 +66,7 @@ from haloflow.m05.reminder_units import _definition, _profile
 from haloflow.m05.writeback_units import _replace_once
 
 MIGRATION_ID: Final = "t192_m05_av_staff"
-D3C_TARGET: Final = 205
+D3C_TARGET: Final = 208
 BASELINE_TARGET: Final = 191
 
 AV_KINDS: Final = ("av_verification", "av_clarification", "av_disposition", "av_handoff_auth")
@@ -1423,20 +1426,25 @@ _APPLY_BODY: Final = _staff_gateway(
                     RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'FORBIDDEN';
                 END IF;
             END IF;
-            -- the clarification binds to exactly one unresolved service: the named one, or
-            -- the only candidate; several candidates without a name stay ambiguous
-            IF v_dim = 'category' THEN
+            -- a service-specific clarification binds to exactly one service: the named
+            -- one, or the only candidate - the UNRESOLVED services for a category, every
+            -- service for a procedure code; several candidates without a name stay
+            -- ambiguous. Appointment-wide dims (site, provider) carry no service binding.
+            v_svc_id := NULL;
+            IF v_dim IN ('category', 'procedure_code') THEN
                 v_svc_id := v_body ->> 'service_id';
                 SELECT count(*) INTO v_candidates
                   FROM pg_catalog.jsonb_array_elements(COALESCE(v_material -> 'services',
                                                                  '[]'::jsonb)) AS sv(value)
-                 WHERE COALESCE((sv.value ->> 'confirmed')::boolean, false) = false
+                 WHERE (v_dim = 'procedure_code'
+                        OR COALESCE((sv.value ->> 'confirmed')::boolean, false) = false)
                    AND (v_svc_id IS NULL OR sv.value ->> 'service_id' = v_svc_id);
                 IF v_svc_id IS NULL AND v_candidates = 1 THEN
                     SELECT sv.value ->> 'service_id' INTO v_svc_id
                       FROM pg_catalog.jsonb_array_elements(COALESCE(v_material -> 'services',
                                                                      '[]'::jsonb)) AS sv(value)
-                     WHERE COALESCE((sv.value ->> 'confirmed')::boolean, false) = false;
+                     WHERE v_dim = 'procedure_code'
+                        OR COALESCE((sv.value ->> 'confirmed')::boolean, false) = false;
                 END IF;
                 IF v_svc_id IS NULL OR v_candidates <> 1 THEN
                     v_fields := v_fields || '"service_id"'::jsonb;
@@ -2410,6 +2418,67 @@ REVOKE ALL ON FUNCTION {schema}.m05_av_test_counter(text), {schema}.m05_av_test_
     {schema}.m05_av_test_hold_publication(jsonb) FROM PUBLIC;
 """.replace("__AV_KINDS__", _AV_KINDS_SQL)
 
+# --- t206 / t207 the D3c-aware staff-action gateways; t208 the closure (OD-D3C1-4) ------------
+# The frozen t203 forbids advertising or applying v4 actions on a staff-verification item.
+# The v4 bodies are installed-state verified and stay; the staff action keys re-bind to v5:
+# the actor is authenticated first (an unauthenticated or malformed command learns nothing
+# and is handed to v4 for its own refusal), then the item's kind is read without a lock - an
+# `av_*` item is refused V5_REQUIRED before any item-specific result - and every other item
+# is delegated to the unchanged v4 body. t208 removes the runtime role's EXECUTE from t123 /
+# t124 (the L-1W W3b closure mechanism, precedent t125 / t153), so the direct call path ends.
+
+
+def _v5_body(delegate: str, refusal: str) -> str:
+    return (r"""
+DECLARE
+    c_uuid constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+    v_setting text;
+    v_attr jsonb;
+    v_kind text;
+BEGIN
+    v_setting := pg_catalog.current_setting('app.tenant_id', true);
+    IF v_setting IS NULL OR v_setting = ''
+       OR v_setting OPERATOR(pg_catalog.!~) '^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$' THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'tenant context invalid';
+    END IF;
+    IF pg_catalog.jsonb_typeof(p_command) = 'object' THEN
+        v_attr := p_command OPERATOR(pg_catalog.->) 'attribution';
+        -- authenticate the actor BEFORE any item-specific result: an actor principal who is
+        -- active with read and act (t022); anything else is v4's own refusal
+        IF pg_catalog.jsonb_typeof(v_attr) = 'object'
+           AND (v_attr OPERATOR(pg_catalog.->>) 'principal_kind') = 'actor'
+           AND (v_attr OPERATOR(pg_catalog.->>) 'principal_id') OPERATOR(pg_catalog.~) c_uuid
+           AND pg_catalog.jsonb_typeof(p_command OPERATOR(pg_catalog.->) 'item_id') = 'string'
+           AND (p_command OPERATOR(pg_catalog.->>) 'item_id') OPERATOR(pg_catalog.~) c_uuid
+           AND {schema}.m01_staff_assignable((v_attr OPERATOR(pg_catalog.->>) 'principal_id')::uuid)
+        THEN
+            SELECT i.item_kind INTO v_kind FROM {schema}.m05_followup_items AS i
+             WHERE i.item_id = (p_command OPERATOR(pg_catalog.->>) 'item_id')::uuid;
+            IF v_kind IN (__AV_KINDS__) THEN
+                """ + refusal + r"""
+            END IF;
+        END IF;
+    END IF;
+    RETURN {schema}.""" + delegate + r"""(p_command);
+END;
+""").replace("__AV_KINDS__", _AV_KINDS_SQL)
+
+
+_PREPARE_V5_BODY: Final = _v5_body(
+    "m05_prepare_action_v4",
+    "RETURN pg_catalog.jsonb_build_object('schema_version', 1, 'decision', 'REFUSED',\n"
+    "                                     'code', 'V5_REQUIRED');")
+_APPLY_V5_BODY: Final = _v5_body(
+    "m05_apply_action_v4",
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'V5_REQUIRED';")
+PREPARE_V5_ID: Final = "t206_m05_prepare_action_v5"
+APPLY_V5_ID: Final = "t207_m05_apply_action_v5"
+CLOSURE_ID: Final = "t208_m05_av_revoke_v4_staff"
+D3C_ACL_AMENDMENTS: Final[tuple[AclAmendment, ...]] = tuple(
+    AclAmendment(target_unit=unit, activated_by=CLOSURE_ID,
+                 removes=((RUNTIME_ROLE, "EXECUTE", M05_OWNER_ROLE, False),))
+    for unit in (PREPARE_V4_ID, APPLY_V4_ID))
+
 # --- registration -----------------------------------------------------------------------------
 
 GATEWAYS: Final = (
@@ -2420,6 +2489,8 @@ GATEWAYS: Final = (
     ("t197_m05_av_packet", "m05_av_packet", _PACKET_BODY),
     ("t198_m05_av_indicator", "m05_av_indicator", _INDICATOR_BODY),
     ("t205_m05_av_review_tick", "m05_av_review_tick", _REVIEW_TICK),
+    (PREPARE_V5_ID, "m05_prepare_action_v5", _PREPARE_V5_BODY),
+    (APPLY_V5_ID, "m05_apply_action_v5", _APPLY_V5_BODY),
 )
 SQL_UNITS: Final = (
     (MIGRATION_ID, T192_SQL),
@@ -2436,13 +2507,15 @@ for _mid, _sql in SQL_UNITS:
 _ALL: Final[dict[str, str | UnitDefinition]] = {
     **dict(SQL_UNITS),
     **{mid: _definition(name, "volatile", body, RUNTIME_ROLE) for mid, name, body in GATEWAYS},
+    CLOSURE_ID: UnitDefinition(template="", kind=ACL_CLOSURE_KIND, execution_role=M05_OWNER_ROLE),
 }
 D3C_TENANT_MIGRATIONS: Final[UnitDefinitions] = MappingProxyType(dict(sorted(_ALL.items())))
 D3C_INSTALLED_STATE_PROFILES: Final = MappingProxyType({
     mid: _profile(name, "volatile", RUNTIME_ROLE) for mid, name, _body in GATEWAYS})
 assert len(D3C_TENANT_MIGRATIONS) == D3C_TARGET - BASELINE_TARGET
 
-__all__ = ["ACTIONS", "AV_KINDS", "AV_OUTCOMES", "CHANNELS", "D3C_INSTALLED_STATE_PROFILES",
+__all__ = ["ACTIONS", "AV_KINDS", "AV_OUTCOMES", "CHANNELS", "D3C_ACL_AMENDMENTS",
+           "D3C_INSTALLED_STATE_PROFILES",
            "D3C_REPLACED", "D3C_TARGET", "D3C_TENANT_MIGRATIONS", "D3C_TEST_PROFILE_SQL",
            "DISPOSITION_TYPES", "EVENT_OPENED", "EVENT_STAFF_ACTION", "OPENED_METADATA_KEYS",
            "PUBLISH_CAPABILITIES", "STAFF_ACTION_METADATA_KEYS", "T192_SQL"]

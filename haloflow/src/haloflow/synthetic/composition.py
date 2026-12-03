@@ -36,7 +36,7 @@ from haloflow.composition import (
     APPROVED_TENANT_MIGRATIONS,
 )
 from haloflow.m01.provisioning.units import UnitDefinitions, build_tenant_migration_registry
-from haloflow.m01.statements import build_statement_catalog
+from haloflow.m01.statements import StatementDefinitions, build_statement_catalog
 from haloflow.m05.activation_units import SC_INSTALLED_STATE_PROFILES, SC_TENANT_MIGRATIONS
 from haloflow.m05.due_statements import SB_PROTECTED, SB_STATEMENTS
 from haloflow.m05.due_units import SB_INSTALLED_STATE_PROFILES, SB_TENANT_MIGRATIONS
@@ -256,7 +256,7 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         raise ValueError("appointment verification D3c composes on D3b and eligibility E5")
     # FX1/FX2 add no statement key: their gateways are reached by test rows and, from FX3, by
     # the fax services (FX3's five keys, below).
-    extra = (B5_STATEMENTS,) if include_b5 else ()
+    extra: tuple[StatementDefinitions, ...] = (B5_STATEMENTS,) if include_b5 else ()
     rebound = SI_REBOUND
     if include_el1:
         rebound = MappingProxyType({k: v for k, v in SI_REBOUND.items() if k not in EL1_REBOUND})
@@ -306,9 +306,11 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
 
         extra = (*extra, D3B_STATEMENTS)
     if include_d3c:                       # D3c-1: staff resolution (synthetic only)
-        from haloflow.m05.av_statements import D3C_STATEMENTS
+        from haloflow.m05.av_statements import D3C_REBOUND, D3C_STATEMENTS
 
-        extra = (*extra, D3C_STATEMENTS)
+        # OD-D3C1-4: the staff action keys re-bind to the D3c-aware v5 gateways (as E3b
+        # re-bound them to v4); the E3b bindings give way
+        extra = (*(e for e in extra if e is not EL3B_STATEMENTS), D3C_REBOUND, D3C_STATEMENTS)
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
                                    activation_protected=_protected())
 
@@ -438,12 +440,14 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
             fx1_profiles.update(D3B3_INSTALLED_STATE_PROFILES)
     if include_d3c:  # D3c-1: t192..t205 (staff resolution; target 205)
         from haloflow.m05.av_staff_units import (
+            D3C_ACL_AMENDMENTS,
             D3C_INSTALLED_STATE_PROFILES,
             D3C_TENANT_MIGRATIONS,
         )
 
         fx1_units = (*fx1_units, D3C_TENANT_MIGRATIONS)
         fx1_profiles.update(D3C_INSTALLED_STATE_PROFILES)
+        fx5_amendments = (*fx5_amendments, *D3C_ACL_AMENDMENTS)   # t208 closes t123 / t124
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()

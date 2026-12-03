@@ -100,7 +100,7 @@ import sa_support as sa
 import staff_support as st
 from psycopg.types.json import Jsonb
 
-D3C_TARGET: Final = 205
+D3C_TARGET: Final = 208
 BASELINE_TARGET: Final = 191
 AV_KINDS: Final = ("av_verification", "av_clarification", "av_disposition", "av_handoff_auth")
 AV_OUTCOMES: Final = ("av_completed", "av_disposition", "av_ceased")
@@ -116,7 +116,11 @@ EVENT_OPENED: Final = "m05_av_obligation_opened"
 EVENT_STAFF_ACTION: Final = "m05_av_staff_action"
 NEW_GATEWAYS: Final = ("m05_av_publish_v2", "m05_create_item_v4", "m05_av_staff_prepare",
                        "m05_av_staff_apply", "m05_av_packet", "m05_av_indicator",
-                       "m05_av_review_tick")
+                       "m05_av_review_tick",
+                       # OD-D3C1-4 (green v3): the D3c-aware staff action gateways
+                       "m05_prepare_action_v5", "m05_apply_action_v5")
+# OD-D3C1-4: t208 removes the runtime role's EXECUTE from the superseded v4 staff gateways
+CLOSED_GATEWAYS: Final = ("m05_prepare_action_v4", "m05_apply_action_v4")
 # `av_canon(jsonb)` and `av_mark_stale` already exist on main (D3a); D3c-1 reuses
 # `av_mark_stale` and names its tuple encoder `av_obligation_canon`.
 HELPERS: Final = ("av_project_work", "av_scope_verdict", "av_scope_on_refusal", "av_uuid_det",
@@ -641,10 +645,12 @@ def table_counts(install: Any, tables: tuple[str, ...]) -> dict[str, int]:
 
 
 def execute_set(install: Any) -> set[tuple[str, str]]:
-    """(proname, identity args) of every av/create-item function with runtime EXECUTE."""
+    """(proname, identity args) of every av / create-item / staff-action function with
+    runtime EXECUTE (the staff-action family added for OD-D3C1-4's t208 closure)."""
     rows = d.q(install, "SELECT p.proname, pg_get_function_identity_arguments(p.oid) FROM"
                " pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = %s"
-               " AND p.proname ~ '^(m05_av_|av_|m05_create_item_)' AND"
+               " AND p.proname ~ '^(m05_av_|av_|m05_create_item_|m05_prepare_action_"
+               "|m05_apply_action_)' AND"
                " has_function_privilege('haloflow_runtime', p.oid, 'EXECUTE')",
                (install.schema,))
     return {(str(r[0]), str(r[1])) for r in rows}

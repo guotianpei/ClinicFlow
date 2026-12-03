@@ -435,24 +435,32 @@ def test_d3c_w08_no_path_closes_an_obligation_without_evidence(install: c.D3CIns
         "type": "reschedule", "reason": "x",
         "remaining": {key_n(inst, ref): "accepted_unresolved"}})
     assert got["outcome"] == "ACTION_NOT_AUTHORIZED"
-    # W08c a v4 mutation of the AV item (t202): the first v4 action that reaches a write
-    # (GREEN, disclosed: v4's own pre-write validation refuses `resolve` on an unassigned
-    # item before any write; the guard is pinned on `claim`, the v4 action that writes)
+    # W08c a legacy resolve on the AV item through the bound staff-action entry (t207 v5;
+    # OD-D3C1-4): refused before any item-specific result, as t203 freezes
     (item,) = [i for i in c.av_items(inst, ref) if i[1] == ws(inst, ref, k)["source_event_id"]]
-    assert v4_code(inst, item[0], "claim") == "V5_REQUIRED"
+    assert v4_code(inst, item[0], "resolve", outcome_code="reached_no_change") == "V5_REQUIRED"
     assert ws(inst, ref, k)["state"] == "open"
 
 
-def v4_code(inst: Any, item_id: str, action: str, actor: str = c.ST1, **fields: Any) -> str:
-    """A v4 mutation through the real `m05_apply_action_v4` gateway (the E3b entry point).
-    GREEN (disclosed): v1 sent `type` at the top level and no `permissions`, which the frozen
-    v4 shape refuses COMMAND_MALFORMED before reading the item; this is v4's real shape."""
+def v4_command(item_id: str, action: str, actor: str = c.ST1, **fields: Any) -> dict[str, Any]:
+    """The real v4 command shape (GREEN, disclosed: v1 sent `type` at the top level and no
+    `permissions`, which the frozen v4 shape refuses COMMAND_MALFORMED before reading the
+    item)."""
     import sa_support as sa
-    command = {"schema_version": 1, "item_id": item_id, "client_action_id": str(uuid.uuid4()),
-               "expected_version": 1, "action": {"type": action, **fields},
-               "permissions": {"read": True, "act": True, "supervise": actor == c.ST3},
-               "attribution": {**sa.attribution(actor, kind="actor")}}
-    return c.code_of(lambda: sa.call(inst, "m05_apply_action_v4", command))
+    return {"schema_version": 1, "item_id": item_id, "client_action_id": str(uuid.uuid4()),
+            "expected_version": 1, "action": {"type": action, **fields},
+            "permissions": {"read": True, "act": True, "supervise": actor == c.ST3},
+            "attribution": {**sa.attribution(actor, kind="actor")}}
+
+
+def v4_code(inst: Any, item_id: str, action: str, actor: str = c.ST1, **fields: Any) -> str:
+    """A legacy staff mutation through the bound staff-action entry: OD-D3C1-4 (green v3)
+    re-binds `m05.followup.apply` to `m05_apply_action_v5`, which refuses an av_* item
+    V5_REQUIRED before any item-specific result and delegates every other item to the
+    unchanged v4 body; the runtime role's direct EXECUTE on v4 is closed by t208."""
+    import sa_support as sa
+    return c.code_of(lambda: sa.call(inst, "m05_apply_action_v5",
+                                     v4_command(item_id, action, actor, **fields)))
 
 
 def st_attr() -> dict[str, Any]:
@@ -958,33 +966,32 @@ def test_d3c_k06_token_is_durable_state_across_a_restart(install: c.D3CInstall) 
     assert got["outcome"] == "ok" and ws(inst, ref, k)["owner"] == c.ST1
 
 
-PRE_WRITE = {"PRECONDITION_FAILED", "COMMAND_MALFORMED"}     # v4's own refusals before a write
-
-
-# GREEN (disclosed): the frozen v4 gateway bodies are not replaced (installed-state
-# verification), so the V5 guard is the BEFORE trigger on the item, history and contact
-# tables: every v4 action that reaches a write on an av_* item is V5_REQUIRED (claim by any
-# actor; assign by a supervisor), and the actions v4 itself refuses before any write - on an
-# item no one can claim - keep v4's own pre-write code; none of them changes the item.
-@pytest.mark.parametrize("action,actor,extra,expected", [
-    ("claim", c.ST1, {}, {"V5_REQUIRED"}),
-    ("assign", c.ST3, {"assignee_id": c.ST1}, {"V5_REQUIRED"}),
-    ("resolve", c.ST1, {"outcome_code": "av_completed"}, PRE_WRITE),
-    ("close", c.ST1, {"outcome_code": "av_completed"}, PRE_WRITE),
-    ("log_contact", c.ST1, {"contact_code": "phone_patient"}, PRE_WRITE),
-    ("reassign", c.ST3, {"assignee_id": c.ST2}, PRE_WRITE),
-    ("start_progress", c.ST1, {}, PRE_WRITE),
+@pytest.mark.parametrize("action,actor,extra", [
+    ("resolve", c.ST1, {"outcome_code": "reached_no_change"}),
+    ("close", c.ST1, {"outcome_code": "reached_no_change"}),
+    ("log_contact", c.ST1, {"contact_code": "phone_patient"}),
+    ("claim", c.ST1, {}),
+    ("assign", c.ST3, {"assignee_id": c.ST1}),
+    ("reassign", c.ST3, {"assignee_id": c.ST2}),
+    ("start_progress", c.ST1, {}),
 ])
 def test_d3c_k07_v4_mutations_refused_on_av_items_only(install: c.D3CInstall, action: str,
-                                                       actor: str, extra: dict[str, Any],
-                                                       expected: set[str]) -> None:
+                                                       actor: str, extra: dict[str, Any]) -> None:
+    """The frozen contract, restored by OD-D3C1-4 (green v3): every legacy staff action on an
+    av_* item through the bound entry (`m05_apply_action_v5`) is V5_REQUIRED before any
+    item-specific result - the actions v4 would refuse by its own validation included - and
+    the item and its history are untouched; the direct v4 call path is closed for the
+    runtime role (t208); an eligibility item keeps the E3b behaviour through the same entry."""
+    import sa_support as sa
     inst, ref, _p, _rev = setup(install)
     pass_(inst, ref)
     (item,) = c.av_items(inst, ref)
-    assert v4_code(inst, item[0], action, actor, **extra) in expected
+    assert v4_code(inst, item[0], action, actor, **extra) == "V5_REQUIRED"
     assert d.q(inst, "SELECT count(*) FROM {s}.m05_followup_history WHERE item_id = %s",
                (item[0],))[0][0] == 1
     assert c.av_items(inst, ref) == [item]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):        # the direct path is closed
+        sa.call(inst, "m05_apply_action_v4", v4_command(item[0], action, actor, **extra))
     # an eligibility item keeps the E3b behaviour (pinned rows rerun by the E3b suite; here
     # the control is that the same call is NOT V5_REQUIRED)
     el = d.q(inst, "SELECT item_id::text FROM {s}.m05_followup_items WHERE item_kind LIKE"
@@ -2015,11 +2022,14 @@ def test_d3c_g05f_execute_allowlist_by_signature_and_no_table_privilege(
     assert not any(name in c.NEW_GATEWAYS for name, _a in baseline_grants)
     assert not any(name in (*c.HELPERS, *c.EXISTING_HELPERS) for name, _a in baseline_grants)
     delta = {(g, "p_command jsonb") for g in c.NEW_GATEWAYS}
-    expected = baseline_grants | delta
+    closed = {(g, "p_command jsonb") for g in c.CLOSED_GATEWAYS}   # OD-D3C1-4: t208 closure
+    assert closed <= baseline_grants
+    expected = (baseline_grants - closed) | delta
     inst = d.ready(install)
     got = c.execute_set(inst)
     assert got == expected, (got ^ expected)
-    assert got - baseline_grants == delta                      # the replaced six keep theirs
+    assert got - baseline_grants == delta
+    assert baseline_grants - got == closed                     # the v4 staff gateways only
     for helper in c.HELPERS:
         assert helper in c.all_functions(inst)
     for helper in (*c.HELPERS, *c.EXISTING_HELPERS):
@@ -2243,24 +2253,25 @@ def test_d3c_r05_legacy_boundary_is_per_write_not_per_transaction(
         assert got["outcome"] == "ok"
         # the item is now assigned to ST1: v4 `start_progress` by ST1 passes v4's own
         # preconditions and reaches its first write - refused there, per write
-        code = c.code_of(lambda: sa.call_in(conn, inst, "m05_apply_action_v4", {
-            "schema_version": 1, "item_id": item[0], "client_action_id": str(uuid.uuid4()),
-            "expected_version": 2, "action": {"type": "start_progress"},
-            "permissions": {"read": True, "act": True, "supervise": False},
-            "attribution": sa.attribution(c.ST1, kind="actor")}))
+        code = c.code_of(lambda: sa.call_in(conn, inst, "m05_apply_action_v5", {
+            **v4_command(item[0], "start_progress"), "expected_version": 2}))
         assert code == "V5_REQUIRED"
         conn.execute("ROLLBACK")
     assert (c.item_row(inst, item[0]), c.item_history(inst, item[0])) == before
-    # a legacy prepare on an av item: no write, so nothing to refuse; it reports the
-    # legacy decision ('NEW' here) and leaves no row (the investigation note explains)
+    # a legacy prepare on an av item through the bound entry (t206 v5): refused before any
+    # item-specific result (frozen t203: no v4 action is advertised); nothing written; the
+    # direct v4 prepare path is closed for the runtime role (t208)
     counts = c.table_counts(inst, ("m05_followup_items", "m05_followup_history",
                                    "m05_followup_actions"))
-    got = sa.call(inst, "m05_prepare_action_v4", {
-        "schema_version": 1, "item_id": item[0], "client_action_id": str(uuid.uuid4()),
-        "expected_version": 1, "action": {"type": "claim"},
-        "permissions": {"read": True, "act": True, "supervise": False},
-        "attribution": sa.attribution(c.ST1, kind="actor")})
-    assert isinstance(got.get("decision"), str), got
+    got = sa.call(inst, "m05_prepare_action_v5", v4_command(item[0], "claim"))
+    assert (got.get("decision"), got.get("code")) == ("REFUSED", "V5_REQUIRED"), got
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        sa.call(inst, "m05_prepare_action_v4", v4_command(item[0], "claim"))
+    # an unauthenticated actor learns nothing item-specific: v4's own refusal, not the kind
+    assert c.code_of(lambda: sa.call(inst, "m05_prepare_action_v5",
+                                     v4_command(item[0], "claim", c.XT))) != "V5_REQUIRED"
+    assert c.code_of(lambda: sa.call(inst, "m05_apply_action_v5",
+                                     v4_command(item[0], "claim", c.XT))) == "NOT_AUTHORIZED"
     assert c.table_counts(inst, ("m05_followup_items", "m05_followup_history",
                                  "m05_followup_actions")) == counts
     # the E3b control on an eligibility item: claim through v4 proceeds (not V5_REQUIRED)
@@ -2269,3 +2280,35 @@ def test_d3c_r05_legacy_boundary_is_per_write_not_per_transaction(
     e3.drain(inst)
     (case,) = e3.cases(inst, cref)
     assert v4_code(inst, str(case["item_id"]), "claim") != "V5_REQUIRED"
+
+
+def test_d3c_r06_procedure_code_clarification_binds_its_service(install: c.D3CInstall) -> None:
+    """Green v2 review (finding 1, narrow): a procedure-code clarification is service-
+    specific - two services need the target named, a missing or wrong target is refused,
+    the named service is kept on the evidence; an appointment-wide dim (site) carries no
+    service binding."""
+    inst, ref, _p, _rev = setup(install, services=[S1, S2], settle_b=False)
+    pass_(inst, ref)
+    k = obligation_key(inst, ref, "N")
+    body = {"kind": "clarification_answer", "dim": "procedure_code", "value": "99213",
+            "channel": "emr_record", "observed_at": at(-1)}
+    got = apply_(inst, ref, k, "record_evidence", body)                   # two services
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["service_id"])
+    got = apply_(inst, ref, k, "record_evidence", {**body, "service_id": "S9"})
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["service_id"])
+    assert c.staff_evidence(inst, ref) == []
+    got = apply_(inst, ref, k, "record_evidence", {**body, "service_id": "S2"})
+    assert got["outcome"] == "ok", got
+    (row,) = c.staff_evidence(inst, ref)
+    assert (row["content"]["dim"], row["content"]["service_id"]) == ("procedure_code", "S2")
+    # payer channel without confirmation: a procedure code confirms a clinical service too
+    got = apply_(inst, ref, k, "record_evidence", {**body, "service_id": "S1",
+                                                   "channel": "payer_phone"})
+    assert (got["outcome"], got["fields"]) == ("MALFORMED", ["channel"])
+    # the appointment-wide site dim: no service binding required or stored
+    got = apply_(inst, ref, k, "record_evidence", {"kind": "clarification_answer",
+                                                   "dim": "site", "value": "SITE1",
+                                                   "channel": "patient_provided",
+                                                   "observed_at": at(-1)})
+    assert got["outcome"] == "ok", got
+    assert c.staff_evidence(inst, ref)[-1]["content"]["service_id"] is None

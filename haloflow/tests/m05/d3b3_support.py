@@ -356,9 +356,9 @@ def job_file(install: d.D3AInstall, payer: FileSimPayer, ref: str, key: str, wor
     tenant and the shared payer file. Conninfos only; no secrets beyond the test roles.
     D3c-1 (additive): `barrier_kind="after_accept"` blocks AFTER the payer accepted (the
     receipt is written, the reply not yet settled) by writing the barrier FILE; a D3c
-    install (target 205) is carried as `composition` so the fresh process composes it."""
+    install (D3c target) is carried as `composition` so the fresh process composes it."""
     path = path or payer.path.with_name(f"job-{worker[-4:]}-{uuid.uuid4().hex[:8]}.json")
-    composition = "d3c" if int(getattr(install, "runtime_target", 0)) == 205 else "d3b"
+    composition = "d3c" if int(getattr(install, "runtime_target", 0)) >= 205 else "d3b"
     path.write_text(json.dumps({
         "admin": install.ids.admin, "logins": dict(install.ids.logins),
         "tenant": list(install.tenant), "ref": ref, "key": key, "worker": worker,
