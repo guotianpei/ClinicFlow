@@ -1649,21 +1649,33 @@ def test_d3c2_c02_no_adapter_polls_do_not_churn_and_pinned_claims_survive(
                                                                   "settled"]
 
 
+@pytest.mark.parametrize("group", ["shape", "null_safe", "binding"])
 def test_d3c2_c03_candidate_projection_is_closed_before_any_durable_write(
-        install: x.D3C2Install) -> None:
-    """C03: the settle gateway accepts only the closed, typed candidate projection: an extra
-    top-level field, an extra nested field in `proposed` / `validation` / `fact`, or a
-    missing required field is MALFORMED before any write; no marker reaches any durable
-    store or replay response; a valid delivery then commits and its replay carries the
-    approved projection only."""
+        install: x.D3C2Install, group: str) -> None:
+    """C03 (green v1r1 + v1r2): the settle gateway accepts only the closed, typed candidate
+    projection, BOUND to the locked document and its pinned claim. (a) shape: an extra
+    top-level field, an extra nested field in `proposed` / `validation` / `fact`, or a missing
+    required field is MALFORMED before any write; (b) null-safe nested members: an invalid
+    marker without `valid`, an adapter entry without `version`, a null grounding stage and a
+    null normalization entry are each MALFORMED (not silently skipped); (c) binding: another
+    document's committed candidates, a fact whose origin / text digest / adapter list differ
+    from the locked row, or a candidate from an adapter outside the pinned set are MALFORMED
+    with nothing written. The positive control is the receiving document's OWN candidates; its
+    replay carries the approved, bound projection only."""
     inst, ref, k = arrange(install)
     kb = k["B"]
-    doc_ok, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C03ok")
-    good = x.idem_row(inst, doc_ok)["result"]["candidates"]
+    doc_other, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C03ok")
+    foreign = x.idem_row(inst, doc_other)["result"]["candidates"]
     x.arm_fault(inst, "pause_after_claim")
     doc, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C03")
-    c1 = x.claim(inst)["documents"][0]["claim_id"]
+    row = x.claim(inst)["documents"][0]
+    c1 = row["claim_id"]
     x.arm_fault(inst, None)
+    good = x.own_candidates(row)                           # the receiving document's own payload
+    assert any(r["is_fact"] for r in good)
+    assert all(r["fact"]["origin"] == f"doc:{doc}" for r in good if r["is_fact"])
+    assert all(f["fact"]["origin"] == f"doc:{doc_other}" for f in foreign if f["is_fact"])
+
     def durable() -> tuple[Any, ...]:
         return (x.table_dump(inst, "m05_av_candidates"),
                 x.table_dump(inst, "m05_av_document_targets"),
@@ -1674,34 +1686,83 @@ def test_d3c2_c03_candidate_projection_is_closed_before_any_durable_write(
 
     def bad(mutate: Any) -> list[dict[str, Any]]:
         rows = json.loads(json.dumps(good))
-        mutate(rows[0])
+        mutate(rows[0] if not rows[0]["is_fact"] or len(rows) == 1 else rows[0],
+               next(r for r in rows if r["is_fact"]))
         return rows
 
-    def extra_top(r: dict[str, Any]) -> None:
+    # (a) shape
+    def extra_top(r: dict[str, Any], _f: dict[str, Any]) -> None:
         r["note"] = "QZX-SENTINEL-C03-TOP"
 
-    def extra_proposed(r: dict[str, Any]) -> None:
+    def extra_proposed(r: dict[str, Any], _f: dict[str, Any]) -> None:
         r["proposed"]["memo"] = "QZX-SENTINEL-C03-PROP"
 
-    def extra_validation(r: dict[str, Any]) -> None:
+    def extra_validation(r: dict[str, Any], _f: dict[str, Any]) -> None:
         r["validation"]["grounding"]["memo"] = "QZX-SENTINEL-C03-VAL"
 
-    def extra_fact(r: dict[str, Any]) -> None:
-        if r.get("is_fact"):
-            r["fact"]["memo"] = "QZX-SENTINEL-C03-FACT"
-        else:
-            r["fact"] = {"memo": "QZX-SENTINEL-C03-FACT"}
+    def extra_fact(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["memo"] = "QZX-SENTINEL-C03-FACT"
 
-    def missing_outcome(r: dict[str, Any]) -> None:
+    def fact_on_nonfact(r: dict[str, Any], f: dict[str, Any]) -> None:
+        r["is_fact"] = False
+        r["fact"] = {"memo": "QZX-SENTINEL-C03-FACT"}
+
+    def missing_outcome(r: dict[str, Any], _f: dict[str, Any]) -> None:
         del r["outcome"]
 
-    def text_field(r: dict[str, Any]) -> None:
+    def text_field(r: dict[str, Any], _f: dict[str, Any]) -> None:
         r["proposed"]["quote"] = "QZX-SENTINEL-C03-QUOTE"
 
-    for mutate in (extra_top, extra_proposed, extra_validation, extra_fact, missing_outcome,
-                   text_field):
+    # (b) null-safe nested members
+    def marker_without_valid(r: dict[str, Any], _f: dict[str, Any]) -> None:
+        r["proposed"]["scope"] = {"provider": {"digest": "a" * 64}}
+
+    def adapter_without_version(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["adapters"] = [{"id": "stub-pattern"}]
+
+    def null_grounding_stage(r: dict[str, Any], _f: dict[str, Any]) -> None:
+        r["validation"]["grounding"]["contains"] = None
+
+    def null_normalization_entry(r: dict[str, Any], _f: dict[str, Any]) -> None:
+        r["validation"]["normalization"]["applied"] = [None]
+
+    def fact_scope_marker(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["scope"] = {"provider": {"valid": False}}
+
+    # (c) binding to the locked document and the pinned claim
+    def other_origin(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["origin"] = f"doc:{doc_other}"
+
+    def other_digest(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["text_digest"] = "b" * 64
+
+    def other_observed(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["observed_at"] = None
+
+    def fewer_adapters(_r: dict[str, Any], f: dict[str, Any]) -> None:
+        f["fact"]["adapters"] = f["fact"]["adapters"][:1]
+
+    def unpinned_adapter(r: dict[str, Any], _f: dict[str, Any]) -> None:
+        r["adapter_id"] = "stub-other"
+
+    def unpinned_version(r: dict[str, Any], _f: dict[str, Any]) -> None:
+        r["adapter_version"] = "9"
+
+    mutations = {
+        "shape": (extra_top, extra_proposed, extra_validation, extra_fact, fact_on_nonfact,
+                  missing_outcome, text_field),
+        "null_safe": (marker_without_valid, adapter_without_version, null_grounding_stage,
+                      null_normalization_entry, fact_scope_marker),
+        "binding": (other_origin, other_digest, other_observed, fewer_adapters,
+                    unpinned_adapter, unpinned_version),
+    }[group]
+    for mutate in mutations:
         code = c.code_of(lambda mutate=mutate: x.settle(inst, doc, 1, c1, bad(mutate)))
         assert code == "COMMAND_MALFORMED", (mutate.__name__, code)
+    if group == "binding":
+        # another document's committed candidates, verbatim
+        code = c.code_of(lambda: x.settle(inst, doc, 1, c1, foreign))
+        assert code == "COMMAND_MALFORMED", ("foreign payload", code)
     assert durable() == before
     assert doc_state(inst, doc) == "claimed" and x.sentinel_hits(inst) == {}
     assert x.sentinel_hits(inst, "QZX") == {}
@@ -1715,6 +1776,15 @@ def test_d3c2_c03_candidate_projection_is_closed_before_any_durable_write(
                            "validation", "outcome", "reason", "untrusted_content_noted",
                            "is_fact", "question_outcome", "question_reason", "fact"}
                for r_ in stored)
+    pinned = sorted((a["adapter_id"], a["adapter_version"]) for a in row["adapter_set"])
+    for r_ in stored:
+        assert (r_["adapter_id"], r_["adapter_version"]) in pinned
+        if r_["is_fact"]:
+            assert r_["fact"]["origin"] == f"doc:{doc}"
+            assert r_["fact"]["text_digest"] == row["text_digest"]
+            assert sorted((a["id"], a["version"]) for a in r_["fact"]["adapters"]) == pinned
+    ev = x.doc_evidence(inst, ref, doc)
+    assert len(ev) == 1 and x.doc_evidence(inst, ref, doc_other) != ev
 
 
 def test_d3c2_c04_ingest_validates_keys_and_typed_provenance(install: x.D3C2Install) -> None:
@@ -1744,6 +1814,36 @@ def test_d3c2_c04_ingest_validates_keys_and_typed_provenance(install: x.D3C2Inst
     # the valid form still ingests and settles
     doc, res = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C04e")
     assert res["accepted"] == [kb]
+
+def test_d3c2_c05_exact_intake_replay_survives_question_retirement(
+        install: x.D3C2Install) -> None:
+    """C05 (green v1r2): an exact retry of an already ingested request replays
+    `already_current` without writes even after its question retired; a FRESH intake naming
+    that retired key is still MALFORMED(['question_keys'])."""
+    inst, ref, k = arrange(install)
+    kb = k["B"]
+    body = x.ingest_body(ref, "X01", source_id="LTR-C05", question_keys=[kb])
+    first = x.ingest(inst, body)
+    assert d.outcome(first) == "created"
+    doc = first["document_id"]
+    assert d.outcome(d.services_put(inst, ref, 2, [])) == "applied"      # K_B retires
+    d.sync(inst, ref)
+    assert kb not in {str(r_[0]) for r_ in d.q(
+        inst, "SELECT q.value ->> 'question_key' FROM jsonb_array_elements("
+              "{s}.av_extract_questions(%s)) AS q(value)", (ref,))}
+    snapshot = (x.doc_row(inst, doc), x.history(inst, doc), x.table_dump(inst, "m05_av_documents"),
+                x.table_dump(inst, "m05_av_document_targets"), x.table_dump(inst, "m05_av_alerts"))
+    retry = x.ingest(inst, body)
+    assert d.outcome(retry) == "already_current", retry
+    assert retry["document_id"] == doc
+    assert (x.doc_row(inst, doc), x.history(inst, doc), x.table_dump(inst, "m05_av_documents"),
+            x.table_dump(inst, "m05_av_document_targets"),
+            x.table_dump(inst, "m05_av_alerts")) == snapshot
+    fresh = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-C05b", question_keys=[kb]))
+    assert (d.outcome(fresh), fresh.get("fields")) == ("MALFORMED", ["question_keys"]), fresh
+    assert x.document(inst, str(d.q(inst, "SELECT {s}.av_doc_id(%s, %s)",
+                                    ("payer_letter", "LTR-C05b"))[0][0])) is None
+
 
 # ==================================================================================================
 # G - controls

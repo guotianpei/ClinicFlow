@@ -875,3 +875,32 @@ def trace(install: Any, ref: str, trace_id: str, source_version: int = 1, *,
                 chain.append({"kind": "transition", "id": int(rows[0][0]),
                               "outcome": str(rows[0][1])})
     return chain
+
+
+def own_candidates(claim_row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The receiving document's OWN validated candidates (green v1r2, Codex: the positive
+    control of C03 must not borrow another document's payload): the worker's canonical input
+    and trusted fields built from one claim-result row, the pinned adapters run in process, the
+    validator applied - the same computation `AppointmentVerificationExtractor._extract` does."""
+    ax = importlib.import_module("haloflow.m05.av_extract")
+    worker = importlib.import_module("haloflow.m05.av_extract_worker")
+    doc = dict(claim_row)
+    canonical = {"document": {"document_id": str(doc["document_id"]),
+                              "source_version": int(doc["source_version"]),
+                              "source_class": str(doc["source_class"]),
+                              "text": str(doc["text"]), "text_digest": str(doc["text_digest"])},
+                 "questions": [dict(q) for q in (doc.get("questions") or [])]}
+    trusted = {"source_class": str(doc["source_class"]), "observed_at": doc.get("observed_at"),
+               "provenance": dict(doc.get("provenance") or {}),
+               "environment": doc.get("environment")}
+    outputs: list[dict[str, Any]] = []
+    for member in doc.get("adapter_set") or []:
+        adapter = ax.adapter_for(str(member["adapter_id"]), str(member["adapter_version"]))
+        got = adapter.extract(ax.CanonicalInput.from_mapping(canonical), deadline_seconds=5.0)
+        outputs.append({"adapter_id": str(member["adapter_id"]),
+                        "adapter_version": str(member["adapter_version"]),
+                        "template_version": member.get("template_version"),
+                        "items": [dict(i) for i in got.items], "abstain": got.abstain,
+                        "failure": None})
+    result = ax.validate_candidates(canonical, outputs, trusted=trusted, now=worker._now())
+    return [dict(r) for r in result["candidates"]]
