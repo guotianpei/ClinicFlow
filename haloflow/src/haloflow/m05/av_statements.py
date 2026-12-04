@@ -78,3 +78,23 @@ D3C_REBOUND: Final[StatementDefinitions] = MappingProxyType({
     "m05.followup.apply": (StatementMode.WRITE, "m05.followup.apply",
                            "SELECT m05_apply_action_v5(%(command)s)"),
 })
+
+# D3c-2 (behind `include_d3c2`): ingest under the publish capability, claim / settle under the
+# worker capability, the documents READ and the document review under `m05.staff`.
+INGEST_KEY: Final = "m05.verification.document_ingest"
+EXTRACT_CLAIM_KEY: Final = "m05.verification.extract_claim"
+EXTRACT_SETTLE_KEY: Final = "m05.verification.extract_settle"
+DOCUMENTS_KEY: Final = "m05.verification.documents"
+DOCUMENT_REVIEW_KEY: Final = "m05.verification.document_review"
+D3C2_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
+    INGEST_KEY: (StatementMode.WRITE, PUBLISH_CAPABILITY,
+                 "SELECT m05_av_document_ingest(%(command)s)"),
+    EXTRACT_CLAIM_KEY: (StatementMode.WRITE, WORKER_CAPABILITY,
+                        "SELECT m05_av_extract_claim(%(command)s)"),
+    EXTRACT_SETTLE_KEY: (StatementMode.WRITE, WORKER_CAPABILITY,
+                         "SELECT m05_av_extract_settle(%(command)s)"),
+    DOCUMENTS_KEY: (StatementMode.READ, STAFF_CAPABILITY,
+                    "SELECT m05_av_documents_read(%(command)s)"),
+    DOCUMENT_REVIEW_KEY: (StatementMode.WRITE, STAFF_CAPABILITY,
+                          "SELECT m05_av_document_review(%(command)s)"),
+})

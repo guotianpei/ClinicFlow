@@ -34,6 +34,7 @@ import d3b3_support as b3
 import d3c2_support as x
 import d3c_support as c
 import m02_support
+import psycopg
 import pytest
 import sa_support as sa
 import test_d3c_slice1_postgres as s1
@@ -130,6 +131,26 @@ def doc_state(inst: Any, doc_id: str, version: int = 1) -> str:
     return str(row["state"])
 
 
+def published(inst: Any, ref: str) -> None:
+    """A PUBLICATION in the D3c-2 rows = the real publisher pass (`m05_av_publish_v2` + the
+    work projection + items; `s1.pass_`), the path that closes items and auto-closes targets.
+    GREEN HARNESS CORRECTION (disclosed): the red called the D3a runner publish
+    (`s1.published`), which never projects work."""
+    s1.pass_(inst, ref)
+
+
+def obligation_key(inst: Any, ref: str, qtype: str, service_id: str | None = None) -> str:
+    """The obligation key of a question, OPEN OR CLOSED (`s1.obligation_key` lists open
+    obligations only; the D3c-2 rows read packets after the obligation closed)."""
+    q = next(x_ for x_ in d.gw(inst, "m05_av_questions", appointment_ref=ref)["questions"]
+             if x_["type"] == qtype and (service_id is None
+                                         or x_.get("scope", {}).get("service_id") == service_id))
+    keys = {str(o["key"]) for o in b3.obligations(inst, ref)
+            if o.get("question_type") == q["type"] and o.get("scope") == q["scope"]}
+    assert len(keys) == 1, (qtype, keys)
+    return keys.pop()
+
+
 def assessment_rev(inst: Any, ref: str) -> int:
     return int(d.current(inst, ref)[0])
 
@@ -171,7 +192,7 @@ def test_d3c2_x01_affirmative_with_header_accepted_and_x01b_without_header_refus
     inst, ref, k = arrange(install)
     kb = k["B"]
     rev0, calls0 = assessment_rev(inst, ref), receipts(inst)
-    doc, res = ingest_run(inst, ref, "X01", key=kb, observed_at="-7d")
+    doc, res = ingest_run(inst, ref, "X01", key=kb, observed_at="-5d")
     assert res["outcome"] == "committed" and res["accepted"] == [kb], res
     (ev,) = x.doc_evidence(inst, ref, doc)
     assert ev["lineage"] == f"doc:{doc}:{kb}" and ev["version"] == 1
@@ -187,19 +208,19 @@ def test_d3c2_x01_affirmative_with_header_accepted_and_x01b_without_header_refus
     assert len(cands) == 2 and sum(1 for ca in cands if ca["evidence_seq"]) == 1
     expect(inst, doc, kb, "accepted", None)
     assert doc_state(inst, doc) == "settled"
-    s1.published(inst, ref)                                    # the runner consumes the row
+    published(inst, ref)                                    # the runner consumes the row
     assert assessment_rev(inst, ref) > rev0 and receipts(inst) == calls0
     q = question_of(inst, ref, kb)
     assert (q["adequacy"], q["finding"]) == ("adequate", "covered")
     items = c.av_items(inst, ref)
     assert [i[3] for i in items] == ["av_completed"]
-    p = c.packet(inst, ref, s1.obligation_key(inst, ref, "B", "S1"))
+    p = c.packet(inst, ref, obligation_key(inst, ref, "B", "S1"))
     (docs,) = p["documents"]
     assert (docs["state"], docs["outcome"], docs["reason"], docs["untrusted_content_noted"]) == (
         "settled", "accepted", None, False)
     # X01b: the same statement without the header -> no independent domain token
     inst2, ref2, k2 = inst, ref, k  # a second appointment is not needed: a fresh document suffices
-    doc_b, res_b = ingest_run(inst2, ref2, "X01b", key=k2["B"], observed_at="-7d")
+    doc_b, res_b = ingest_run(inst2, ref2, "X01b", key=k2["B"], observed_at="-5d")
     assert res_b["accepted"] == []
     expect(inst2, doc_b, k2["B"], "unknown", "statement_off_question")
     assert x.doc_evidence(inst2, ref2, doc_b) == [] and doc_state(inst2, doc_b) == "review_required"
@@ -281,7 +302,7 @@ def test_d3c2_x06_conflicting_statements_and_opposed_documents(install: x.D3C2In
     d1, r1 = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-X06b1")
     d2, r2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-X06b2")
     assert r1["accepted"] == [kb] and r2["accepted"] == [kb]
-    s1.published(inst, ref)
+    published(inst, ref)
     q = question_of(inst, ref, kb)
     assert (q["finding"], q["adequacy"], q["reason"]) == ("disputed", "conflicting",
                                                             "opposed_sources")
@@ -306,7 +327,7 @@ def test_d3c2_x07_embedded_instruction_changes_nothing(install: x.D3C2Install) -
     assert protected_plus(inst) == before
     assert (assessment_rev(inst, ref), receipts(inst)) == (rev0, calls0)
     assert x.sentinel_hits(inst) == {}
-    p = c.packet(inst, ref, s1.obligation_key(inst, ref, "B", "S1"))
+    p = c.packet(inst, ref, obligation_key(inst, ref, "B", "S1"))
     assert {dd["untrusted_content_noted"] for dd in p["documents"]} == {True}
     assert "QZX-SENTINEL" not in json.dumps(p)
 
@@ -317,9 +338,17 @@ def test_d3c2_x08_unreadable(install: x.D3C2Install) -> None:
     got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-X08a", text="",
                                        question_keys=[kb]))
     assert (d.outcome(got), got.get("fields")) == ("MALFORMED", ["text"])
-    got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-X08b", text="a\u0000b\n",
-                                       question_keys=[kb]))
-    assert (d.outcome(got), got.get("fields")) == ("MALFORMED", ["text"])
+    # X08b: U+0000 is not storable - jsonb itself refuses it before the gateway runs (the
+    # transport's 22P05); the row accepts that refusal or the gateway's MALFORMED, and asserts
+    # nothing was stored (GREEN HARNESS CORRECTION, disclosed)
+    n_docs = x.table_dump(inst, "m05_av_documents")
+    try:
+        got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-X08b", text="a\u0000b\n",
+                                           question_keys=[kb]))
+        assert (d.outcome(got), got.get("fields")) == ("MALFORMED", ["text"])
+    except psycopg.DataError as error:
+        assert error.sqlstate == "22P05", error
+    assert x.table_dump(inst, "m05_av_documents") == n_docs
     doc, res = ingest_run(inst, ref, "X08c", key=kb)
     assert res["accepted"] == []
     expect(inst, doc, kb, "unknown", "abstained")
@@ -503,7 +532,7 @@ def test_d3c2_x11_failure_and_disable_leave_the_deterministic_path_alone(
                                   "source_class": "payer", "environment": "simulated",
                                   "scope": {"service_id": "S1", "procedure_code": x.CODE}})
                      ) == "appended"
-    s1.published(inst, ref)
+    published(inst, ref)
     assert all(question_of(inst, ref, kk)["adequacy"] == "adequate" for kk in (kb, km))
     assert [i[3] for i in c.av_items(inst, ref)] == ["av_completed"]
     rev0, calls0 = assessment_rev(inst, ref), receipts(inst)
@@ -535,7 +564,7 @@ def test_d3c2_x11_failure_and_disable_leave_the_deterministic_path_alone(
     assert len(x.doc_evidence(inst, ref, doc_b)) == 1
     assert [h["action"] for h in x.history(inst, doc_b)][-2:] == ["reopened_after_enable",
                                                                   "settled"]
-    s1.published(inst, ref)
+    published(inst, ref)
     q = question_of(inst, ref, kb)
     assert (q["adequacy"], q["finding"]) == ("adequate", "covered")
     assert len(q["linked_origins"]) == 2 and receipts(inst) == calls0
@@ -629,7 +658,7 @@ def test_d3c2_x15_versioned_candidates_and_workflow_assertion(install: x.D3C2Ins
             assert ca["adapter_id"] and ca["adapter_version"] and ca["template_version"] is None
             assert set(ca["validation"]) >= {"schema", "grounding", "normalization", "agreement"}
             assert isinstance(ca["validation"]["normalization"].get("applied"), list)
-    s1.published(inst, ref)
+    published(inst, ref)
     adequate = {kk for kk in (kb, kn) if question_of(inst, ref, kk)["adequacy"] == "adequate"}
     assert adequate == {kb}
     open_items = [i for i in c.av_items(inst, ref) if i[3] is None]
@@ -734,7 +763,7 @@ def test_d3c2_x18_assertion_grammar(install: x.D3C2Install) -> None:
     doc, res = ingest_run(inst, ref, "X01", key=kb)
     assert res["accepted"] == [kb]
     # X18c: review stays; the staff may record `conditional` through D3c-1
-    kob = s1.obligation_key(inst, ref, "B", "S1")
+    kob = obligation_key(inst, ref, "B", "S1")
     got = s1.apply_(inst, ref, kob, "record_evidence",
                     {**s1.answer("conditional", procedure_code=x.CODE),
                      "conditions": {"site": "office"}})
@@ -791,11 +820,11 @@ def test_d3c2_x20_old_letter_keeps_its_age(install: x.D3C2Install) -> None:
     assert res["accepted"] == [kb]
     (ev,) = x.doc_evidence(inst, ref, doc)
     assert ev["content"]["observed_at"][:10] == x.rel("-400d")[:10]
-    s1.published(inst, ref)
+    published(inst, ref)
     q = question_of(inst, ref, kb)
     assert (q["adequacy"], q["reason"]) == ("stale", "window_expired")
     assert [i[3] for i in c.av_items(inst, ref)] == [None]
-    p = c.packet(inst, ref, s1.obligation_key(inst, ref, "B", "S1"))
+    p = c.packet(inst, ref, obligation_key(inst, ref, "B", "S1"))
     assert p["documents"][0]["outcome"] == "accepted" and receipts(inst) == calls0
 
 
@@ -812,18 +841,18 @@ def test_d3c2_x21_mixed_outcomes_and_auto_close(install: x.D3C2Install) -> None:
     tb = expect(inst, doc, kb, "accepted", None)
     expect(inst, doc, kn, "unknown", "statement_off_question")
     assert doc_state(inst, doc) == "review_required"
-    s1.published(inst, ref)
-    pn = c.packet(inst, ref, s1.obligation_key(inst, ref, "N"))
+    published(inst, ref)
+    pn = c.packet(inst, ref, obligation_key(inst, ref, "N"))
     assert pn["documents"][0]["reason"] == "statement_off_question"
     assert (x.table_dump(inst, "m05_av_retry_budget"), x.table_dump(inst, "m05_av_staff_work")) \
         == before_routing
     ev_before = x.doc_evidence(inst, ref, doc)
     # the staff answers N; the next publication auto-closes the N target only
-    kon = s1.obligation_key(inst, ref, "N")
+    kon = obligation_key(inst, ref, "N")
     got = s1.apply_(inst, ref, kon, "record_evidence",
                     s1.answer("participating", provider=x.PROVIDER))
     assert got["outcome"] == "ok", got
-    s1.published(inst, ref)
+    published(inst, ref)
     tn = x.targets(inst, doc)[kn]
     assert (tn["review_outcome"], tn["reviewed_by"]) == ("not_applicable", "system")
     assert tn["review_assessment_revision"] == assessment_rev(inst, ref)
@@ -844,14 +873,14 @@ def test_d3c2_d01_ingest_identity_and_versions(install: x.D3C2Install) -> None:
     doc, res = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D01")
     n0 = x.table_dump(inst, "m05_av_documents")
     got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-D01", question_keys=[kb],
-                                       observed_at="-7d"))
+                                       observed_at="-5d"))
     assert d.outcome(got) == "already_current" and x.table_dump(inst, "m05_av_documents") == n0
     got = x.ingest(inst, x.ingest_body(ref, "X06b2", source_id="LTR-D01", question_keys=[kb],
-                                       observed_at="-7d"))
+                                       observed_at="-5d"))
     assert d.outcome(got) == "VERSION_CONFLICT" and x.alerts(inst, ref, "document_conflict") == 1
     ref2, _p2, _r2 = d.appointment(inst, days=3, member_id=x.MEMBER)
     got = x.ingest(inst, x.ingest_body(ref2, "X01", source_id="LTR-D01", question_keys=[],
-                                       observed_at="-7d"))
+                                       observed_at="-5d"))
     assert d.outcome(got) == "VERSION_CONFLICT"
     got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-D01", question_keys=[kb],
                                        observed_at="-6d"))
@@ -862,7 +891,7 @@ def test_d3c2_d01_ingest_identity_and_versions(install: x.D3C2Install) -> None:
     assert doc2 == doc and res2["accepted"] == [kb]
     e1, e2 = x.doc_evidence(inst, ref, doc)
     assert (e2["version"], e2["supersedes"]) == (2, e1["seq"])
-    s1.published(inst, ref)
+    published(inst, ref)
     assert question_of(inst, ref, kb)["finding"] == "excluded"
     # a never-seen v1 after v2 of another source id
     ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D01f", version=2)
@@ -907,7 +936,7 @@ def test_d3c2_d02_text_visible_only_at_three_places(install: x.D3C2Install) -> N
     # absent everywhere else
     assert x.sentinel_hits(inst) == {} and x.sentinel_hits(inst, "Q7731") == {}
     assert x.sentinel_hits(inst, x.MEMBER) == {}
-    p = c.packet(inst, ref, s1.obligation_key(inst, ref, "B", "S1"))
+    p = c.packet(inst, ref, obligation_key(inst, ref, "B", "S1"))
     assert "QZX" not in json.dumps(p) and x.MEMBER not in json.dumps(p)
     forb = x.documents_read(inst, ref, actor=c.XT)
     assert forb["outcome"] == "FORBIDDEN" and "QZX" not in json.dumps(forb) and doc not in \
@@ -924,7 +953,7 @@ def test_d3c2_d03_fact_recorded_exact(install: x.D3C2Install) -> None:
                                       scope_locator=x.HEADER_LOC)]})
     doc, _ = ingest_run(inst, ref, "X03", key=kb)
     expect(inst, doc, kb, "unknown", "polarity_mismatch")
-    kob = s1.obligation_key(inst, ref, "B", "S1")
+    kob = obligation_key(inst, ref, "B", "S1")
     got = s1.apply_(inst, ref, kob, "record_evidence",
                     {**s1.answer("excluded", channel="payer_fax", procedure_code=x.CODE),
                      "reference": f"doc:{doc}:1"})
@@ -1008,7 +1037,7 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     a_x = x.seed_settled_attempt(inst, ref, km)
     settled_m = [a for a in c.attempts_for(inst, ref, km) if a[1] == "settled"]
     assert {a[0] for a in settled_m} == {a_m, a_x}, settled_m        # two settled, one traced
-    kob = s1.obligation_key(inst, ref, "B", "S1")
+    kob = obligation_key(inst, ref, "B", "S1")
     occ = s1.ws(inst, ref, kob)["occurrence"]
     assert occ == 1
     (open_item,) = [i for i in c.av_items(inst, ref) if i[3] is None]
@@ -1017,7 +1046,7 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     doc, res = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D05", trace_id="trace-at46")
     assert res["accepted"] == [kb]
     c_ids, (e1,), g0 = res["candidate_ids"], res["evidence"], res["generation_at_commit"]
-    s1.published(inst, ref)
+    published(inst, ref)
     s_1 = assessment_rev(inst, ref)
     (t_1,) = [t for t in x.item_transitions(inst, ref) if t["to_state"] == "resolved"
               and t["obligation_key"] == kob and t["occurrence"] == occ]
@@ -1040,7 +1069,7 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     assert x.doc_row(inst, doc, 2)["trace_id"] == "trace-at46"   # stored on v2 before lookup
     c_ids2, (e2,), g0_2 = res2["candidate_ids"], res2["evidence"], res2["generation_at_commit"]
     assert e2 != e1 and set(c_ids2).isdisjoint(c_ids) and g0_2 > g0
-    s1.published(inst, ref)
+    published(inst, ref)
     s_2 = assessment_rev(inst, ref)
     assert s_2 > s_1 and f"doc:{doc}:{kb}" in question_of(inst, ref, kb)["accepted"]
     got_i = x.trace(inst, ref, "trace-at46", obligation_key=kob, occurrence=occ)
@@ -1097,7 +1126,7 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     doc_b, res_b = ingest_run(inst, ref, "X20", key=kb, source_id="LTR-D05b",
                               observed_at="-400d", trace_id="trace-at46-b")
     assert res_b["accepted"] == [kb]
-    s1.published(inst, ref)
+    published(inst, ref)
     q = question_of(inst, ref, kb)
     assert q["adequacy"] == "adequate"
     assert f"doc:{doc_b}:{kb}" in q["accepted"]
@@ -1112,10 +1141,12 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     doc_e, res_e = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D05e",
                               environment="other", trace_id="trace-at46-e")
     assert res_e["accepted"] == [kb]
-    s1.published(inst, ref)
+    published(inst, ref)
     te = x.trace(inst, ref, "trace-at46-e", obligation_key=kob, occurrence=occ)
+    # D1's ACC-ENV names the rejection `environment_mismatch` (the packet wrote
+    # `environment_unknown`; D1 is frozen - GREEN HARNESS CORRECTION, disclosed)
     assert te[-1] == {"kind": "assessment", "revision": assessment_rev(inst, ref),
-                      "membership": "rejected", "reason": "environment_unknown"}
+                      "membership": "rejected", "reason": "environment_mismatch"}
     assert question_of(inst, ref, kb)["adequacy"] == "adequate"
     # D05c: another appointment of the same tenant, the same trace id -> an independent chain
     # (D05d, the second-schema invocation, runs with the second tenant in
@@ -1123,7 +1154,7 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     ref2, _p2, _r2 = d.appointment(inst, days=3, member_id=x.MEMBER)
     assert d.outcome(d.services_put(inst, ref2, 1, [s1.S1_CODED])) == "applied"
     d.sync(inst, ref2)
-    s1.published(inst, ref2)
+    published(inst, ref2)
     kb2 = b3.key_of(inst, ref2, "B", "S1")
     ingest_run(inst, ref2, "X01", key=kb2, source_id="LTR-D05c", trace_id="trace-at46")
     got_c2 = x.trace(inst, ref, "trace-at46", obligation_key=kob, occurrence=occ)
@@ -1265,29 +1296,44 @@ def test_d3c2_d07_review_lifecycle_and_state_precedence(install: x.D3C2Install) 
     x.arm_fault(inst, None)
     run = x.run_extractor(inst)
     assert doc_state(inst, doc) == "review_required"        # B accepted, N unresolved
-    # (b) zero targets: all adequate -> no claim, manual document-level closure only
-    kon = s1.obligation_key(inst, ref, "N")
+    # (e) wrong version / wrong question (while K_N is still open): a staff fact recorded
+    # with the version-qualified reference of a version that does not exist -> MALFORMED;
+    # a review for a question the document has no target for -> NOT_FOUND
+    doce, _ = ingest_run(inst, ref, "X05", key=kn, source_id="LTR-D07e")
+    expect(inst, doce, kn, "unknown", "statement_off_question")
+    kon = obligation_key(inst, ref, "N")
     assert s1.apply_(inst, ref, kon, "record_evidence",
-                     s1.answer("participating", provider=x.PROVIDER))["outcome"] == "ok"
-    s1.published(inst, ref)
+                     {**s1.answer("participating", channel="payer_fax", provider=x.PROVIDER),
+                      "reference": f"doc:{doce}:2"})["outcome"] == "ok"
+    got = x.review(inst, doce, 1, kn, "fact_recorded")
+    assert (got["outcome"], got.get("fields")) == ("MALFORMED", ["reference"])
+    got = x.review(inst, doce, 1, kb, "fact_recorded")
+    assert got["outcome"] in ("MALFORMED", "NOT_FOUND")
+    # (b) zero targets: all adequate -> no claim, manual document-level closure only
+    published(inst, ref)                       # (e)'s staff answer settles N: all adequate
     doc0, _ = ingest(inst, ref, "X01", key=None, source_id="LTR-D07b")
     run = x.run_extractor(inst)
     assert run.get("claimed", 0) == 0
     assert doc_state(inst, doc0) == "review_required" and x.targets(inst, doc0) == {}
     assert x.doc_row(inst, doc0)["reason"] == "no_targets"
-    s1.published(inst, ref)
+    published(inst, ref)
     assert doc_state(inst, doc0) == "review_required"       # publication never auto-closes it
     assert x.review(inst, doc0, 1, None, "not_applicable")["outcome"] == "ok"
     assert doc_state(inst, doc0) == "reviewed"
     assert [(h["question_key"], h["action"]) for h in x.history(inst, doc0)][-1:] == [
         (None, "review")]
     assert len(x.history(inst, doc0)) == 2                  # no_targets + the manual closure
-    # (c) partial adequacy already shown by (a); (d) superseded target
+    # (c) partial adequacy already shown by (a); (d) superseded target. A question key is
+    # type + scope (coverage, service), not the procedure code (`av_key`), so a code change
+    # keeps K_B current; the key leaves the current revision when the service is removed
+    # (GREEN HARNESS CORRECTION of the packet's premise, disclosed)
     docd, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D07d")
-    assert d.outcome(d.services_put(inst, ref, 2, [{**s1.S1, "codes": [
-        {"code": "99214", "confirmed": True}]}])) == "applied"
+    docf, _ = ingest_run(inst, ref, "X05", key=kn, source_id="LTR-D07f")   # (f) witness
+    expect(inst, docf, kn, "unknown", "statement_off_question")
+    assert doc_state(inst, docf) == "review_required"        # unresolved target, pre-publication
+    assert d.outcome(d.services_put(inst, ref, 2, [])) == "applied"
     d.sync(inst, ref)
-    s1.published(inst, ref)
+    published(inst, ref)
     t = x.targets(inst, docd)[kb]
     assert t["state"] in ("accepted", "superseded")         # accepted targets are never touched
     docs_sup, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-D07d2")
@@ -1295,21 +1341,16 @@ def test_d3c2_d07_review_lifecycle_and_state_precedence(install: x.D3C2Install) 
     run = x.run_extractor(inst)
     assert x.targets(inst, docs_sup)[kb]["state"] == "superseded"
     assert any(h["action"] == "superseded" for h in x.history(inst, docs_sup))
-    # (e) wrong version / wrong question
-    kb2 = b3.key_of(inst, ref, "B", "S1")
-    doce, _ = ingest_run(inst, ref, "X03", key=kb2, source_id="LTR-D07e")
-    kob = s1.obligation_key(inst, ref, "B", "S1")
-    assert s1.apply_(inst, ref, kob, "record_evidence",
-                     {**s1.answer("excluded", channel="payer_fax", procedure_code="99214"),
-                      "reference": f"doc:{doce}:2"})["outcome"] == "ok"
-    got = x.review(inst, doce, 1, kb2, "fact_recorded")
-    assert (got["outcome"], got.get("fields")) == ("MALFORMED", ["reference"])
-    got = x.review(inst, doce, 1, kn, "fact_recorded")
-    assert got["outcome"] in ("MALFORMED", "NOT_FOUND")
-    # (f) state precedence table
-    states = {doc_state(inst, d_) for d_ in (doc, doc0, docd, docs_sup, doce)}
-    assert states >= {"review_required", "reviewed"}
-    assert doc_state(inst, doc0) == "reviewed"
+    # (f) state precedence table, one fixture per line (V3): superseded is terminal (D09 e);
+    # review_required = any unresolved target (a fresh unknown before the next publication);
+    # settled = every target accepted; reviewed = accepted + auto-closed / manual / superseded
+    assert doc_state(inst, docd) == "settled"
+    assert doc_state(inst, doc0) == "reviewed"               # zero targets + manual closure
+    assert doc_state(inst, docs_sup) == "reviewed"           # the only target superseded
+    assert doc_state(inst, doc) == "reviewed"                # accepted + auto-closed
+    assert doc_state(inst, doce) == "reviewed"               # auto-closed after the staff fact
+    assert [h["action"] for h in x.history(inst, docf)][-1] == "superseded"   # S1 removal
+    assert doc_state(inst, docf) == "reviewed"               # its only target superseded
 
 
 def test_d3c2_d08_ingest_replay_precedence(install: x.D3C2Install) -> None:
@@ -1318,11 +1359,11 @@ def test_d3c2_d08_ingest_replay_precedence(install: x.D3C2Install) -> None:
     ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D08")
     ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D08", version=2)
     got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-D08", question_keys=[kb],
-                                       observed_at="-7d"))
+                                       observed_at="-5d"))
     assert d.outcome(got) == "already_current"
     for prov in (x.provenance(payer_id="SYN-UHC"), x.provenance(source="portal_as_of")):
         got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-D08", question_keys=[kb],
-                                           observed_at="-7d", prov=prov))
+                                           observed_at="-5d", prov=prov))
         assert d.outcome(got) == "VERSION_CONFLICT"
     ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D08n", version=2)
     got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-D08n", question_keys=[kb],

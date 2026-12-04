@@ -176,9 +176,18 @@ def test_d3c2_g03_constant_tables() -> None:
     assert not (domain & phrase_tokens), domain & phrase_tokens   # whole-token disjoint
     assert set(m.N_SELF_SUFFICIENT) == {"in-network", "out-of-network"}
     assert tuple(m.REASONS) == x.REASONS
+    # GREEN CORRECTION (disclosed, 2026-12-04): the packet's §1.1 lists A `approved` among the
+    # findings "reused from av_slice3_units.FINDINGS", but that frozen constant is
+    # ('required', 'not_required', 'conditional') and may not change (t186 renders it). The
+    # validator's per-type set is therefore `FINDINGS_BY_TYPE_V1` = FINDINGS by identity plus
+    # A `approved` (the finding the D3c-1 staff contract already admits) - pinned exactly.
+    assert set(m.FINDINGS_BY_TYPE_V1) == set(FINDINGS)
+    for t in FINDINGS:
+        extra = tuple(f for f in m.FINDINGS_BY_TYPE_V1[t] if f not in FINDINGS[t])
+        assert extra == (("approved",) if t == "A" else ()), (t, extra)
     for t, entries in m.FINDING_PHRASES_V1.items():
         for _p, finding in entries:
-            assert finding in FINDINGS[t], (t, finding)
+            assert finding in m.FINDINGS_BY_TYPE_V1[t], (t, finding)
     assert "prior authorization" in {p.lower() for p in m.DOMAIN_TOKENS_V1["A"]} \
         or "authorization" in m.DOMAIN_TOKENS_V1["A"]
     assert "prior" not in {c.lower() for c in m.HISTORICAL_CUES_V1}   # freeze: 'prior' is domain

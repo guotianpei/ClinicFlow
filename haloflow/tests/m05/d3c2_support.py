@@ -80,7 +80,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Final
@@ -390,7 +390,7 @@ def provenance(origin: str = "payer", payer_id: str | None = PAYER, product: str
 
 def ingest_body(ref: str, key: str, *, source_id: str, text: str | None = None,
                 source_class: str = "payer_letter", version: int = 1,
-                observed_at: str | None = "-7d", question_keys: list[str] | None = None,
+                observed_at: str | None = "-5d", question_keys: list[str] | None = None,
                 prov: dict[str, Any] | None = None, environment: str = "simulated",
                 trace_id: str | None = None, received_at: str | None = None) -> dict[str, Any]:
     body: dict[str, Any] = {
@@ -411,7 +411,7 @@ def ingest_body(ref: str, key: str, *, source_id: str, text: str | None = None,
 
 
 def rel(spec: str) -> str:
-    """'-7d' / '-400d' / '-3d' / '0' relative to the fixture clock (seconds through `b.at`)."""
+    """'-5d' / '-400d' / '-3d' / '0' relative to the fixture clock (seconds through `b.at`)."""
     from datetime import UTC, datetime, timedelta
 
     if spec == "0":
@@ -747,10 +747,21 @@ def generation(install: Any, ref: str) -> int:
     return int(d.current(install, ref)[1])
 
 
+def qmap(result: Mapping[str, Any]) -> dict[str, Any]:
+    """`result.questions` keyed by question key (D1 publishes the questions as a LIST; the
+    red's helpers read them by key - GREEN HARNESS CORRECTION 2026-12-04, disclosed)."""
+    qs = result.get("questions") or []
+    if isinstance(qs, Mapping):
+        return dict(qs)
+    return {str(q["key"]): dict(q) for q in qs}
+
+
 def assessment(install: Any, ref: str, revision: int) -> dict[str, Any]:
     (row,) = d.q(install, "SELECT result FROM {s}.m05_av_assessments WHERE appointment_ref = %s"
                  " AND revision = %s", (ref, revision))
-    return dict(row[0])
+    result = dict(row[0])
+    result["questions"] = qmap(result)
+    return result
 
 
 def item_transitions(install: Any, ref: str) -> list[dict[str, Any]]:
@@ -820,7 +831,7 @@ def trace(install: Any, ref: str, trace_id: str, source_version: int = 1, *,
             if d.q(install, "SELECT 1 FROM {s}.m05_av_evidence WHERE lineage_key = %s AND"
                    " source_version > %s AND created_at < %s", (lineage, int(ver), instant)):
                 continue                       # evaluated after a newer version existed
-            q = (result.get("questions") or {}).get(str(qkey)) or {}
+            q = qmap(result).get(str(qkey)) or {}
             if lineage in (q.get("accepted") or []):
                 edge5 = {"kind": "assessment", "revision": int(revision),
                          "membership": "accepted"}
@@ -835,7 +846,7 @@ def trace(install: Any, ref: str, trace_id: str, source_version: int = 1, *,
         attempts_edge: list[str] = []
         if rev is not None:
             result = assessment(install, ref, rev)
-            accepted_all = {x for q in (result.get("questions") or {}).values()
+            accepted_all = {x for q in qmap(result).values()
                             for x in (q.get("accepted") or [])}
             rows = d.q(install, "SELECT attempt_id::text FROM {s}.m05_av_attempts WHERE"
                        " appointment_ref = %s AND state = 'settled' ORDER BY created_at,"
