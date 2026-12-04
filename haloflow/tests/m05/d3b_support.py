@@ -606,8 +606,15 @@ async def worker_runtime(install: d.D3AInstall) -> AsyncIterator[tuple[Any, Any]
                 pool=pool, control_store=PsycopgControlStore(pool),
                 migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
                 provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
-            registry=d3b_registry(), catalog=d3b_catalog(),
-            supported_schema_versions=d3b_supported(),
+            # D3c-1 (disclosed, additive): an install that composes its own registry (the
+            # E3a precedent) runs its worker on it; the D3b tenants are unchanged
+            registry=(install.runtime_registry() if hasattr(install, "runtime_registry")
+                      else d3b_registry()),
+            catalog=(install.runtime_catalog() if hasattr(install, "runtime_catalog")
+                     else d3b_catalog()),
+            supported_schema_versions=(frozenset({int(install.runtime_target)})
+                                       if hasattr(install, "runtime_target")
+                                       else d3b_supported()),
             activation_policy=ActivationPolicy.ENFORCE)
 
         async def context() -> Any:

@@ -84,6 +84,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -125,6 +126,11 @@ def result_for(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         return {"status": "answered",
                 "answers": [_answer(q["question_key"], NEGATIVE.get(q.get("type", "M"), "inactive"))
                             for q in questions]}
+    if base == "inconclusive":
+        # D3c-1 C1 (additive; no slice-3 row uses it): the ordinary answered result whose
+        # finding is the explicit `inconclusive`, for every requested question
+        return {"status": "answered",
+                "answers": [_answer(q["question_key"], "inconclusive") for q in questions]}
     if base == "partial":
         wanted = set(kind.split(":", 1)[1].split(",")) if ":" in kind else set()
         answers = [_answer(q["question_key"], POSITIVE.get(q.get("type", "M"), "active"))
@@ -171,6 +177,26 @@ class FileSimPayer:
                          "receipts": [], "refused": [], "requests": [], "lookups": [],
                          "per_op": {}, "clock": {"db_offset": 0.0, "payer_skew": 0.0,
                                                  "payer_pinned": None}})
+
+    # -- the script, editable after construction (D3c-1 C04; persisted like the rest) ----------
+    class _Script:
+        def __init__(self, payer: FileSimPayer) -> None:
+            self._payer = payer
+
+        def __setitem__(self, key: tuple[str, int], kind: str) -> None:
+            with self._payer._held() as state:  # noqa: SLF001
+                state["script"][f"{key[0]}|{key[1]}"] = kind
+
+        def update(self, items: dict[tuple[str, int], str]) -> None:
+            for key, kind in items.items():
+                self[key] = kind
+
+        def get(self, key: tuple[str, int], default: Any = None) -> Any:
+            return self._payer._read()["script"].get(f"{key[0]}|{key[1]}", default)  # noqa: SLF001
+
+    @property
+    def script(self) -> FileSimPayer._Script:
+        return FileSimPayer._Script(self)
 
     # -- persistence ----------------------------------------------------------------------
     @contextmanager
@@ -324,15 +350,22 @@ class SimPayer3(b.SimPayer):
 
 
 def job_file(install: d.D3AInstall, payer: FileSimPayer, ref: str, key: str, worker: str, *,
-             path: Path, barrier: Path | None = None, hold_s: float = 30.0) -> Path:
+             path: Path | None = None, barrier: Path | str | None = None, hold_s: float = 30.0,
+             barrier_kind: str = "dispatched") -> Path:
     """Everything a FRESH process needs to run one `run_question` against the retained
-    tenant and the shared payer file. Conninfos only; no secrets beyond the test roles."""
+    tenant and the shared payer file. Conninfos only; no secrets beyond the test roles.
+    D3c-1 (additive): `barrier_kind="after_accept"` blocks AFTER the payer accepted (the
+    receipt is written, the reply not yet settled) by writing the barrier FILE; a D3c
+    install (D3c target) is carried as `composition` so the fresh process composes it."""
+    path = path or payer.path.with_name(f"job-{worker[-4:]}-{uuid.uuid4().hex[:8]}.json")
+    composition = "d3c" if int(getattr(install, "runtime_target", 0)) >= 205 else "d3b"
     path.write_text(json.dumps({
         "admin": install.ids.admin, "logins": dict(install.ids.logins),
         "tenant": list(install.tenant), "ref": ref, "key": key, "worker": worker,
         "payer": str(payer.path), "transport_ref": payer.transport_ref,
         "guarantees": sorted(payer.guarantees),
-        "barrier": str(barrier) if barrier else None, "hold_s": hold_s,
+        "barrier": str(barrier) if barrier else None, "barrier_kind": barrier_kind,
+        "hold_s": hold_s, "composition": composition,
         "tests_dir": str(Path(__file__).resolve().parent.parent)}))
     return path
 

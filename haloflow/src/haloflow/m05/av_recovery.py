@@ -83,7 +83,9 @@ _CLASSES: Final = frozenset({"transient", "permanent", "unsupported", "access_de
                              "malformed", "scope_mismatch"})
 _REFUSALS: Final = frozenset({"route_blocked", "connection_issue", "retry_exhausted",
                               "retry_deadline_passed", "retry_not_due", "route_unavailable",
-                              "missing_input"})
+                              "missing_input",
+                              # D3c-1 (additive): the appointment deadline and the C1 cap
+                              "deadline_passed", "inconclusive_exhausted"})
 _CODE: Final = re.compile(r"[a-z0-9_.-]{1,64}")
 
 

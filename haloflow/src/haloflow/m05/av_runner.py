@@ -89,3 +89,10 @@ def evaluate_snapshot(snapshot: Mapping[str, Any], evaluation_instant: str) -> d
     reference["tzdata"] = {"release": zones.release, "digest": zones.digest}
     request["snapshots"]["reference"] = reference
     return dict(evaluate(request, zones=zones))
+
+
+async def reassess_one(context: Any, appointment_ref: Any, *, publisher: Any) -> dict[str, Any]:
+    """D3c-1: one runner pass over an appointment through the publisher (snapshot ->
+    evaluate -> publish_v2 -> openings -> items, one transaction). The publisher is passed
+    in: this module holds no gateway of its own."""
+    return dict(await publisher.publish(context, appointment_ref))

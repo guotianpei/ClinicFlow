@@ -18,6 +18,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 
 def main(argv: list[str]) -> int:
@@ -35,16 +36,38 @@ def main(argv: list[str]) -> int:
     ids = m02_support.Identities(admin=job["admin"], logins=dict(job["logins"]))
     install = b.D3BInstall(ids, (job["tenant"][0], job["tenant"][1]))
     install._attempted = True  # noqa: SLF001 - the tenant is already provisioned
+    if job.get("composition") == "d3c":           # D3c-1: a tenant at target 205
+        import d3c_support as c  # noqa: PLC0415
+
+        install.runtime_target = c.D3C_TARGET  # type: ignore[attr-defined]
+        install.runtime_registry = c.d3c_registry  # type: ignore[attr-defined]
+        install.runtime_catalog = c.d3c_catalog  # type: ignore[attr-defined]
     payer = b3.FileSimPayer(job["payer"], create=False, transport_ref=job["transport_ref"],
                             guarantees=tuple(job["guarantees"]))
     barrier = Path(job["barrier"]) if job.get("barrier") else None
+    barrier_kind = str(job.get("barrier_kind") or "dispatched")
 
     async def before_submit(attempt_id: str) -> None:
-        if barrier is None:
+        if barrier is None or barrier_kind != "dispatched":
             return
         (barrier / "dispatched").write_text(attempt_id)
         while not (barrier / "go").exists():
             await asyncio.sleep(0.05)
+
+    if barrier is not None and barrier_kind == "after_accept":
+        # D3c-1 C04: block right after the payer accepted (receipt written, reply lost or
+        # not yet settled) - the barrier FILE tells the parent, which SIGKILLs this process
+        original_submit = payer.submit
+
+        async def submit(attempt_id: str, request: Any) -> Any:
+            try:
+                return await original_submit(attempt_id, request)
+            finally:
+                barrier.write_text(str(attempt_id))
+                while True:
+                    await asyncio.sleep(0.05)
+
+        payer.submit = submit  # type: ignore[method-assign]
 
     async def run() -> str:
         # `b.run_once` typed for the in-process SimPayer; same body with the file payer.
