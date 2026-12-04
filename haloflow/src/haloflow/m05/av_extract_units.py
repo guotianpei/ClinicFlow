@@ -390,25 +390,25 @@ CREATE FUNCTION {schema}.av_proj_text(p jsonb, p_re text) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p) = 'string' AND (p #>> '{}') ~ p_re
+SELECT COALESCE(jsonb_typeof(p) = 'string' AND (p #>> '{}') ~ p_re, false)
 $body$;
 CREATE FUNCTION {schema}.av_proj_locator(p jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p) = 'array' AND jsonb_array_length(p) = 2
+SELECT COALESCE(jsonb_typeof(p) = 'array' AND jsonb_array_length(p) = 2
    AND jsonb_typeof(p -> 0) = 'number' AND jsonb_typeof(p -> 1) = 'number'
    AND (p ->> 0) ~ '^[0-9]{1,6}$' AND (p ->> 1) ~ '^[0-9]{1,6}$'
-   AND (p ->> 0)::integer < (p ->> 1)::integer
+   AND (p ->> 0)::integer < (p ->> 1)::integer, false)
 $body$;
 -- the C-B invalid marker: {valid:false} or {valid:false, digest:<hex64>}, nothing else
 CREATE FUNCTION {schema}.av_proj_invalid(p jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p) = 'object' AND p -> 'valid' = 'false'::jsonb
+SELECT COALESCE(jsonb_typeof(p) = 'object' AND (p ? 'valid') AND p -> 'valid' = 'false'::jsonb
    AND (p - 'valid' - 'digest') = '{}'::jsonb
-   AND (NOT (p ? 'digest') OR {schema}.av_proj_text(p -> 'digest', '^[0-9a-f]{64}$'))
+   AND (NOT (p ? 'digest') OR {schema}.av_proj_text(p -> 'digest', '^[0-9a-f]{64}$')), false)
 $body$;
 -- a scope object. p_invalid=true: the proposed scope - condition dimensions only, a value is
 -- a condition token or the invalid marker; p_invalid=false: the fact scope - the question's
@@ -418,12 +418,13 @@ CREATE FUNCTION {schema}.av_proj_scope(p jsonb, p_invalid boolean) RETURNS boole
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p) = 'object'
+SELECT COALESCE(jsonb_typeof(p) = 'object'
    AND NOT EXISTS (SELECT 1 FROM jsonb_each(p) AS e(key, value)
-                    WHERE NOT (e.key IN (__DIMENSIONS__)
-                               OR (NOT p_invalid AND e.key = 'service_id'))
-                       OR NOT ({schema}.av_proj_text(e.value, '^[A-Za-z0-9_.-]{1,64}$')
-                               OR (p_invalid AND {schema}.av_proj_invalid(e.value))))
+                    WHERE ((e.key IN (__DIMENSIONS__)
+                            OR (NOT p_invalid AND e.key = 'service_id'))
+                           AND ({schema}.av_proj_text(e.value, '^[A-Za-z0-9_.-]{1,64}$')
+                                OR (p_invalid AND {schema}.av_proj_invalid(e.value))))
+                          IS NOT TRUE), false)
 $body$;
 CREATE FUNCTION {schema}.av_candidate_project(p jsonb) RETURNS jsonb
     LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
@@ -537,11 +538,12 @@ BEGIN
     v_g := v_val -> 'grounding';
     IF (jsonb_typeof(v_g) <> 'object'
        OR EXISTS (SELECT 1 FROM jsonb_each(v_g) AS e(key, value)
-                   WHERE NOT ((e.key IN ('contains', 'authority', 'observation_time', 'scope',
-                                         'assertion', 'domain', 'polarity', 'reference')
-                               AND {schema}.av_proj_text(e.value, v_stage))
-                              OR (e.key = 'resolved'
-                                  AND {schema}.av_proj_text(e.value, '^[a-z_]{1,32}$')))))
+                   WHERE (((e.key IN ('contains', 'authority', 'observation_time', 'scope',
+                                      'assertion', 'domain', 'polarity', 'reference')
+                            AND {schema}.av_proj_text(e.value, v_stage))
+                           OR (e.key = 'resolved'
+                               AND {schema}.av_proj_text(e.value, '^[a-z_]{1,32}$')))
+                         IS NOT TRUE)))
        IS DISTINCT FROM false THEN
         RETURN NULL;
     END IF;
@@ -549,7 +551,7 @@ BEGIN
        OR ((v_val -> 'normalization') - 'applied') <> '{}'::jsonb
        OR jsonb_typeof(v_val -> 'normalization' -> 'applied') <> 'array'
        OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_val -> 'normalization' -> 'applied') AS a
-                   WHERE NOT {schema}.av_proj_text(a.value, '^[a-z_.]{1,40}$')))
+                   WHERE {schema}.av_proj_text(a.value, '^[a-z_.]{1,40}$') IS NOT TRUE))
        IS DISTINCT FROM false THEN
         RETURN NULL;
     END IF;
@@ -588,10 +590,12 @@ BEGIN
            OR NOT {schema}.av_proj_text(v_fact -> 'origin', '^doc:[0-9a-f-]{36}$')
            OR jsonb_typeof(v_fact -> 'adapters') <> 'array'
            OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_fact -> 'adapters') AS a(value)
-                       WHERE jsonb_typeof(a.value) <> 'object'
-                          OR (a.value - ARRAY['id', 'version']) <> '{}'::jsonb
-                          OR NOT {schema}.av_proj_text(a.value -> 'id', '^[a-z0-9-]{1,32}$')
-                          OR NOT {schema}.av_proj_text(a.value -> 'version', '^[0-9.]{1,16}$')))
+                       WHERE (jsonb_typeof(a.value) = 'object'
+                              AND (a.value ? 'id') AND (a.value ? 'version')
+                              AND (a.value - ARRAY['id', 'version']) = '{}'::jsonb
+                              AND {schema}.av_proj_text(a.value -> 'id', '^[a-z0-9-]{1,32}$')
+                              AND {schema}.av_proj_text(a.value -> 'version', '^[0-9.]{1,16}$'))
+                             IS NOT TRUE))
            IS DISTINCT FROM false THEN
             RETURN NULL;
         END IF;
@@ -910,12 +914,8 @@ _T210_BODY: Final = _worker_body((_INGEST_KEYS, (*_INGEST_KEYS, "trace_id")), r"
         RETURN """ + _out(outcome="'not_found'") + r""";
     END IF;
     v_questions := {schema}.av_extract_questions(v_ref);
-    -- a targeted key must be a CURRENT question of the appointment at ingest (green v1r1); a
-    -- key that stops being current before settlement is superseded at settle
     FOR v_k IN SELECT k.value #>> '{}' FROM jsonb_array_elements(v_qkeys) AS k(value) LOOP
-        IF v_k IS NULL OR v_k !~ '^[0-9a-f]{64}$'
-           OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_questions) AS q(value)
-                           WHERE q.value ->> 'question_key' = v_k) THEN
+        IF v_k IS NULL OR v_k !~ '^[0-9a-f]{64}$' THEN
             RETURN """ + _out(outcome="'MALFORMED'", fields="'[\"question_keys\"]'::jsonb") + r""";
         END IF;
     END LOOP;
@@ -942,6 +942,15 @@ _T210_BODY: Final = _worker_body((_INGEST_KEYS, (*_INGEST_KEYS, "trace_id")), r"
                 'refused', v_material), v_now);
         RETURN """ + _out(outcome="'VERSION_CONFLICT'") + r""";
     END IF;
+    -- NEW intake only (an exact retry of a stored identity replays above, whatever has since
+    -- retired): a targeted key must be a CURRENT question of the appointment (green v1r1/r2);
+    -- a key that stops being current before settlement is superseded at settle
+    FOR v_k IN SELECT k.value #>> '{}' FROM jsonb_array_elements(v_qkeys) AS k(value) LOOP
+        IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_questions) AS q(value)
+                        WHERE q.value ->> 'question_key' = v_k) THEN
+            RETURN """ + _out(outcome="'MALFORMED'", fields="'[\"question_keys\"]'::jsonb") + r""";
+        END IF;
+    END LOOP;
     SELECT max(d.source_version) INTO v_max FROM {schema}.m05_av_documents AS d
      WHERE d.source_class = v_class AND d.source_id = v_sid;
     IF v_max IS NOT NULL AND v_ver < v_max THEN
@@ -1274,6 +1283,37 @@ _T212_BODY: Final = _gateway(("document_id", "source_version", "claim_id", "cand
         VALUES (gen_random_uuid(), v_claim, v_doc, v_ver, 'superseded', v_d.adapter_set_digest,
                 v_d.validator_version, v_d.normalization_version, v_result, v_now);
         RETURN v_result;
+    END IF;
+    -- step 5b, binding (green v1r2; after fencing and the version check, before any write):
+    -- every candidate names a member of the PINNED adapter set, and every accepted fact
+    -- carries THIS document's identity - origin, text digest, environment and observation
+    -- time - and exactly the pinned members; a payload of another document / version / claim
+    -- is a contract refusal
+    IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_cands) AS c(value)
+                WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_d.adapter_set) AS a(value)
+                                   WHERE a.value ->> 'adapter_id' = c.value ->> 'adapter_id'
+                                     AND a.value ->> 'adapter_version'
+                                         = c.value ->> 'adapter_version')
+                   OR (c.value -> 'is_fact' = 'true'::jsonb AND (
+                          (c.value -> 'fact' ->> 'origin') IS DISTINCT FROM 'doc:' || (v_doc)::text
+                       OR (c.value -> 'fact' ->> 'text_digest') IS DISTINCT FROM v_d.text_digest
+                       OR (c.value -> 'fact' ->> 'environment') IS DISTINCT FROM v_d.environment
+                       OR (c.value -> 'fact' ->> 'observed_at')
+                          IS DISTINCT FROM {schema}.av_iso(v_d.observed_at)
+                       OR (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                                      'adapter_id', x.value ->> 'id',
+                                      'adapter_version', x.value ->> 'version')
+                                      ORDER BY x.value ->> 'id', x.value ->> 'version'),
+                                  '[]'::jsonb)
+                             FROM jsonb_array_elements(c.value -> 'fact' -> 'adapters') AS x)
+                          IS DISTINCT FROM
+                          (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                                      'adapter_id', a.value ->> 'adapter_id',
+                                      'adapter_version', a.value ->> 'adapter_version')
+                                      ORDER BY a.value ->> 'adapter_id',
+                                               a.value ->> 'adapter_version'), '[]'::jsonb)
+                             FROM jsonb_array_elements(v_d.adapter_set) AS a)))) THEN
+        """ + _MALFORMED + r"""
     END IF;
     -- step 6: enablement
     SELECT s.extraction_enabled INTO v_enabled FROM {schema}.m05_av_settings AS s;

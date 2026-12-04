@@ -1541,13 +1541,15 @@ def test_d3c2_c01_stale_settlement_serialized_with_reclaim_and_scoped_attempts(
     kb = k["B"]
     # a committed document whose delivered payload can be re-used
     doc_a, res_a = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C01a")
-    payload = x.idem_row(inst, doc_a)["result"]["candidates"]
+    payload_a = x.idem_row(inst, doc_a)["result"]["candidates"]
     c_a = x.idem_row(inst, doc_a)["claim_id"]
     # C01a
     x.arm_fault(inst, "pause_after_claim")
     doc, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C01")
-    c1 = x.claim(inst, owner="w1")["documents"][0]["claim_id"]
+    row = x.claim(inst, owner="w1")["documents"][0]
+    c1 = row["claim_id"]
     x.arm_fault(inst, None)
+    payload = x.own_candidates(row)                       # the document's OWN candidates (v1r2)
     d.q(inst, "UPDATE {s}.m05_av_documents SET lease_until = clock_timestamp() - interval"
         " '1 second' WHERE document_id = %s", (doc,))
     box: dict[str, Any] = {}
@@ -1583,14 +1585,14 @@ def test_d3c2_c01_stale_settlement_serialized_with_reclaim_and_scoped_attempts(
     assert len(x.doc_evidence(inst, ref, doc)) == 1
     # C01b: another document's committed claim id against doc B (pending, never claimed)
     doc_b, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C01b")
-    got = _deliver(inst, doc_b, 1, c_a, payload)
+    got = _deliver(inst, doc_b, 1, c_a, payload_a)        # fencing answers before binding
     assert (got["outcome"], got["document_id"]) == ("CLAIM_LOST", doc_b), got
     assert x.idempotency(inst, doc_b) is None and x.candidates(inst, doc_b) == []
     assert x.doc_row(inst, doc_b)["state"] == "pending"
     assert [(a["document_id"], a["outcome"]) for a in x.attempts(inst, doc_b)] == [
         (doc_b, "claim_lost")]
     assert x.idem_row(inst, doc_a)["claim_id"] == c_a               # A untouched
-    got2 = _deliver(inst, doc_b, 1, c_a, payload)                   # the saved B outcome
+    got2 = _deliver(inst, doc_b, 1, c_a, payload_a)                 # the saved B outcome
     assert got2 == got and len(x.attempts(inst, doc_b)) == 1
 
 
