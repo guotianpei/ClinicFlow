@@ -6,7 +6,11 @@ delta (2a90f0ae...8e41) + Codex's freeze `codex_d3c2-test-packet-v1r2-freeze.md`
 D09(h)); D3c-2 architecture v1 (d03ae37a...) + v1r1 (69ecc25f...) + v1r2 (9298940c...) as
 aligned by `codex_d3c2-architecture-v1r2-review.md` (818826ae...). Builds on D3c-1 (main
 1e2bd06, code 0f72a60, target t208). Synthetic only; no model, network, screen, real EHR or
-patient message.
+patient message. Red v1r1 (2026-12-04, answers `codex_d3c2-red-v1-review.md`): the adapter
+inputs are captured by a TEST-OWNED spy at the `extract()` boundary (no worker seam), the
+D05 distractor is a SETTLED attempt, the D06 claimant is a fresh process
+(`d3c2_restart_runner.py`, delivered with the red), the cross-tenant rows use a second
+provisioned tenant.
 
 D3C-2 INTERFACE PINS (what the D3c-2 source must provide; every row is class B until it
 exists, except G01 which passes on the unextended baseline):
@@ -40,16 +44,19 @@ Registry / catalogue
   extract_claim`, `m05.verification.extract_settle`, `m05.verification.documents` (READ),
   `m05.verification.document_review`.
 - Python: `haloflow.m05.av_extract` (pure: `CanonicalInput`, `AdapterOutput`,
-  `ExtractionAdapter`, `AdapterFailure`, `PatternStubAdapter` ('stub-pattern'/'1'),
-  `TableStubAdapter` ('stub-table'/'1' and '2'; module-level `SCRIPTS: dict[text_digest ->
-  AdapterOutput | Fault]`), `validate_candidates(canonical, outputs, *, trusted, now)`, the
+  `ExtractionAdapter` (`extract(self, canonical, *, deadline_seconds)`), `AdapterFailure`,
+  `PatternStubAdapter` ('stub-pattern'/'1'), `TableStubAdapter` ('stub-table'/'1' and '2';
+  module-level `SCRIPTS: dict[text_digest -> AdapterOutput | Fault]`; both classes carry
+  `adapter_id`), `validate_candidates(canonical, outputs, *, trusted, now)`, the
   constant tables FINDING_PHRASES_V1, DOMAIN_TOKENS_V1, N_SELF_SUFFICIENT, ASSERTION_V1,
   HEDGE_CUES_V1, CONDITIONAL_OPENERS, IMPERATIVE_CUES_V1, NEGATION_CUES, HISTORICAL_CUES_V1,
   NORMALIZATION_V1, AUTHORITY_V1, AUTH_REF_RE, AUTH_LABELS_V1, REASONS, VALIDATOR_VERSION,
   NORMALIZATION_VERSION), `haloflow.m05.av_extract_worker.AppointmentVerificationExtractor
   (foundation)` with `.run_once(context) -> {claimed, settled: [...]}` and the counted seam
-  `EXTRACTOR_CALLS`; `haloflow.m05.av_extract_units` (D3C2_TENANT_MIGRATIONS,
-  D3C2_INSTALLED_STATE_PROFILES, D3C2_TEST_PROFILE_SQL, D3C2_TARGET = 215).
+  `EXTRACTOR_CALLS` (no `ADAPTER_INPUTS`: inputs are observed only by the test spy, so no
+  module retains canonical text after return); `haloflow.m05.av_extract_units`
+  (D3C2_TENANT_MIGRATIONS, D3C2_INSTALLED_STATE_PROFILES, D3C2_TEST_PROFILE_SQL,
+  D3C2_TARGET = 215).
 
 Settle response: {outcome: committed|replayed|SETTLE_CONFLICT|DISABLED|SUPERSEDED|CLAIM_LOST,
 accepted: [question_key], evidence: [seq], candidate_ids: [id], generation_at_commit: int}.
@@ -66,11 +73,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import json
 import os
+import subprocess
+import sys
+import time
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any, Final
 
 import d3a_support as d
@@ -557,18 +569,56 @@ def run_extractor(install: Any, *, owner: str = "ext-1") -> dict[str, Any]:
     return got
 
 
-def adapter_inputs() -> list[dict[str, Any]]:
-    """Counted test seam: `haloflow.m05.av_extract_worker.ADAPTER_INPUTS` keeps the last
-    canonical inputs handed to adapters (D02, X09: no member id, no provenance)."""
-    return list(importlib.import_module("haloflow.m05.av_extract_worker").ADAPTER_INPUTS)
+@contextmanager
+def adapter_spy() -> Iterator[list[dict[str, Any]]]:
+    """TEST-OWNED spy at the adapter boundary (X09, D02; Codex red review): wraps
+    `PatternStubAdapter.extract` and `TableStubAdapter.extract` for the lifetime of the
+    `with` block and records `{adapter_id, adapter_version, canonical}` per call, where
+    `canonical` is a plain-dict deep copy of the `CanonicalInput` the worker handed over.
+    Nothing in the product retains inputs after return; the originals are restored on exit."""
+    import copy
+    import dataclasses
+
+    mod = importlib.import_module("haloflow.m05.av_extract")
+    calls: list[dict[str, Any]] = []
+    originals: list[tuple[Any, Any]] = []
+
+    def plain(value: Any) -> Any:
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return dataclasses.asdict(value)
+        if hasattr(value, "model_dump"):
+            return value.model_dump()
+        if hasattr(value, "_asdict"):
+            return dict(value._asdict())
+        return copy.deepcopy(value)
+
+    for cls in (mod.PatternStubAdapter, mod.TableStubAdapter):
+        original = cls.extract
+
+        def wrapped(self: Any, canonical: Any, *args: Any, _orig: Any = original,
+                    **kwargs: Any) -> Any:
+            calls.append({"adapter_id": str(getattr(self, "adapter_id", type(self).__name__)),
+                          "adapter_version": str(getattr(self, "adapter_version", "")),
+                          "canonical": plain(canonical)})
+            return _orig(self, canonical, *args, **kwargs)
+
+        originals.append((cls, original))
+        cls.extract = wrapped  # type: ignore[method-assign]
+    try:
+        yield calls
+    finally:
+        for cls, original in originals:
+            cls.extract = original  # type: ignore[method-assign]
 
 
-# --- fixtures: an unrelated earlier attempt; the B28 kill helper -------------------------------
+# --- fixtures: an unrelated earlier SETTLED attempt; the D06 claimant process ----------------
 
 
-def seed_failed_attempt(install: Any, ref: str, question_key: str) -> str:
-    """FIXTURE (D05 distractor): a terminal `failed` M attempt created BEFORE the trace
-    document, contributing no evidence - the identity join of edge 1 must exclude it."""
+def seed_settled_attempt(install: Any, ref: str, question_key: str) -> str:
+    """FIXTURE (D05 distractor, Codex red review): a SETTLED M attempt created BEFORE the
+    trace document, of a superseded operation, whose own-key lineage `av:<id>` is in no
+    assessment's accepted set. Edge 1 selects settled attempts, so only the accepted-lineage
+    identity join excludes it - a trace that lists every settled attempt lists this one."""
     from psycopg import sql
 
     attempt_id = str(uuid.uuid4())
@@ -577,23 +627,43 @@ def seed_failed_attempt(install: Any, ref: str, question_key: str) -> str:
     sa.admin(install, sql.SQL(
         "INSERT INTO {s}.m05_av_attempts (attempt_id, appointment_ref, question_key,"
         " context_revision, operation_ref, operation_identity, owner, lease_epoch, state,"
-        " reason, created_at, updated_at) VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, 1,"
-        " 'failed', 'permanent', clock_timestamp() - interval '1 hour', clock_timestamp())"
+        " reason, terminal_owner, terminal_epoch, created_at, updated_at) VALUES (%s::uuid,"
+        " %s::uuid, %s, %s, %s, %s, %s, 1, 'settled', NULL, %s, 1,"
+        " clock_timestamp() - interval '1 hour', clock_timestamp() - interval '1 hour')"
     ).format(s=sql.Identifier(install.schema)),
-        (attempt_id, ref, question_key, rev, "op-unrelated",
-         hashlib.sha256(f"unrelated:{attempt_id}".encode()).hexdigest(), "fixture"))
+        (attempt_id, ref, question_key, rev, "SIM.superseded_op.v0",
+         hashlib.sha256(f"unrelated:{attempt_id}".encode()).hexdigest(), "fixture", "fixture"))
     return attempt_id
 
 
-def kill_between_claim_and_settle(install: Any, *, owner: str, documents: list[str]) -> None:
-    """B28 pattern for the extractor: a FRESH PROCESS claims the given documents (already
-    claimed by `owner`: it re-uses their claims through the owner-only seam
-    `pause_after_claim`) and is SIGKILLed before settle. Test-side only; pinned here so D06
-    names the interface - implemented in `d3c2_restart_runner.py` with the D3c-2 tree."""
-    import importlib
+CLAIM_RUNNER: Final = Path(__file__).with_name("d3c2_restart_runner.py")
 
-    runner = importlib.import_module("d3c2_restart_runner")
-    runner.kill_between_claim_and_settle(install, owner=owner, documents=documents)
+
+def claim_job(install: Any, *, owner: str, limit: int, lease_seconds: int, barrier: Path,
+              path: Path) -> Path:
+    """Everything a FRESH PROCESS needs to claim as `owner` against the retained tenant
+    (conninfos and the test role logins only) and hold its claims until SIGKILL (D06)."""
+    barrier.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "admin": install.ids.admin, "logins": dict(install.ids.logins),
+        "tenant": list(install.tenant), "owner": owner, "limit": limit,
+        "lease_seconds": lease_seconds, "barrier": str(barrier),
+        "tests_dir": str(Path(__file__).resolve().parent.parent)}))
+    return path
+
+
+def spawn_claimer(job: Path) -> subprocess.Popen[str]:
+    return subprocess.Popen([sys.executable, str(CLAIM_RUNNER), str(job)],
+                            env=dict(os.environ), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def wait_for(path: Path, timeout_s: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"barrier {path} not reached in {timeout_s}s")
+        time.sleep(0.05)
 
 
 # --- durable-row readers --------------------------------------------------------------------------

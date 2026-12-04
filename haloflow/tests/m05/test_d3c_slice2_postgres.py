@@ -4,6 +4,11 @@ Frozen by Codex 2026-12-04T03:20Z (`codex_d3c2-test-packet-v1r2-freeze.md`, ee57
 packet v1 (e70d36ef...) + v1r1 (7f9b63b2...) + v1r2 (2a90f0ae...), 35 rows (21 X, 10 D, 4 G),
 synthetic schema target 215. Rows X10u, X13p1-p4, G03 (Python side) and G04 are in
 `test_d3c_slice2_units.py`; every other row is here. Interface pins: `d3c2_support.py`.
+Red v1r1 (2026-12-04, `codex_d3c2-red-v1-review.md`): D04/D05d on a second provisioned
+tenant; D05 with a SETTLED distractor, a real occurrence-2 open/close and v2 bound to its
+captured ids; D06 with a fresh-process claimant (`d3c2_restart_runner.py`); D09 snapshots
+after v2; X10 distinct identities and zero durable evidence; X09/D02 through a test-owned
+adapter spy. Rows and target unchanged (35, t215).
 
 Expected first cause on 1e2bd06: `build_synthetic_registry()` has no `include_d3c2`
 (TypeError at installation) for every row; in witness mode (`D3C2_WITNESS=1`, test-side
@@ -41,6 +46,13 @@ LTR = "LTR-"
 def install(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
             m05_reset: Any) -> Iterator[x.D3C2Install]:
     yield from x.module_install(request, m02_ids, m05_reset, f"d3c2:{request.node.name}")
+
+
+@pytest.fixture
+def install_b(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
+              m05_reset: Any) -> Iterator[x.D3C2Install]:
+    """A SECOND provisioned D3c-2 tenant (own schema, own staff) for the cross-tenant rows."""
+    yield from x.module_install(request, m02_ids, m05_reset, f"d3c2-b:{request.node.name}")
 
 
 @pytest.fixture
@@ -330,24 +342,38 @@ def test_d3c2_x09_parity_and_minimal_adapter_input(install: x.D3C2Install) -> No
     inst, ref, k = arrange(install)
     kb = k["B"]
     results: dict[str, list[dict[str, Any]]] = {}
+    expected_members = {"stub-pattern": {"stub-pattern"}, "stub-table": {"stub-table"},
+                        "both": {"stub-pattern", "stub-table"}}
     for member in ("stub-pattern", "stub-table", "both"):
         x.set_adapter(inst, "stub-pattern", "1", enabled=member != "stub-table")
         x.set_adapter(inst, "stub-table", "1", enabled=member != "stub-pattern")
-        doc, res = ingest_run(inst, ref, "X01", key=kb, source_id=f"LTR-X09-{member}")
-        assert res["accepted"] == [kb], (member, res)
-        doc8, res8 = ingest_run(inst, ref, "X08c", key=kb, source_id=f"LTR-X09c-{member}")
-        assert res8["accepted"] == [] and expect(inst, doc8, kb, "unknown", "abstained")
+        with x.adapter_spy() as calls:                 # test-owned, per-run lifetime
+            doc, res = ingest_run(inst, ref, "X01", key=kb, source_id=f"LTR-X09-{member}")
+            assert res["accepted"] == [kb], (member, res)
+            doc8, res8 = ingest_run(inst, ref, "X08c", key=kb, source_id=f"LTR-X09c-{member}")
+            assert res8["accepted"] == [] and expect(inst, doc8, kb, "unknown", "abstained")
+        # the expected adapters were actually called, for both documents, before the input
+        # allowlist is checked
+        by_doc: dict[str, set[str]] = {}
+        for call in calls:
+            by_doc.setdefault(str(call["canonical"]["document"]["document_id"]), set()).add(
+                call["adapter_id"])
+        assert by_doc == {doc: expected_members[member], doc8: expected_members[member]}, (
+            member, by_doc)
+        for call in calls:
+            canonical = call["canonical"]
+            blob = json.dumps(canonical, default=str)
+            assert x.MEMBER not in blob and "provenance" not in blob
+            assert set(canonical) == {"document", "questions"}
+            assert set(canonical["document"]) == {"document_id", "source_version",
+                                                  "source_class", "text", "text_digest"}
+            for q in canonical["questions"]:
+                assert not {"member_id", "provenance", "received_at"} & set(q)
         results[member] = [{kk: v for kk, v in ca.items()
                             if kk in ("validation", "outcome", "reason", "proposed")}
                            for ca in x.candidates(inst, doc)]
     assert results["stub-pattern"][0] == results["stub-table"][0]
     assert all(r == results["stub-pattern"][0] for r in results["both"])
-    for canonical in x.adapter_inputs():
-        blob = json.dumps(canonical)
-        assert x.MEMBER not in blob and "provenance" not in canonical
-        assert set(canonical) == {"document", "questions"}
-        assert set(canonical["document"]) == {"document_id", "source_version", "source_class",
-                                              "text", "text_digest"}
 
 
 def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None:
@@ -362,9 +388,10 @@ def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None
     x.script("X01", {"items": []})
     doc, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-X10b")
     expect(inst, doc, kb, "unknown", "adapter_disagreement")
-    # (c) advisory-only beside an extraction -> line 7
+    # (c) advisory-only beside an extraction -> line 7 (its own identity: LTR-X10adv; the
+    # X10c split cases below carry LTR-X10c1..c4 - no source id is reused across texts)
     x.script("X01", {"items": [{"question_key": kb, "kind": "summary"}]})
-    doc, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-X10c1")
+    doc, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-X10adv")
     expect(inst, doc, kb, "unknown", "adapter_disagreement")
     # (d) advisory-only + abstaining third member, pattern disabled -> line 9
     x.set_adapter(inst, "stub-pattern", "1", enabled=False)
@@ -390,11 +417,24 @@ def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None
     # member and a second table version in place of the pattern stub)
     x.set_adapter(inst, "stub-pattern", "1", enabled=False)
     x.set_adapter(inst, "stub-table", "2", enabled=True, position=3)
+    def historical_member(doc_id: str, adapter_id: str, version: str) -> None:
+        """The member that proposed B2: rejected `reference_historical`, its reference
+        projection redacted (`{valid:false, digest}`; the value never stored)."""
+        (ca,) = [ca for ca in x.candidates(inst, doc_id)
+                 if (ca["adapter_id"], ca["adapter_version"]) == (adapter_id, version)]
+        assert ca["reason"] == "reference_historical" and ca["evidence_seq"] is None, ca
+        projection = ca["proposed"]["reference"]
+        assert projection["valid"] is False and "digest" in projection, projection
+        assert "value" not in projection and x.AUTH_B2 not in json.dumps(ca["proposed"])
+
     x.script("X10h", {"items": [hist]})
     x.script("X10h", {"items": [hist]}, adapter_version="2")
     doc, res = ingest_run(inst, ref, "X10h", key=ka, source_id="LTR-X10n1")
-    assert res["accepted"] == []
+    assert res["accepted"] == [] and res["evidence"] == []
     expect(inst, doc, ka, "unknown", "reference_historical")
+    assert x.doc_evidence(inst, ref, doc) == []                  # unanimous, zero evidence
+    historical_member(doc, "stub-table", "1")
+    historical_member(doc, "stub-table", "2")
     x.script("X10h", {"items": [cur]})
     x.script("X10h", {"items": [cur]}, adapter_version="2")
     doc, res = ingest_run(inst, ref, "X10h", key=ka, source_id="LTR-X10n2")
@@ -404,7 +444,13 @@ def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None
     x.script("X10h", {"items": [cur]})
     x.script("X10h", {"items": [hist]}, adapter_version="2")
     doc, res = ingest_run(inst, ref, "X10h", key=ka, source_id="LTR-X10n3")
+    assert res["accepted"] == []
     expect(inst, doc, ka, "unknown", "reference_historical")        # local failure, line 6
+    assert x.doc_evidence(inst, ref, doc) == []
+    historical_member(doc, "stub-table", "2")
+    (cur_member,) = [ca for ca in x.candidates(inst, doc)
+                     if (ca["adapter_id"], ca["adapter_version"]) == ("stub-table", "1")]
+    assert cur_member["proposed"]["reference"]["value"] == x.AUTH_A7   # grounded, current
     x.set_adapter(inst, "stub-pattern", "1", enabled=True)
     x.set_adapter(inst, "stub-table", "2", enabled=False)
     # X10c: two current references -> line 8; two-to-one -> line 8; all-agree -> accepted
@@ -417,8 +463,9 @@ def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None
                    scope_locator=x.HEADER_LOC)
     x.script("X10c", {"items": [it_c3]})                   # pattern stub binds A7 (first label)
     doc, res = ingest_run(inst, ref, "X10c", key=ka, source_id="LTR-X10c1")
-    assert res["accepted"] == []
+    assert res["accepted"] == [] and res["evidence"] == []
     expect(inst, doc, ka, "unknown", "adapter_disagreement")
+    assert x.doc_evidence(inst, ref, doc) == []                  # split: zero evidence
     cands = {ca["adapter_id"]: ca for ca in x.candidates(inst, doc)}
     assert cands["stub-pattern"]["proposed"]["reference"]["value"] == x.AUTH_A7
     assert cands["stub-table"]["proposed"]["reference"]["value"] == x.AUTH_C3
@@ -427,6 +474,8 @@ def test_d3c2_x10_agreement_lines_and_references(install: x.D3C2Install) -> None
     x.script("X10c", {"items": [it_a7]}, adapter_version="2")
     doc, res = ingest_run(inst, ref, "X10c", key=ka, source_id="LTR-X10c2")
     assert res["accepted"] == [] and expect(inst, doc, ka, "unknown", "adapter_disagreement")
+    assert x.doc_evidence(inst, ref, doc) == []                  # two-to-one: zero evidence
+    assert len(x.candidates(inst, doc)) == 3
     x.script("X10c", {"items": [it_a7]})
     doc, res = ingest_run(inst, ref, "X10c", key=ka, source_id="LTR-X10c3")
     assert res["accepted"] == [ka]
@@ -833,7 +882,9 @@ def test_d3c2_d02_text_visible_only_at_three_places(install: x.D3C2Install) -> N
     x.script("D02", {"items": [x.item(kb, "covered", phrase, scope=bad_scope, reference=reference),
                                x.item(kb, "covered", phrase, scope=good_shape_unbound,
                                       reference=reference)]})
-    doc, res = ingest_run(inst, ref, "D02", key=kb)
+    with x.adapter_spy() as calls:                     # test-owned, this run only
+        doc, res = ingest_run(inst, ref, "D02", key=kb)
+    assert {c_["adapter_id"] for c_ in calls} == {"stub-pattern", "stub-table"}, calls
     assert res["accepted"] == []
     expect(inst, doc, kb, "unknown", "conflicting_statements")
     table = [ca for ca in x.candidates(inst, doc) if ca["adapter_id"] == "stub-table"]
@@ -847,7 +898,9 @@ def test_d3c2_d02_text_visible_only_at_three_places(install: x.D3C2Install) -> N
     assert "Q7731" not in blob and "QZX" not in blob and x.MEMBER not in blob
     # readable at the three places
     assert "QZX-SENTINEL-D02-IN" in x.doc_row(inst, doc)["text"]
-    assert any("QZX-SENTINEL-D02-IN" in ci["document"]["text"] for ci in x.adapter_inputs())
+    assert all("QZX-SENTINEL-D02-IN" in c_["canonical"]["document"]["text"] for c_ in calls)
+    assert all(x.MEMBER not in json.dumps(c_["canonical"]["questions"], default=str)
+               for c_ in calls)
     read = x.documents_read(inst, ref, document_id=doc)
     assert "QZX-SENTINEL-D02-IN" in read["documents"][0]["text"]
     # absent everywhere else
@@ -887,13 +940,59 @@ def test_d3c2_d03_fact_recorded_exact(install: x.D3C2Install) -> None:
     assert len(x.history(inst, doc)) == n
 
 
-def test_d3c2_d04_cross_tenant(install: x.D3C2Install) -> None:
+FOREIGN_TABLES = ("m05_av_documents", "m05_av_document_targets", "m05_av_candidates",
+                  "m05_av_document_review_history", "m05_av_extract_attempts", "m05_av_audit")
+
+
+def tenant_rows(inst: Any, *, audit: bool = True) -> dict[str, tuple[str, ...]]:
+    """Byte dump of the D3c-2 document tables (and, for the owning tenant, its audit)."""
+    return {t: x.table_dump(inst, t) for t in FOREIGN_TABLES if audit or t != "m05_av_audit"}
+
+
+def test_d3c2_d04_cross_tenant_and_d05d_second_schema_trace(install: x.D3C2Install,
+                                                             install_b: x.D3C2Install) -> None:
+    """D04 (Codex red review): a REAL document in a second provisioned tenant (B), refused
+    FORBIDDEN under tenant A's OWN staff identity (not NOT_FOUND), nothing disclosed, nothing
+    mutated in B; the unknown-id control stays NOT_FOUND; D05d: the tenant-scoped trace read
+    in A for B's trace id yields nothing although B's chain exists in B's schema."""
     inst, ref, k = arrange(install)
-    doc, _ = ingest_run(inst, ref, "X01", key=k["B"])
+    inst_b, ref_b, k_b = arrange(install_b)
+    assert inst.schema != inst_b.schema and inst.tenant_id != inst_b.tenant_id
+    doc, _ = ingest_run(inst, ref, "X01", key=k["B"], source_id="LTR-D04a")
+    doc_b, res_b = ingest_run(inst_b, ref_b, "X01", key=k_b["B"], source_id="LTR-D04b",
+                              trace_id="trace-d05d")
+    assert res_b["accepted"] == [k_b["B"]] and doc_b != doc
+    # the foreign record exists in its owning schema and is readable by B's own staff
+    assert x.doc_row(inst_b, doc_b)["trace_id"] == "trace-d05d"
+    own = x.documents_read(inst_b, ref_b, document_id=doc_b)
+    assert [d_["document_id"] for d_ in own["documents"]] == [doc_b]   # B positive control
+    chain_b = x.trace(inst_b, ref_b, "trace-d05d")
+    assert [e["kind"] for e in chain_b][:4] == ["attempt", "document", "candidate", "evidence"]
+    assert chain_b[1]["id"] == doc_b
+    before_b, before_a = tenant_rows(inst_b), tenant_rows(inst, audit=False)
+    # (1) XT (not staff of A) on A's own document: FORBIDDEN, no text, no id echoed
     for got in (x.documents_read(inst, ref, actor=c.XT),
                 x.review(inst, doc, 1, k["B"], "no_fact", actor=c.XT)):
         assert got["outcome"] == "FORBIDDEN" and doc not in json.dumps(got)
         assert "text" not in got and "documents" not in got
+    # (2) B's document through A's OWN staff identity (ST1 of A): FORBIDDEN, not NOT_FOUND
+    foreign = (x.documents_read(inst, ref, document_id=doc_b),
+               x.review(inst, doc_b, 1, k_b["B"], "no_fact"),
+               x.review(inst, doc_b, 1, None, "not_applicable"))
+    for got in foreign:
+        assert got["outcome"] == "FORBIDDEN", got
+        blob = json.dumps(got)
+        assert doc_b not in blob and ref_b not in blob and "QZX" not in blob
+        assert "text" not in got and "documents" not in got and x.MEMBER not in blob
+    # nothing disclosed, nothing mutated: B byte-identical, A unchanged, B still open to B
+    assert tenant_rows(inst_b) == before_b and tenant_rows(inst, audit=False) == before_a
+    assert x.targets(inst_b, doc_b)[k_b["B"]]["state"] == "accepted"
+    assert x.documents_read(inst_b, ref_b, document_id=doc_b) == own
+    # D05d: the second-schema trace invocation - A's tenant-scoped read of B's trace id
+    assert x.trace(inst, ref_b, "trace-d05d") == []
+    assert x.trace(inst, ref, "trace-d05d") == []
+    assert x.trace(inst_b, ref_b, "trace-d05d") == chain_b
+    # the unknown-id control (A's own tenant): NOT_FOUND, kept
     other = "00000000-0000-4000-8000-00000000dead"
     got = x.documents_read(inst, ref, document_id=other)
     assert got["outcome"] == "NOT_FOUND"
@@ -903,9 +1002,11 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     inst, ref, k = arrange(install)
     kb, km = k["B"], k["M"]
     (a_m, _st, _op) = c.attempts_for(inst, ref, km)[0]
-    # an unrelated earlier settled attempt (superseded operation) seeded through the slice-3
-    # harness: its evidence is not in any accepted set
-    a_x = x.seed_failed_attempt(inst, ref, km)     # FIXTURE: an earlier unrelated attempt
+    # FIXTURE: an unrelated earlier SETTLED M attempt of a superseded operation - edge 1
+    # selects settled attempts, so only the accepted-lineage join can exclude it
+    a_x = x.seed_settled_attempt(inst, ref, km)
+    settled_m = [a for a in c.attempts_for(inst, ref, km) if a[1] == "settled"]
+    assert {a[0] for a in settled_m} == {a_m, a_x}, settled_m        # two settled, one traced
     kob = s1.obligation_key(inst, ref, "B", "S1")
     occ = s1.ws(inst, ref, kob)["occurrence"]
     assert occ == 1
@@ -931,26 +1032,61 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     assert a_x not in got[0]["ids"] and a_x in [a[0] for a in c.attempts_for(inst, ref, km)]
     assert int(d.q(inst, "SELECT count(*) FROM {s}.m05_el_verifications")[0][0]) == e2_before
     assert receipts(inst) == calls0 and x.doc_row(inst, doc)["generation_at_commit"] == g0
-    # distractor (i): v2 of the document
+    # distractor (i): v2 of the document - its chain is bound to ITS captured ids
     doc2, res2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D05", version=2)
+    assert doc2 == doc and res2["accepted"] == [kb]
+    c_ids2, (e2,), g0_2 = res2["candidate_ids"], res2["evidence"], res2["generation_at_commit"]
+    assert e2 != e1 and set(c_ids2).isdisjoint(c_ids) and g0_2 > g0
     s1.published(inst, ref)
     s_2 = assessment_rev(inst, ref)
+    assert s_2 > s_1 and f"doc:{doc}:{kb}" in question_of(inst, ref, kb)["accepted"]
     got_i = x.trace(inst, ref, "trace-at46", obligation_key=kob, occurrence=occ)
     got_i[2]["ids"] = sorted(got_i[2]["ids"])
     assert got_i == expected
     v2 = x.trace(inst, ref, "trace-at46", source_version=2, obligation_key=kob, occurrence=occ)
-    assert [e["kind"] for e in v2] == ["attempt", "document", "candidate", "evidence",
-                                       "assessment"]
-    assert v2[4]["revision"] == s_2
-    # distractor (ii): a staff correction reopens occurrence 2 and it closes again
-    got_c = s1.apply_(inst, ref, kob, "record_evidence",
-                      {**s1.answer("covered", procedure_code=x.CODE), "source_version": 2,
-                       "supersedes": f"doc:{doc}:{kb}"})
-    assert got_c["outcome"] in ("ok", "MALFORMED"), got_c   # D3c-1 W12 path (disclosed below)
-    s1.published(inst, ref)
+    v2[2]["ids"] = sorted(v2[2]["ids"])
+    assert v2 == [{"kind": "attempt", "ids": [a_m]},
+                  {"kind": "document", "id": doc, "version": 2},
+                  {"kind": "candidate", "ids": sorted(c_ids2)},
+                  {"kind": "evidence", "seq": e2},
+                  {"kind": "assessment", "revision": s_2, "membership": "accepted"}], v2
+    (ev2,) = [e for e in x.doc_evidence(inst, ref, doc) if e["seq"] == e2]
+    assert (ev2["version"], ev2["supersedes"]) == (2, e1)
+    # distractor (ii): occurrence 2 of K_B's obligation OPENS and CLOSES after the chain.
+    # D3c-1's `correct_evidence` binds staff lineages only (av_staff_units: the superseded
+    # row must be the latest row of `staff:<key>:<occ>`), so a document-settled B is
+    # reopened the way D1 reopens it: an opposing second source (`LTR-D05x` v1, covered,
+    # against the lineage's current `excluded`) -> `disputed / opposed_sources` -> the
+    # projection opens occurrence 2 (W12 rule: max+1 with predecessor 1) and a second item;
+    # the source's v2 (excluded) agrees again -> adequate -> occurrence 2 closes
+    # `av_completed` with its own transition t2. Both steps must SUCCEED.
+    tr_before = [t["transition_id"] for t in x.item_transitions(inst, ref)]
+    doc_x, res_x = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-D05x")
+    assert res_x["accepted"] == [kb]
+    s1.pass_(inst, ref)                       # publisher pass: projection + the new item
+    assert (question_of(inst, ref, kb)["adequacy"], question_of(inst, ref, kb)["reason"]) == (
+        "conflicting", "opposed_sources")
+    ws2 = s1.ws(inst, ref, kob, 2)
+    assert (ws2["state"], ws2["predecessor_occurrence"]) == ("open", 1), ws2
+    assert ws2["item_id"] is not None and s1.ws(inst, ref, kob, 1)["state"] == "closed"
+    doc_x2, res_x2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D05x", version=2)
+    assert doc_x2 == doc_x and res_x2["accepted"] == [kb]
+    s1.pass_(inst, ref)
+    assert (question_of(inst, ref, kb)["adequacy"], question_of(inst, ref, kb)["finding"]) == (
+        "adequate", "excluded")
+    assert s1.ws(inst, ref, kob, 2)["state"] == "closed"
+    new_tr = [t for t in x.item_transitions(inst, ref) if t["transition_id"] not in tr_before]
+    assert all(t["obligation_key"] == kob and t["occurrence"] == 2 for t in new_tr), new_tr
+    assert [t["basis"] for t in new_tr] == ["created", "completed"], new_tr  # item 2: open, close
+    t_2 = new_tr[-1]
+    assert t_2["to_state"] == "resolved"
+    assert t_2["transition_id"] != t_1["transition_id"] and t_2["outcome_code"] == "av_completed"
+    assert t_2["item_id"] != t_1["item_id"] and t_2["attributed_to"] == "system:projection"
+    # the original occurrence-1 chain is unchanged by occurrence 2's open and close
     got_ii = x.trace(inst, ref, "trace-at46", obligation_key=kob, occurrence=occ)
     got_ii[2]["ids"] = sorted(got_ii[2]["ids"])
     assert got_ii == expected
+    assert got_ii[-1]["id"] == t_1["transition_id"] != t_2["transition_id"]
     # D05b: stale letter on the closed B
     assert [i[3] for i in c.av_items(inst, ref) if i[0] == open_item[0]] == ["av_completed"]
     n_tr = len(x.item_transitions(inst, ref))
@@ -978,7 +1114,9 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     assert te[-1] == {"kind": "assessment", "revision": assessment_rev(inst, ref),
                       "membership": "rejected", "reason": "environment_unknown"}
     assert question_of(inst, ref, kb)["adequacy"] == "adequate"
-    # D05c / D05d: another appointment, the same trace id; cross-schema yields nothing
+    # D05c: another appointment of the same tenant, the same trace id -> an independent chain
+    # (D05d, the second-schema invocation, runs with the second tenant in
+    # `test_d3c2_d04_cross_tenant_and_d05d_second_schema_trace`)
     ref2, _p2, _r2 = d.appointment(inst, days=3, member_id=x.MEMBER)
     assert d.outcome(d.services_put(inst, ref2, 1, [s1.S1_CODED])) == "applied"
     d.sync(inst, ref2)
@@ -991,29 +1129,74 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     assert x.trace(inst, ref2, "trace-at46")[1]["id"] != doc
 
 
-def test_d3c2_d06_two_workers_and_sigkill(install: x.D3C2Install) -> None:
+def test_d3c2_d06_two_workers_and_sigkill(install: x.D3C2Install, tmp_path: Any) -> None:
+    """D06 (Codex red review): worker w1 is a FRESH PROCESS with its own sessions
+    (`d3c2_restart_runner.py`, delivered with the red). It acquires ITS OWN claims and holds
+    them; while it is demonstrably alive the parent (w2) claims concurrently -> disjoint
+    documents and claim ids (SKIP LOCKED); w1's claims are observed, w1 is SIGKILLed, its
+    exit verified; w1's leases expire; w2's `run_once` settles its own two claims and
+    re-claims w1's two -> exactly one committed effect per document, survivors included."""
+    import os
+    import signal
+
     inst, ref, k = arrange(install)
     kb = k["B"]
     docs = [ingest(inst, ref, "X01", key=kb, source_id=f"LTR-D06-{n}")[0] for n in range(4)]
-    x.arm_fault(inst, "pause_after_claim")
-    first = x.claim(inst, limit=2, owner="w1")
-    second = x.claim(inst, limit=2, owner="w2")
-    got1 = {str(r["document_id"]) for r in first["documents"]}
-    got2 = {str(r["document_id"]) for r in second["documents"]}
-    assert got1.isdisjoint(got2) and got1 | got2 == set(docs)
-    assert {r["claim_id"] for r in first["documents"]}.isdisjoint(
-        {r["claim_id"] for r in second["documents"]})
-    x.arm_fault(inst, None)
-    # SIGKILL between claim and settle (real-process runner as B28) for w1's documents
-    x.kill_between_claim_and_settle(inst, owner="w1", documents=sorted(got1))
+    barrier = tmp_path / "w1"
+    job = x.claim_job(inst, owner="w1", limit=2, lease_seconds=60, barrier=barrier,
+                      path=tmp_path / "w1-job.json")
+    proc = x.spawn_claimer(job)
+    try:
+        x.wait_for(barrier / "claimed")
+        w1 = json.loads((barrier / "claimed").read_text())
+        assert w1["owner"] == "w1" and proc.poll() is None            # alive, holding claims
+        got1 = {r["document_id"] for r in w1["claimed"]}
+        claims1 = {r["claim_id"] for r in w1["claimed"]}
+        assert len(got1) == 2 and got1 <= set(docs) and len(claims1) == 2
+        for doc in got1:                                                # observed before kill
+            row = x.doc_row(inst, doc)
+            assert (row["state"], row["claim_id"] in claims1) == ("claimed", True), row
+        # the overlapping claim from the parent's independent session while w1 is alive
+        second = x.claim(inst, limit=2, owner="w2")
+        assert proc.poll() is None
+        got2 = {str(r["document_id"]) for r in second["documents"]}
+        claims2 = {str(r["claim_id"]) for r in second["documents"]}
+        assert got1.isdisjoint(got2) and got1 | got2 == set(docs)
+        assert claims1.isdisjoint(claims2) and len(claims2) == 2
+        # SIGKILL w1 between claim and settle; verify its death
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=20)
+        assert proc.returncode == -signal.SIGKILL, proc.returncode
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=20)
+    for doc in got1:                                   # the dead claimant's rows stay claimed
+        row = x.doc_row(inst, doc)
+        assert row["state"] == "claimed" and row["claim_id"] in claims1
+        assert x.attempts(inst, doc) == [] and x.idempotency(inst, doc) is None
+    assert all(x.attempts(inst, doc) == [] for doc in got2)
+    # w1's leases expire (fixture clock); w2's are still live
     for doc in got1:
-        assert doc_state(inst, doc) == "claimed"
         d.q(inst, "UPDATE {s}.m05_av_documents SET lease_until = clock_timestamp() - interval"
             " '1 second' WHERE document_id = %s", (doc,))
     run = x.run_extractor(inst, owner="w2")
-    assert {s["document_id"] for s in run["settled"]} >= got1
+    assert "refused" not in run, run
+    settled = {str(s["document_id"]): s for s in run["settled"]}
+    assert set(settled) == set(docs) and all(s["outcome"] == "committed"
+                                             for s in settled.values()), settled
     for doc in docs:
-        assert [a["outcome"] for a in x.attempts(inst, doc)] == ["committed"]
+        assert doc_state(inst, doc) == "settled"
+        rows = x.attempts(inst, doc)
+        assert [a["outcome"] for a in rows] == ["committed"], (doc, rows)
+        assert x.idem_row(inst, doc)["claim_id"] == rows[0]["claim_id"]
+        assert len(x.doc_evidence(inst, ref, doc)) == 1
+        if doc in got2:                           # survivor: settled under ITS OWN claim
+            assert rows[0]["claim_id"] in claims2 and x.doc_row(inst, doc)["claim_id"] in claims2
+        else:                                     # reclaimed after expiry: a NEW claim id
+            assert rows[0]["claim_id"] not in claims1 | claims2
+            assert x.doc_row(inst, doc)["claim_id"] not in claims1
+    assert not any(a["claim_id"] in claims1 for doc in docs for a in x.attempts(inst, doc))
 
 
 def test_d3c2_d07_review_lifecycle_and_state_precedence(install: x.D3C2Install) -> None:
@@ -1114,31 +1297,60 @@ def test_d3c2_d09_settle_fence(install: x.D3C2Install) -> None:
     assert [s["document_id"] for s in run["settled"]] == [doc]
     payload = x.idem_row(inst, doc)["result"]["candidates"]
     assert x.attempts(inst, doc, 1)[0]["claim_id"] == c1
-    rows_v1 = (x.table_dump(inst, "m05_av_candidates", "WHERE source_version = 1"),
-               x.table_dump(inst, "m05_av_document_targets", "WHERE source_version = 1"),
-               x.doc_evidence(inst, ref, doc))
-    # (b) v2 committed
-    ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D09", version=2)
-    # (c) exact v1 retry -> stored result, no state change
+    stored = _deliver(inst, doc, 1, c1, payload)       # (c) exact retry before v2 (control)
+    assert stored["outcome"] == "replayed"
+
+    def durable(version: int | None = None) -> tuple[Any, ...]:
+        """Every durable row of the document but its history (asserted separately)."""
+        where = "" if version is None else f"WHERE source_version = {int(version)}"
+        return (x.table_dump(inst, "m05_av_candidates", where),
+                x.table_dump(inst, "m05_av_document_targets", where),
+                x.doc_evidence(inst, ref, doc),
+                x.table_dump(inst, "m05_av_extract_idempotency", where),
+                x.table_dump(inst, "m05_av_extract_attempts", where),
+                x.document(inst, doc, 1), x.document(inst, doc, 2))
+
+    # (b) v2 committed - the legitimate write between (a) and the retries
+    doc2, res2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D09", version=2)
+    assert doc2 == doc and res2["outcome"] == "committed"
+    # (c) exact v1 retry -> stored result, no state change (after v2)
     hist_n = len(x.history(inst, doc))
+    after_v2 = durable()
     got = _deliver(inst, doc, 1, c1, payload)
-    assert got["outcome"] == "replayed" and doc_state(inst, doc, 1) == "settled"
+    assert got == stored and doc_state(inst, doc, 1) == "settled"
+    assert durable() == after_v2
     assert len(x.history(inst, doc)) == hist_n and len(x.attempts(inst, doc, 1)) == 1
-    # (d) differing v1 retry -> SETTLE_CONFLICT, committed rows byte-identical
+    # (d) differing v1 retry -> SETTLE_CONFLICT; snapshot taken AFTER v2, immediately before
+    # the conflicting retry; durable rows unchanged; exactly one `conflict` history row
     changed = json.loads(json.dumps(payload))
     changed[0]["outcome"] = "unknown"
+    before_conflict = durable()
+    hist_before = x.history(inst, doc)
     got = _deliver(inst, doc, 1, c1, changed)
     assert got["outcome"] == "SETTLE_CONFLICT" and x.alerts(inst, ref, "settle_conflict") == 1
-    assert (x.table_dump(inst, "m05_av_candidates", "WHERE source_version = 1"),
-            x.table_dump(inst, "m05_av_document_targets", "WHERE source_version = 1"),
-            x.doc_evidence(inst, ref, doc)) == rows_v1
-    # (h) unknown claim against the committed identity -> step 2(iii) CLAIM_LOST; repeat -> 2(ii)
+    assert durable() == before_conflict
+    hist_after = x.history(inst, doc)
+    assert hist_after[:len(hist_before)] == hist_before and len(hist_after) == len(hist_before) + 1
+    conflict = hist_after[-1]
+    assert (conflict["action"], conflict["source_version"]) == ("conflict", 1), conflict
+    assert [a["claim_id"] for a in x.attempts(inst, doc, 1)] == [c1]   # no attempt row added
+    # (h) unknown claim against the committed identity -> step 2(iii) CLAIM_LOST with ONE
+    # attempt row; the repeat -> step 2(ii) returns the SAVED outcome: no new rows at all
     c8 = str(uuid.uuid4())
+    before_c8 = durable()
+    hist_c8 = x.history(inst, doc)
     got = _deliver(inst, doc, 1, c8, payload)
     assert got["outcome"] == "CLAIM_LOST"
-    got = _deliver(inst, doc, 1, c8, payload)
-    assert got["outcome"] == "CLAIM_LOST"
-    assert [a["claim_id"] for a in x.attempts(inst, doc, 1) if a["claim_id"] == c8] == [c8]
+    (row_c8,) = [a for a in x.attempts(inst, doc, 1) if a["claim_id"] == c8]
+    assert row_c8["outcome"] == "claim_lost", row_c8
+    mid_c8 = durable()
+    assert x.history(inst, doc) == hist_c8 and mid_c8[:3] == before_c8[:3]
+    got_again = _deliver(inst, doc, 1, c8, payload)
+    assert got_again["outcome"] == "CLAIM_LOST" and got_again == got
+    assert durable() == mid_c8 and x.history(inst, doc) == hist_c8
+    assert [a["outcome"] for a in x.attempts(inst, doc, 1) if a["claim_id"] == c8] == [
+        "claim_lost"]
+    assert before_c8[:3] == mid_c8[:3]            # candidates, targets, evidence untouched
     # (e) fresh document: v1 claimed c3, not settled; v2 committed; delayed c3 -> SUPERSEDED
     x.arm_fault(inst, "pause_after_claim")
     doc_e, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-D09e")
