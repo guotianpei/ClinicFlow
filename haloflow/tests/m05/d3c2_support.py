@@ -410,18 +410,25 @@ def ingest_body(ref: str, key: str, *, source_id: str, text: str | None = None,
     return body
 
 
+_REL_BASE = None
+
+
 def rel(spec: str) -> str:
-    """'-5d' / '-400d' / '-3d' / '0' relative to the fixture clock (seconds through `b.at`)."""
+    """'-5d' / '-400d' / '-3d' / '0' relative to the fixture clock, anchored ONCE per process
+    (a now-based anchor made an exact ingest replay differ by a second: GREEN HARNESS
+    CORRECTION, disclosed)."""
     from datetime import UTC, datetime, timedelta
 
+    global _REL_BASE  # noqa: PLW0603 - the per-process anchor
+    if _REL_BASE is None:
+        _REL_BASE = datetime.now(UTC).replace(microsecond=0)
     if spec == "0":
         delta = timedelta(0)
     elif spec.endswith("d"):
         delta = timedelta(days=int(spec[:-1]))
     else:
         delta = timedelta(seconds=int(spec))
-    base = datetime.now(UTC).replace(microsecond=0) + delta
-    return base.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return (_REL_BASE + delta).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def ingest(install: Any, body: dict[str, Any]) -> dict[str, Any]:
