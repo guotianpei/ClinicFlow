@@ -35,6 +35,7 @@ import d3c2_support as x
 import d3c_support as c
 import m02_support
 import pytest
+import sa_support as sa
 import test_d3c_slice1_postgres as s1
 
 pytestmark = pytest.mark.postgres
@@ -1033,8 +1034,10 @@ def test_d3c2_d05_at46_trace(install: x.D3C2Install) -> None:
     assert int(d.q(inst, "SELECT count(*) FROM {s}.m05_el_verifications")[0][0]) == e2_before
     assert receipts(inst) == calls0 and x.doc_row(inst, doc)["generation_at_commit"] == g0
     # distractor (i): v2 of the document - its chain is bound to ITS captured ids
-    doc2, res2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D05", version=2)
+    doc2, res2 = ingest_run(inst, ref, "X06b2", key=kb, source_id="LTR-D05", version=2,
+                            trace_id="trace-at46")          # the same trace id, supplied
     assert doc2 == doc and res2["accepted"] == [kb]
+    assert x.doc_row(inst, doc, 2)["trace_id"] == "trace-at46"   # stored on v2 before lookup
     c_ids2, (e2,), g0_2 = res2["candidate_ids"], res2["evidence"], res2["generation_at_commit"]
     assert e2 != e1 and set(c_ids2).isdisjoint(c_ids) and g0_2 > g0
     s1.published(inst, ref)
@@ -1138,9 +1141,59 @@ def test_d3c2_d06_two_workers_and_sigkill(install: x.D3C2Install, tmp_path: Any)
     re-claims w1's two -> exactly one committed effect per document, survivors included."""
     import os
     import signal
+    import threading
 
     inst, ref, k = arrange(install)
     kb = k["B"]
+    # --- D06 held-lock subcase (Codex red v1r1): SIMULTANEOUS claim transactions. Session 1
+    # runs t211 inside an OPEN transaction (`gw_in`, rows selected and locked, not yet
+    # committed); from an independent connection, with a bounded timeout, session 2's claim
+    # must FINISH on the other two rows while session 1 still holds its transaction (SKIP
+    # LOCKED: no wait, no overlap); then session 1 commits and its ownership is durable.
+    held_docs = [ingest(inst, ref, "X01", key=kb, source_id=f"LTR-D06L-{n}")[0]
+                 for n in range(4)]
+    second_box: dict[str, Any] = {}
+
+    def second_claim() -> None:
+        try:
+            second_box["result"] = x.claim(inst, limit=2, lease_seconds=600, owner="h2")
+        except BaseException as error:  # noqa: BLE001 - re-raised below
+            second_box["error"] = error
+
+    with sa.runtime_conn(inst) as conn1, conn1.transaction():
+        first = d.gw_in(conn1, inst, x.CLAIM_FN, limit=2, lease_seconds=600, owner="h1")
+        h1_docs = {str(r["document_id"]) for r in first["documents"]}
+        h1_claims = {str(r["claim_id"]) for r in first["documents"]}
+        assert len(h1_docs) == 2 and h1_docs <= set(held_docs)
+        t2 = threading.Thread(target=second_claim, daemon=True)
+        t2.start()
+        t2.join(10)
+        assert not t2.is_alive(), "session 2's claim did not finish while session 1 held"
+        if "error" in second_box:
+            raise second_box["error"]
+        second = second_box["result"]
+        h2_docs = {str(r["document_id"]) for r in second["documents"]}
+        h2_claims = {str(r["claim_id"]) for r in second["documents"]}
+        assert len(h2_docs) == 2 and h1_docs.isdisjoint(h2_docs)
+        assert h1_docs | h2_docs == set(held_docs) and h1_claims.isdisjoint(h2_claims)
+        # session 1's rows are not yet visible as claimed to a third session (uncommitted)
+        for doc in h1_docs:
+            assert x.doc_row(inst, doc)["state"] == "pending", doc
+    # committed: durable ownership of both claimers
+    for doc in h1_docs:
+        row = x.doc_row(inst, doc)
+        assert (row["state"], row["claim_id"] in h1_claims) == ("claimed", True), row
+    for doc in h2_docs:
+        row = x.doc_row(inst, doc)
+        assert (row["state"], row["claim_id"] in h2_claims) == ("claimed", True), row
+    for owner, mine, claims in (("h1", h1_docs, h1_claims), ("h2", h2_docs, h2_claims)):
+        run_h = x.run_extractor(inst, owner=owner)        # each settles its OWN claims
+        assert "refused" not in run_h, run_h
+        assert {str(s["document_id"]) for s in run_h["settled"]} == mine, (owner, run_h)
+        for doc in mine:
+            rows = x.attempts(inst, doc)
+            assert [a["outcome"] for a in rows] == ["committed"] and rows[0]["claim_id"] in claims
+    # --- D06 crash sequence: a fresh-process claimant, SIGKILL, reclaim after expiry
     docs = [ingest(inst, ref, "X01", key=kb, source_id=f"LTR-D06-{n}")[0] for n in range(4)]
     barrier = tmp_path / "w1"
     job = x.claim_job(inst, owner="w1", limit=2, lease_seconds=60, barrier=barrier,
