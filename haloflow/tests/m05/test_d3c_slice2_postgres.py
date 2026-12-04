@@ -982,9 +982,10 @@ def tenant_rows(inst: Any, *, audit: bool = True) -> dict[str, tuple[str, ...]]:
 def test_d3c2_d04_cross_tenant_and_d05d_second_schema_trace(install: x.D3C2Install,
                                                              install_b: x.D3C2Install) -> None:
     """D04 (Codex red review): a REAL document in a second provisioned tenant (B), refused
-    FORBIDDEN under tenant A's OWN staff identity (not NOT_FOUND), nothing disclosed, nothing
-    mutated in B; the unknown-id control stays NOT_FOUND; D05d: the tenant-scoped trace read
-    in A for B's trace id yields nothing although B's chain exists in B's schema."""
+    under tenant A's OWN staff identity with the uniform non-disclosing outcome, nothing
+    disclosed, nothing mutated in B; the unknown-id controls (v4 and v8-shaped) give the same
+    outcome; D05d: the tenant-scoped trace read in A for B's trace id yields nothing although
+    B's chain exists in B's schema."""
     inst, ref, k = arrange(install)
     inst_b, ref_b, k_b = arrange(install_b)
     assert inst.schema != inst_b.schema and inst.tenant_id != inst_b.tenant_id
@@ -1005,14 +1006,24 @@ def test_d3c2_d04_cross_tenant_and_d05d_second_schema_trace(install: x.D3C2Insta
                 x.review(inst, doc, 1, k["B"], "no_fact", actor=c.XT)):
         assert got["outcome"] == "FORBIDDEN" and doc not in json.dumps(got)
         assert "text" not in got and "documents" not in got
-    # (2) B's document through A's OWN staff identity (ST1 of A): FORBIDDEN, not NOT_FOUND
+    # (2) B's document through A's OWN staff identity (ST1 of A). GREEN v1r1 (Codex: a UUID
+    # version nibble is a format, not ownership; tenant schemas cannot see each other's rows
+    # and no trusted ownership index exists): ONE uniform, non-disclosing outcome for every
+    # document id that is not in the actor's tenant - foreign or unknown, v8-shaped or not -
+    # `NOT_FOUND`, never echoing the id. Proposed for Codex's ratification in place of the
+    # packet's FORBIDDEN / NOT_FOUND split.
+    unknown_v8 = str(d.q(inst, "SELECT {s}.av_doc_id(%s, %s)", ("payer_letter", "no-such"))[0][0])
+    assert unknown_v8[14] == "8" and doc_b[14] == "8"       # both deterministic-id shaped
     foreign = (x.documents_read(inst, ref, document_id=doc_b),
                x.review(inst, doc_b, 1, k_b["B"], "no_fact"),
-               x.review(inst, doc_b, 1, None, "not_applicable"))
+               x.review(inst, doc_b, 1, None, "not_applicable"),
+               x.documents_read(inst, ref, document_id=unknown_v8),
+               x.review(inst, unknown_v8, 1, k_b["B"], "no_fact"))
     for got in foreign:
-        assert got["outcome"] == "FORBIDDEN", got
+        assert got["outcome"] == "NOT_FOUND", got
         blob = json.dumps(got)
         assert doc_b not in blob and ref_b not in blob and "QZX" not in blob
+        assert unknown_v8 not in blob
         assert "text" not in got and "documents" not in got and x.MEMBER not in blob
     # nothing disclosed, nothing mutated: B byte-identical, A unchanged, B still open to B
     assert tenant_rows(inst_b) == before_b and tenant_rows(inst, audit=False) == before_a
@@ -1331,12 +1342,14 @@ def test_d3c2_d07_review_lifecycle_and_state_precedence(install: x.D3C2Install) 
     docf, _ = ingest_run(inst, ref, "X05", key=kn, source_id="LTR-D07f")   # (f) witness
     expect(inst, docf, kn, "unknown", "statement_off_question")
     assert doc_state(inst, docf) == "review_required"        # unresolved target, pre-publication
+    # ingested while K_B is current (ingest validates current membership), settled after the
+    # service is removed -> the target is superseded at settle (green v1r1)
+    docs_sup, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-D07d2")
     assert d.outcome(d.services_put(inst, ref, 2, [])) == "applied"
     d.sync(inst, ref)
     published(inst, ref)
     t = x.targets(inst, docd)[kb]
     assert t["state"] in ("accepted", "superseded")         # accepted targets are never touched
-    docs_sup, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-D07d2")
     # a target whose key is no longer current is marked superseded at settle / publication
     run = x.run_extractor(inst)
     assert x.targets(inst, docs_sup)[kb]["state"] == "superseded"
@@ -1508,6 +1521,229 @@ def test_d3c2_d10_disable_during_processing(install: x.D3C2Install) -> None:
         (d1, "disabled"), (d2, "committed")]
     assert x.targets(inst, doc)[kn]["review_outcome"] == "no_fact"
 
+
+
+# ==================================================================================================
+# C - green v1r1 correction witnesses (Codex green review 2026-12-04; each fails at 47c0b02)
+# ==================================================================================================
+
+
+def test_d3c2_c01_stale_settlement_serialized_with_reclaim_and_scoped_attempts(
+        install: x.D3C2Install) -> None:
+    """C01a: a stale settlement (claim c1, lease expired) delivered while another session's
+    re-claim transaction (c2) holds the document row must wait for that row and then lose
+    (`CLAIM_LOST`); the re-claim keeps the document and c2 commits once. C01b: a claim id of
+    ANOTHER document is never a key into saved outcomes: delivering doc B with doc A's
+    committed claim id is `CLAIM_LOST` for B (document/version/claim scoped), not A's result."""
+    import threading
+
+    inst, ref, k = arrange(install)
+    kb = k["B"]
+    # a committed document whose delivered payload can be re-used
+    doc_a, res_a = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C01a")
+    payload = x.idem_row(inst, doc_a)["result"]["candidates"]
+    c_a = x.idem_row(inst, doc_a)["claim_id"]
+    # C01a
+    x.arm_fault(inst, "pause_after_claim")
+    doc, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C01")
+    c1 = x.claim(inst, owner="w1")["documents"][0]["claim_id"]
+    x.arm_fault(inst, None)
+    d.q(inst, "UPDATE {s}.m05_av_documents SET lease_until = clock_timestamp() - interval"
+        " '1 second' WHERE document_id = %s", (doc,))
+    box: dict[str, Any] = {}
+
+    def stale_settle() -> None:
+        try:
+            box["result"] = x.settle(inst, doc, 1, c1, payload, owner="w1")
+        except BaseException as error:  # noqa: BLE001 - re-raised below
+            box["error"] = error
+
+    with sa.runtime_conn(inst) as conn2, conn2.transaction():
+        reclaim = d.gw_in(conn2, inst, x.CLAIM_FN, limit=1, lease_seconds=600, owner="w2")
+        (row,) = reclaim["documents"]
+        c2 = str(row["claim_id"])
+        assert str(row["document_id"]) == doc and c2 != c1
+        t_ = threading.Thread(target=stale_settle, daemon=True)
+        t_.start()
+        t_.join(2)
+        assert t_.is_alive(), "the stale settlement did not wait for the document row"
+    t_.join(20)
+    assert not t_.is_alive()
+    if "error" in box:
+        raise box["error"]
+    assert box["result"]["outcome"] == "CLAIM_LOST", box["result"]
+    row_d = x.doc_row(inst, doc)
+    assert (row_d["state"], row_d["claim_id"]) == ("claimed", c2)
+    assert x.idempotency(inst, doc) is None and x.candidates(inst, doc) == []
+    assert [(a["claim_id"], a["outcome"]) for a in x.attempts(inst, doc)] == [(c1, "claim_lost")]
+    run = x.run_extractor(inst, owner="w2")
+    assert [s["document_id"] for s in run["settled"]] == [doc]
+    assert [(a["claim_id"], a["outcome"]) for a in x.attempts(inst, doc)] == [
+        (c1, "claim_lost"), (c2, "committed")]
+    assert len(x.doc_evidence(inst, ref, doc)) == 1
+    # C01b: another document's committed claim id against doc B (pending, never claimed)
+    doc_b, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C01b")
+    got = _deliver(inst, doc_b, 1, c_a, payload)
+    assert (got["outcome"], got["document_id"]) == ("CLAIM_LOST", doc_b), got
+    assert x.idempotency(inst, doc_b) is None and x.candidates(inst, doc_b) == []
+    assert x.doc_row(inst, doc_b)["state"] == "pending"
+    assert [(a["document_id"], a["outcome"]) for a in x.attempts(inst, doc_b)] == [
+        (doc_b, "claim_lost")]
+    assert x.idem_row(inst, doc_a)["claim_id"] == c_a               # A untouched
+    got2 = _deliver(inst, doc_b, 1, c_a, payload)                   # the saved B outcome
+    assert got2 == got and len(x.attempts(inst, doc_b)) == 1
+
+
+def test_d3c2_c02_no_adapter_polls_do_not_churn_and_pinned_claims_survive(
+        install: x.D3C2Install) -> None:
+    """C02a: with zero enabled adapters, repeated polls neither reopen nor re-fail a
+    `no_adapters` document (history stays one row) and a later document fails once too; the
+    first poll after an adapter returns settles both. C02b: a live claim whose PINNED set is
+    non-empty settles under that set although the live catalogue emptied meanwhile. C02c: a
+    disabled UNTARGETED ingest (zero target rows) is reopened once extraction is enabled."""
+    inst, ref, k = arrange(install, types=("M", "B", "N"), routing=s1.routing_staff_b_and_n)
+    kb, kn = k["B"], k["N"]
+    # C02b first (needs the adapters): claim, then empty the live catalogue, then settle
+    x.arm_fault(inst, "pause_after_claim")
+    doc_p, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C02p")
+    claimed = x.claim(inst)
+    pinned = [a["adapter_id"] for a in claimed["documents"][0]["adapter_set"]]
+    assert pinned == ["stub-pattern", "stub-table"]
+    x.arm_fault(inst, None)
+    x.set_adapter(inst, "stub-pattern", "1", enabled=False)
+    x.set_adapter(inst, "stub-table", "1", enabled=False)
+    run = x.run_extractor(inst)
+    assert [s["document_id"] for s in run["settled"]] == [doc_p] and \
+        run["settled"][0]["outcome"] == "committed"
+    assert sorted(ca["adapter_id"] for ca in x.candidates(inst, doc_p)) == sorted(pinned)
+    assert [h["action"] for h in x.history(inst, doc_p)] == ["settled"]
+    # C02a: zero adapters, three polls, a second document, no churn
+    doc1, _ = ingest(inst, ref, "X21", key=[kb, kn], source_id="LTR-C02a1")
+    for _ in range(3):
+        assert x.run_extractor(inst).get("claimed", 0) == 0
+    assert [h["action"] for h in x.history(inst, doc1)] == ["no_adapters"]
+    assert x.doc_row(inst, doc1)["state"] == "review_required"
+    doc2, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C02a2")
+    for _ in range(2):
+        assert x.run_extractor(inst).get("claimed", 0) == 0
+    assert [h["action"] for h in x.history(inst, doc1)] == ["no_adapters"]
+    assert [h["action"] for h in x.history(inst, doc2)] == ["no_adapters"]
+    x.set_adapter(inst, "stub-pattern", "1", enabled=True)
+    run = x.run_extractor(inst)
+    assert {s["document_id"] for s in run["settled"]} == {doc1, doc2}
+    assert [h["action"] for h in x.history(inst, doc1)] == ["no_adapters",
+                                                              "reopened_after_enable", "settled"]
+    assert sum(1 for h in x.history(inst, doc2) if h["action"] == "no_adapters") == 1
+    # C02c: disabled untargeted intake -> zero targets; enable -> claimed, targets resolved
+    x.set_adapter(inst, "stub-table", "1", enabled=True)
+    x.set_extraction(inst, False)
+    doc3, _ = ingest(inst, ref, "X01", key=None, source_id="LTR-C02c")
+    assert doc_state(inst, doc3) == "review_required" and x.targets(inst, doc3) == {}
+    assert x.doc_row(inst, doc3)["reason"] == "extraction_disabled"
+    assert x.run_extractor(inst).get("claimed", 0) == 0
+    x.set_extraction(inst, True)
+    run = x.run_extractor(inst)
+    assert [s["document_id"] for s in run["settled"]] == [doc3]
+    assert set(x.targets(inst, doc3)) >= {kb}                 # resolved at the claim
+    assert [h["action"] for h in x.history(inst, doc3)][-2:] == ["reopened_after_enable",
+                                                                  "settled"]
+
+
+def test_d3c2_c03_candidate_projection_is_closed_before_any_durable_write(
+        install: x.D3C2Install) -> None:
+    """C03: the settle gateway accepts only the closed, typed candidate projection: an extra
+    top-level field, an extra nested field in `proposed` / `validation` / `fact`, or a
+    missing required field is MALFORMED before any write; no marker reaches any durable
+    store or replay response; a valid delivery then commits and its replay carries the
+    approved projection only."""
+    inst, ref, k = arrange(install)
+    kb = k["B"]
+    doc_ok, _ = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C03ok")
+    good = x.idem_row(inst, doc_ok)["result"]["candidates"]
+    x.arm_fault(inst, "pause_after_claim")
+    doc, _ = ingest(inst, ref, "X01", key=kb, source_id="LTR-C03")
+    c1 = x.claim(inst)["documents"][0]["claim_id"]
+    x.arm_fault(inst, None)
+    def durable() -> tuple[Any, ...]:
+        return (x.table_dump(inst, "m05_av_candidates"),
+                x.table_dump(inst, "m05_av_document_targets"),
+                x.table_dump(inst, "m05_av_extract_attempts"),
+                x.table_dump(inst, "m05_av_extract_idempotency"), x.history(inst, doc))
+
+    before = durable()
+
+    def bad(mutate: Any) -> list[dict[str, Any]]:
+        rows = json.loads(json.dumps(good))
+        mutate(rows[0])
+        return rows
+
+    def extra_top(r: dict[str, Any]) -> None:
+        r["note"] = "QZX-SENTINEL-C03-TOP"
+
+    def extra_proposed(r: dict[str, Any]) -> None:
+        r["proposed"]["memo"] = "QZX-SENTINEL-C03-PROP"
+
+    def extra_validation(r: dict[str, Any]) -> None:
+        r["validation"]["grounding"]["memo"] = "QZX-SENTINEL-C03-VAL"
+
+    def extra_fact(r: dict[str, Any]) -> None:
+        if r.get("is_fact"):
+            r["fact"]["memo"] = "QZX-SENTINEL-C03-FACT"
+        else:
+            r["fact"] = {"memo": "QZX-SENTINEL-C03-FACT"}
+
+    def missing_outcome(r: dict[str, Any]) -> None:
+        del r["outcome"]
+
+    def text_field(r: dict[str, Any]) -> None:
+        r["proposed"]["quote"] = "QZX-SENTINEL-C03-QUOTE"
+
+    for mutate in (extra_top, extra_proposed, extra_validation, extra_fact, missing_outcome,
+                   text_field):
+        code = c.code_of(lambda mutate=mutate: x.settle(inst, doc, 1, c1, bad(mutate)))
+        assert code == "COMMAND_MALFORMED", (mutate.__name__, code)
+    assert durable() == before
+    assert doc_state(inst, doc) == "claimed" and x.sentinel_hits(inst) == {}
+    assert x.sentinel_hits(inst, "QZX") == {}
+    got = _deliver(inst, doc, 1, c1, good)
+    assert got["outcome"] == "committed"
+    replay = _deliver(inst, doc, 1, c1, good)
+    assert replay["outcome"] == "replayed" and "QZX" not in json.dumps(replay)
+    stored = x.idem_row(inst, doc)["result"]["candidates"]
+    assert all(set(r_) <= {"question_key", "question_type", "adapter_id", "adapter_version",
+                           "template_version", "item_ordinal", "output_kind", "proposed",
+                           "validation", "outcome", "reason", "untrusted_content_noted",
+                           "is_fact", "question_outcome", "question_reason", "fact"}
+               for r_ in stored)
+
+
+def test_d3c2_c04_ingest_validates_keys_and_typed_provenance(install: x.D3C2Install) -> None:
+    """C04a: a well-formed question key that is not a current question of the appointment is
+    MALFORMED(['question_keys']) at ingest (the stale key of D07(d) is ingested while current
+    and superseded at settle); C04b: provenance is typed at ingest - a missing or unknown
+    `observed_at_source` / `origin` is MALFORMED, naming the field."""
+    inst, ref, k = arrange(install)
+    kb = k["B"]
+    stale_key = "f" * 64
+    got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-C04a", question_keys=[stale_key]))
+    assert (d.outcome(got), got.get("fields")) == ("MALFORMED", ["question_keys"]), got
+    assert x.document(inst, str(d.q(inst, "SELECT {s}.av_doc_id(%s, %s)",
+                                    ("payer_letter", "LTR-C04a"))[0][0])) is None
+    prov = x.provenance()
+    del prov["observed_at_source"]
+    got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-C04b", question_keys=[kb],
+                                       prov=prov))
+    assert d.outcome(got) == "MALFORMED" and "provenance.observed_at_source" in got["fields"], got
+    got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-C04c", question_keys=[kb],
+                                       prov={**x.provenance(), "observed_at_source": "guess"}))
+    assert d.outcome(got) == "MALFORMED" and "provenance.observed_at_source" in got["fields"], got
+    got = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-C04d", question_keys=[kb],
+                                       prov={"payer_id": x.PAYER,
+                                             "observed_at_source": "letter_date"}))
+    assert d.outcome(got) == "MALFORMED" and "provenance.origin" in got["fields"], got
+    # the valid form still ingests and settles
+    doc, res = ingest_run(inst, ref, "X01", key=kb, source_id="LTR-C04e")
+    assert res["accepted"] == [kb]
 
 # ==================================================================================================
 # G - controls

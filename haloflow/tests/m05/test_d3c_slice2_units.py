@@ -110,11 +110,12 @@ def _header_text(product: str) -> str:
     ("p2", "SYN-SILVER", "SYN-SILVER", ("clarification", "coverage_mismatch")),
     ("p3", "SYN-GOLD", None, ("accepted", "")),
     ("p4", "SYN-SILVER", "SYN-GOLD", ("clarification", "coverage_mismatch")),
+    ("p5", None, None, ("clarification", "coverage_mismatch")),   # green v1r1: positive binding
 ])
-def test_d3c2_x13p_product_binding(row: str, header_product: str, prov_product: str | None,
+def test_d3c2_x13p_product_binding(row: str, header_product: str | None, prov_product: str | None,
                                    expected: tuple[str, str]) -> None:
     m = mod()
-    text = x.nfc(_header_text(header_product))
+    text = x.nfc(_header_text(header_product) if header_product else x.TEXT["X01"])
     header_end = text.index("\n")
     phrase = (text.index(x.COVERED), text.index(x.COVERED) + len(x.COVERED))
     q = _b_with_product("SYN-GOLD")
