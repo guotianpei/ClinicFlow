@@ -490,9 +490,11 @@ def _authority(question: Mapping[str, Any], trusted: Mapping[str, Any], text: st
         return "clarification", "coverage_mismatch"
     product = question.get("product")
     if product:
+        # positive binding (green v1r1): a known product must be named by the provenance or
+        # the header and every named product must match; silence is not a match
         header = header_fields(text, header_line(text))
         seen = {str(v) for v in (prov.get("product"), header.get("product")) if v}
-        if any(v != str(product) for v in seen):
+        if not seen or any(v != str(product) for v in seen):
             return "clarification", "coverage_mismatch"
     return None
 

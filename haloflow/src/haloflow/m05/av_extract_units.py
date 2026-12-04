@@ -32,6 +32,7 @@ from typing import Final
 from haloflow.m01.provisioning.roles import RUNTIME_ROLE
 from haloflow.m01.provisioning.units import UnitDefinition, UnitDefinitions
 from haloflow.m05 import av_extract as ax
+from haloflow.m05.av_slice3_units import CONDITION_DIMENSIONS
 from haloflow.m05.av_staff_units import D3C_TARGET as BASELINE_TARGET
 from haloflow.m05.av_staff_units import W_AV
 from haloflow.m05.av_units import _INSTANT_RE, _gateway, _text_field
@@ -197,7 +198,7 @@ CREATE TABLE {schema}.m05_av_document_review_history (
 );
 CREATE TABLE {schema}.m05_av_extract_attempts (
     attempt_id uuid PRIMARY KEY,
-    claim_id uuid NOT NULL UNIQUE,
+    claim_id uuid NOT NULL,
     document_id uuid NOT NULL,
     source_version integer NOT NULL,
     outcome varchar(16) NOT NULL CHECK (outcome IN (__ATTEMPT_OUTCOMES__)),
@@ -206,7 +207,8 @@ CREATE TABLE {schema}.m05_av_extract_attempts (
     normalization_version text,
     result jsonb NOT NULL,
     at timestamptz NOT NULL,
-    FOREIGN KEY (document_id, source_version) REFERENCES {schema}.m05_av_documents
+    FOREIGN KEY (document_id, source_version) REFERENCES {schema}.m05_av_documents,
+    UNIQUE (document_id, source_version, claim_id)
 );
 CREATE TABLE {schema}.m05_av_extract_idempotency (
     document_id uuid NOT NULL,
@@ -379,21 +381,239 @@ BEGIN
     RETURN v_state;
 END;
 $body$;
--- Candidate projection check (C-B): only typed fields reach the durable row; the validator
--- builds the projection, the gateway stores it as given after a shape check.
-CREATE FUNCTION {schema}.av_candidate_shape_ok(p jsonb) RETURNS boolean
+-- Candidate projection (C-B, green v1r1): the durable candidate is a CLOSED typed projection.
+-- av_candidate_project returns the approved projection rebuilt field by field - or NULL when
+-- any top-level, `proposed`, `validation` or `fact` member is missing, mistyped, out of range
+-- or outside the closed key set - so nothing beyond the contract reaches a durable store or a
+-- replay response. av_candidate_shape_ok is its boolean form.
+CREATE FUNCTION {schema}.av_proj_text(p jsonb, p_re text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT jsonb_typeof(p) = 'string' AND (p #>> '{}') ~ p_re
+$body$;
+CREATE FUNCTION {schema}.av_proj_locator(p jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT jsonb_typeof(p) = 'array' AND jsonb_array_length(p) = 2
+   AND jsonb_typeof(p -> 0) = 'number' AND jsonb_typeof(p -> 1) = 'number'
+   AND (p ->> 0) ~ '^[0-9]{1,6}$' AND (p ->> 1) ~ '^[0-9]{1,6}$'
+   AND (p ->> 0)::integer < (p ->> 1)::integer
+$body$;
+-- the C-B invalid marker: {valid:false} or {valid:false, digest:<hex64>}, nothing else
+CREATE FUNCTION {schema}.av_proj_invalid(p jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT jsonb_typeof(p) = 'object' AND p -> 'valid' = 'false'::jsonb
+   AND (p - 'valid' - 'digest') = '{}'::jsonb
+   AND (NOT (p ? 'digest') OR {schema}.av_proj_text(p -> 'digest', '^[0-9a-f]{64}$'))
+$body$;
+-- a scope object. p_invalid=true: the proposed scope - condition dimensions only, a value is
+-- a condition token or the invalid marker; p_invalid=false: the fact scope - the question's
+-- scope dimensions (service_id and the condition dimensions; never coverage_id) with token
+-- values only
+CREATE FUNCTION {schema}.av_proj_scope(p jsonb, p_invalid boolean) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
 SELECT jsonb_typeof(p) = 'object'
-   AND jsonb_typeof(p -> 'proposed') = 'object' AND jsonb_typeof(p -> 'validation') = 'object'
-   AND (p ->> 'question_key') ~ '^[0-9a-f]{64}$'
-   AND (p ->> 'adapter_id') ~ '^[a-z0-9-]{1,32}$' AND (p ->> 'adapter_version') ~ '^[0-9.]{1,16}$'
-   AND (p ->> 'item_ordinal') ~ '^[0-9]{1,4}$'
-   AND (p ->> 'output_kind') IN (__OUTPUT_KINDS__)
-   AND (p ->> 'outcome') IN ('accepted', 'unknown', 'clarification', 'failed')
-   AND (p ->> 'question_outcome') IN ('accepted', 'unknown', 'clarification', 'failed')
-   AND NOT (p ? 'text') AND NOT (p ? 'quote')
+   AND NOT EXISTS (SELECT 1 FROM jsonb_each(p) AS e(key, value)
+                    WHERE NOT (e.key IN (__DIMENSIONS__)
+                               OR (NOT p_invalid AND e.key = 'service_id'))
+                       OR NOT ({schema}.av_proj_text(e.value, '^[A-Za-z0-9_.-]{1,64}$')
+                               OR (p_invalid AND {schema}.av_proj_invalid(e.value))))
+$body$;
+CREATE FUNCTION {schema}.av_candidate_project(p jsonb) RETURNS jsonb
+    LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+DECLARE
+    v_prop jsonb;
+    v_val jsonb;
+    v_g jsonb;
+    v_fact jsonb;
+    v_ref jsonb;
+    v_is_fact boolean;
+    v_stage text := '^(pass|skipped|fail:[a-z_]{1,40})$';
+    v_reason text := '^(__REASON_ALTS__)$';
+BEGIN
+    IF (jsonb_typeof(p) <> 'object') IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    -- (1) the closed top-level key set
+    IF ((p - ARRAY['question_key', 'question_type', 'adapter_id', 'adapter_version',
+                  'template_version', 'item_ordinal', 'output_kind', 'proposed', 'validation',
+                  'outcome', 'reason', 'untrusted_content_noted', 'is_fact', 'question_outcome',
+                  'question_reason', 'fact']) <> '{}'::jsonb) IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF (NOT ({schema}.av_proj_text(p -> 'question_key', '^[0-9a-f]{64}$')
+            AND {schema}.av_proj_text(p -> 'question_type', '^[A-Z]$')
+            AND {schema}.av_proj_text(p -> 'adapter_id', '^[a-z0-9-]{1,32}$')
+            AND {schema}.av_proj_text(p -> 'adapter_version', '^[0-9.]{1,16}$')
+            AND (jsonb_typeof(p -> 'template_version') = 'null'
+                 OR {schema}.av_proj_text(p -> 'template_version', '^[A-Za-z0-9._-]{1,32}$'))
+            AND jsonb_typeof(p -> 'item_ordinal') = 'number'
+            AND (p ->> 'item_ordinal') ~ '^[0-9]{1,4}$'
+            AND (p ->> 'output_kind') IN (__OUTPUT_KINDS__)
+            AND (p ->> 'outcome') IN ('accepted', 'unknown', 'clarification', 'failed')
+            AND (jsonb_typeof(p -> 'reason') = 'null'
+                 OR {schema}.av_proj_text(p -> 'reason', v_reason))
+            AND jsonb_typeof(p -> 'untrusted_content_noted') = 'boolean'
+            AND jsonb_typeof(p -> 'is_fact') = 'boolean'
+            AND (p ->> 'question_outcome') IN ('accepted', 'unknown', 'clarification', 'failed')
+            AND (jsonb_typeof(p -> 'question_reason') = 'null'
+                 OR {schema}.av_proj_text(p -> 'question_reason', v_reason))))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    v_is_fact := (p -> 'is_fact') = 'true'::jsonb;
+    IF (v_is_fact <> (p ? 'fact')) IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    -- (2) proposed: kind / finding / scope / locator / scope_locator / reference / abstain
+    v_prop := p -> 'proposed';
+    IF (jsonb_typeof(v_prop) <> 'object'
+       OR (v_prop - ARRAY['kind', 'finding', 'scope', 'locator', 'scope_locator', 'reference',
+                          'abstain']) <> '{}'::jsonb) IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF ((v_prop ? 'kind') AND NOT ((jsonb_typeof(v_prop -> 'kind') = 'string'
+                                   AND (v_prop ->> 'kind') IN (__ITEM_KINDS__))
+                                  OR {schema}.av_proj_invalid(v_prop -> 'kind')))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF ((v_prop ? 'finding') AND NOT ({schema}.av_proj_text(v_prop -> 'finding', '^[a-z_]{1,32}$')
+                                     OR {schema}.av_proj_invalid(v_prop -> 'finding')))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF ((v_prop ? 'scope') AND NOT {schema}.av_proj_scope(v_prop -> 'scope', true))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF ((v_prop ? 'locator') AND NOT ({schema}.av_proj_locator(v_prop -> 'locator')
+                                     OR {schema}.av_proj_invalid(v_prop -> 'locator')))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF ((v_prop ? 'scope_locator') AND NOT ({schema}.av_proj_locator(v_prop -> 'scope_locator')
+                                           OR {schema}.av_proj_invalid(v_prop -> 'scope_locator')))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF v_prop ? 'reference' THEN
+        v_ref := v_prop -> 'reference';
+        IF (NOT ({schema}.av_proj_invalid(v_ref)
+                 OR (jsonb_typeof(v_ref) = 'object'
+                     AND (v_ref - ARRAY['value', 'locator', 'label_locator', 'source'])
+                         = '{}'::jsonb
+                     AND {schema}.av_proj_text(v_ref -> 'value', '^[A-Z0-9][A-Z0-9-]{3,31}$')
+                     AND {schema}.av_proj_locator(v_ref -> 'locator')
+                     AND {schema}.av_proj_locator(v_ref -> 'label_locator')
+                     AND (v_ref ->> 'source') IN ('labelled', 'qualifier'))))
+           IS DISTINCT FROM false THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF ((v_prop ? 'abstain')
+        AND NOT {schema}.av_proj_text(v_prop -> 'abstain', '^[a-z_]{1,64}$'))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    -- (3) validation: schema / grounding / normalization / agreement, exactly
+    v_val := p -> 'validation';
+    IF (jsonb_typeof(v_val) <> 'object'
+       OR (v_val - ARRAY['schema', 'grounding', 'normalization', 'agreement']) <> '{}'::jsonb
+       OR NOT (v_val ? 'schema' AND v_val ? 'grounding' AND v_val ? 'normalization'
+               AND v_val ? 'agreement')
+       OR NOT {schema}.av_proj_text(v_val -> 'schema', v_stage)
+       OR NOT {schema}.av_proj_text(v_val -> 'agreement', v_stage)) IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    v_g := v_val -> 'grounding';
+    IF (jsonb_typeof(v_g) <> 'object'
+       OR EXISTS (SELECT 1 FROM jsonb_each(v_g) AS e(key, value)
+                   WHERE NOT ((e.key IN ('contains', 'authority', 'observation_time', 'scope',
+                                         'assertion', 'domain', 'polarity', 'reference')
+                               AND {schema}.av_proj_text(e.value, v_stage))
+                              OR (e.key = 'resolved'
+                                  AND {schema}.av_proj_text(e.value, '^[a-z_]{1,32}$')))))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    IF (jsonb_typeof(v_val -> 'normalization') <> 'object'
+       OR ((v_val -> 'normalization') - 'applied') <> '{}'::jsonb
+       OR jsonb_typeof(v_val -> 'normalization' -> 'applied') <> 'array'
+       OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_val -> 'normalization' -> 'applied') AS a
+                   WHERE NOT {schema}.av_proj_text(a.value, '^[a-z_.]{1,40}$')))
+       IS DISTINCT FROM false THEN
+        RETURN NULL;
+    END IF;
+    -- (4) fact: the accepted evidence content only
+    IF v_is_fact THEN
+        v_fact := p -> 'fact';
+        IF (jsonb_typeof(v_fact) <> 'object'
+           OR (v_fact - ARRAY['value', 'finding', 'scope', 'observed_at', 'source_class',
+                              'environment', 'locator', 'text_digest', 'scope_locator',
+                              'reference', 'reference_provenance', 'origin', 'adapters'])
+              <> '{}'::jsonb
+           OR jsonb_typeof(v_fact -> 'value') <> 'object'
+           OR ((v_fact -> 'value') - 'kind') <> '{}'::jsonb
+           OR NOT {schema}.av_proj_text(v_fact -> 'value' -> 'kind', '^[a-z_]{1,32}$')
+           OR NOT {schema}.av_proj_text(v_fact -> 'finding', '^[a-z_]{1,32}$')
+           OR NOT {schema}.av_proj_scope(v_fact -> 'scope', false)
+           OR NOT (jsonb_typeof(v_fact -> 'observed_at') = 'null'
+                   OR {schema}.av_proj_text(v_fact -> 'observed_at', '^[0-9T:.+Z-]{10,40}$'))
+           OR (v_fact ->> 'source_class') IS DISTINCT FROM 'document'
+           OR NOT {schema}.av_proj_text(v_fact -> 'environment', '^[a-z]{1,16}$')
+           OR NOT {schema}.av_proj_locator(v_fact -> 'locator')
+           OR NOT {schema}.av_proj_text(v_fact -> 'text_digest', '^[0-9a-f]{64}$')
+           OR ((v_fact ? 'scope_locator')
+               AND NOT {schema}.av_proj_locator(v_fact -> 'scope_locator'))
+           OR ((v_fact ? 'reference')
+               AND NOT {schema}.av_proj_text(v_fact -> 'reference', '^[A-Z0-9][A-Z0-9-]{3,31}$'))
+           OR ((v_fact ? 'reference_provenance')
+               AND NOT (jsonb_typeof(v_fact -> 'reference_provenance') = 'object'
+                        AND ((v_fact -> 'reference_provenance')
+                             - ARRAY['locator', 'label_locator', 'source']) = '{}'::jsonb
+                        AND {schema}.av_proj_locator(v_fact -> 'reference_provenance' -> 'locator')
+                        AND {schema}.av_proj_locator(v_fact -> 'reference_provenance'
+                                                     -> 'label_locator')
+                        AND (v_fact -> 'reference_provenance' ->> 'source')
+                            IN ('labelled', 'qualifier')))
+           OR NOT {schema}.av_proj_text(v_fact -> 'origin', '^doc:[0-9a-f-]{36}$')
+           OR jsonb_typeof(v_fact -> 'adapters') <> 'array'
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_fact -> 'adapters') AS a(value)
+                       WHERE jsonb_typeof(a.value) <> 'object'
+                          OR (a.value - ARRAY['id', 'version']) <> '{}'::jsonb
+                          OR NOT {schema}.av_proj_text(a.value -> 'id', '^[a-z0-9-]{1,32}$')
+                          OR NOT {schema}.av_proj_text(a.value -> 'version', '^[0-9.]{1,16}$')))
+           IS DISTINCT FROM false THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    -- (5) the approved projection, rebuilt from the validated members only
+    RETURN jsonb_build_object(
+               'question_key', p -> 'question_key', 'question_type', p -> 'question_type',
+               'adapter_id', p -> 'adapter_id', 'adapter_version', p -> 'adapter_version',
+               'template_version', p -> 'template_version', 'item_ordinal', p -> 'item_ordinal',
+               'output_kind', p -> 'output_kind', 'proposed', v_prop, 'validation', v_val,
+               'outcome', p -> 'outcome', 'reason', p -> 'reason',
+               'untrusted_content_noted', p -> 'untrusted_content_noted',
+               'is_fact', p -> 'is_fact', 'question_outcome', p -> 'question_outcome',
+               'question_reason', p -> 'question_reason')
+           || CASE WHEN v_is_fact THEN jsonb_build_object('fact', v_fact) ELSE '{}'::jsonb END;
+END;
+$body$;
+CREATE FUNCTION {schema}.av_candidate_shape_ok(p jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT {schema}.av_candidate_project(p) IS NOT NULL
 $body$;
 -- The documents[] block of a staff packet (NFR-02: typed fields, locators, digests only).
 CREATE FUNCTION {schema}.av_staff_documents(p_ref uuid, p_qkey text) RETURNS jsonb
@@ -427,6 +647,32 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object(
     ON t.document_id = d.document_id AND t.source_version = d.source_version
  WHERE d.appointment_ref = p_ref AND (t.question_key)::text = p_qkey
    AND d.state <> 'superseded'
+$body$;
+
+-- One claim-result row: the canonical input and the trusted document fields; the PINNED
+-- adapter set of the document row; no member id, no patient.
+CREATE FUNCTION {schema}.av_claim_row(p_doc uuid, p_ver integer, p_claim uuid, p_targets jsonb)
+    RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+SELECT jsonb_build_object(
+           'document_id', (d.document_id)::text, 'source_version', d.source_version,
+           'appointment_ref', (d.appointment_ref)::text, 'claim_id', (p_claim)::text,
+           'source_class', d.source_class, 'provenance', d.provenance,
+           'observed_at', {schema}.av_iso(d.observed_at),
+           'received_at', {schema}.av_iso(d.received_at), 'environment', d.environment,
+           'text', d.text, 'text_digest', d.text_digest, 'adapter_set', d.adapter_set,
+           'adapter_set_digest', d.adapter_set_digest,
+           'questions', (SELECT COALESCE(jsonb_agg(q.value - 'adequacy'), '[]'::jsonb)
+                           FROM jsonb_array_elements(p_targets) AS q(value)),
+           'target_keys', (SELECT COALESCE(jsonb_agg(t.question_key ORDER BY t.question_key),
+                                           '[]'::jsonb)
+                             FROM {schema}.m05_av_document_targets AS t
+                            WHERE t.document_id = d.document_id
+                              AND t.source_version = d.source_version AND t.state = 'pending'))
+  FROM {schema}.m05_av_documents AS d
+ WHERE d.document_id = p_doc AND d.source_version = p_ver
 $body$;
 
 -- t209:step:replacements
@@ -528,13 +774,19 @@ GRANT USAGE ON SEQUENCE {schema}.m05_av_candidates_candidate_id_seq,
 GRANT EXECUTE ON FUNCTION {schema}.av_doc_text_canon(text), {schema}.av_doc_id(text, text),
     {schema}.av_doc_history(uuid, integer, text, text, text, text, integer, uuid, timestamptz),
     {schema}.av_extract_questions(uuid), {schema}.av_doc_refresh(uuid, integer, timestamptz),
-    {schema}.av_candidate_shape_ok(jsonb), {schema}.av_staff_documents(uuid, text),
+    {schema}.av_candidate_shape_ok(jsonb), {schema}.av_candidate_project(jsonb),
+    {schema}.av_proj_text(jsonb, text), {schema}.av_proj_locator(jsonb),
+    {schema}.av_proj_invalid(jsonb), {schema}.av_proj_scope(jsonb, boolean),
+    {schema}.av_claim_row(uuid, integer, uuid, jsonb), {schema}.av_staff_documents(uuid, text),
     {schema}.av_staff_packet_d3c1(uuid, text, integer),
     {schema}.av_staff_packet(uuid, text, integer),
     {schema}.av_project_work_d3c1(uuid, timestamptz), {schema}.av_project_work(uuid, timestamptz)
     TO haloflow_m05_owner;
 """).replace("__SOURCE_CLASSES__", _in(SOURCE_CLASSES)).replace("__DOC_STATES__", _in(DOC_STATES)) \
     .replace("__OUTPUT_KINDS__", _in(ax.OUTPUT_KINDS)) \
+    .replace("__ITEM_KINDS__", _in(ax.ITEM_KINDS)) \
+    .replace("__DIMENSIONS__", _in(CONDITION_DIMENSIONS)) \
+    .replace("__REASON_ALTS__", "|".join(ax.REASONS)) \
     .replace("__TARGET_STATES__", _in(TARGET_STATES)) \
     .replace("__REVIEW_OUTCOMES__", _in(REVIEW_OUTCOMES)) \
     .replace("__ATTEMPT_OUTCOMES__", _in(ATTEMPT_OUTCOMES)).replace("__TABLE_ROWS__", _TABLE_ROWS) \
@@ -620,11 +872,31 @@ _T210_BODY: Final = _worker_body((_INGEST_KEYS, (*_INGEST_KEYS, "trace_id")), r"
     IF v_class NOT IN (__SOURCE_CLASSES__) THEN
         v_fields := v_fields || '"source_class"'::jsonb;
     END IF;
-    IF (v_prov ->> 'origin') IS NULL
-       OR (v_prov ->> 'origin') IS DISTINCT FROM (CASE v_class __ORIGIN_CASE__ END)
-       OR (v_prov ->> 'observed_at_source') NOT IN ('letter_date', 'portal_as_of', 'eob_date',
-                                                      'emr_field', 'unknown') THEN
-        v_fields := v_fields || '"provenance.origin"'::jsonb;
+    -- typed provenance (green v1r1): a closed key set; each field typed and in its
+    -- enumeration - a missing or null field never passes
+    IF jsonb_typeof(v_prov) IS DISTINCT FROM 'object'
+       OR (v_prov - ARRAY['origin', 'payer_id', 'product', 'observed_at_source']) <> '{}'::jsonb
+    THEN
+        v_fields := v_fields || '"provenance"'::jsonb;
+    ELSE
+        IF jsonb_typeof(v_prov -> 'origin') IS DISTINCT FROM 'string'
+           OR (v_prov ->> 'origin') IS DISTINCT FROM (CASE v_class __ORIGIN_CASE__ END) THEN
+            v_fields := v_fields || '"provenance.origin"'::jsonb;
+        END IF;
+        IF jsonb_typeof(v_prov -> 'observed_at_source') IS DISTINCT FROM 'string'
+           OR COALESCE(v_prov ->> 'observed_at_source', '') NOT IN ('letter_date', 'portal_as_of',
+                                                                     'eob_date', 'emr_field',
+                                                                     'unknown') THEN
+            v_fields := v_fields || '"provenance.observed_at_source"'::jsonb;
+        END IF;
+        IF (v_prov ? 'payer_id') AND NOT {schema}.av_proj_text(v_prov -> 'payer_id',
+                                                                 '^[A-Za-z0-9._:-]{1,64}$') THEN
+            v_fields := v_fields || '"provenance.payer_id"'::jsonb;
+        END IF;
+        IF (v_prov ? 'product') AND NOT {schema}.av_proj_text(v_prov -> 'product',
+                                                                '^[A-Za-z0-9 ._:-]{1,64}$') THEN
+            v_fields := v_fields || '"provenance.product"'::jsonb;
+        END IF;
     END IF;
     v_text := {schema}.av_doc_text_canon(p_command ->> 'text');
     IF v_text IS NULL OR octet_length(v_text) < 1 OR octet_length(v_text) > 65536 THEN
@@ -638,8 +910,12 @@ _T210_BODY: Final = _worker_body((_INGEST_KEYS, (*_INGEST_KEYS, "trace_id")), r"
         RETURN """ + _out(outcome="'not_found'") + r""";
     END IF;
     v_questions := {schema}.av_extract_questions(v_ref);
+    -- a targeted key must be a CURRENT question of the appointment at ingest (green v1r1); a
+    -- key that stops being current before settlement is superseded at settle
     FOR v_k IN SELECT k.value #>> '{}' FROM jsonb_array_elements(v_qkeys) AS k(value) LOOP
-        IF v_k IS NULL OR v_k !~ '^[0-9a-f]{64}$' THEN
+        IF v_k IS NULL OR v_k !~ '^[0-9a-f]{64}$'
+           OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_questions) AS q(value)
+                           WHERE q.value ->> 'question_key' = v_k) THEN
             RETURN """ + _out(outcome="'MALFORMED'", fields="'[\"question_keys\"]'::jsonb") + r""";
         END IF;
     END LOOP;
@@ -731,6 +1007,9 @@ _T211_BODY: Final = _gateway(("limit", "lease_seconds", "owner"), r"""
     -- LIMIT inside the locking query: exactly the rows this claim takes are locked (SKIP
     -- LOCKED); while extraction is disabled only the owner's own live claims are returned
     -- (V5: the attempt is delivered and refused DISABLED at settle), nothing new is claimed
+    -- Reopen predicate (green v1r1): a `no_adapters` document reopens only once an adapter is
+    -- enabled again; an `extraction_disabled` document (targets failed, or the untargeted
+    -- form with zero targets) only once extraction is enabled again - polls never churn
     FOR v_d IN SELECT d.document_id, d.source_version, d.appointment_ref, d.state, d.claim_id,
                       d.lease_owner, d.lease_until
                  FROM {schema}.m05_av_documents AS d
@@ -738,18 +1017,44 @@ _T211_BODY: Final = _gateway(("limit", "lease_seconds", "owner"), r"""
                    OR (COALESCE(v_enabled, true) AND (
                           d.state = 'pending'
                        OR (d.state = 'claimed' AND d.lease_until < v_now)
+                       OR (d.state = 'review_required' AND d.reason = 'extraction_disabled'
+                           AND NOT EXISTS (SELECT 1 FROM {schema}.m05_av_document_targets AS t
+                                            WHERE t.document_id = d.document_id
+                                              AND t.source_version = d.source_version))
                        OR (d.state = 'review_required' AND EXISTS (
                               SELECT 1 FROM {schema}.m05_av_document_targets AS t
                                WHERE t.document_id = d.document_id
                                  AND t.source_version = d.source_version
-                                 AND t.state = 'failed'
-                                 AND t.reason IN ('extraction_disabled', 'no_adapters')
-                                 AND t.review_outcome IS NULL))))
+                                 AND t.state = 'failed' AND t.review_outcome IS NULL
+                                 AND (t.reason = 'extraction_disabled'
+                                      OR (t.reason = 'no_adapters' AND v_set <> '[]'::jsonb))))))
                 ORDER BY d.created_at, d.document_id, d.source_version
                 LIMIT v_limit
                 FOR UPDATE SKIP LOCKED LOOP
         v_questions := {schema}.av_extract_questions(v_d.appointment_ref);
-        v_reopen := v_d.state = 'review_required';
+        IF v_d.state = 'claimed' AND v_d.lease_owner = v_owner AND v_d.lease_until >= v_now THEN
+            -- the owner's own live claim: the same claim id and the PINNED adapter set,
+            -- whatever the live catalogue holds now
+            v_claim := v_d.claim_id;
+            UPDATE {schema}.m05_av_documents
+               SET lease_until = v_now + make_interval(secs => v_lease), updated_at = v_now
+             WHERE document_id = v_d.document_id AND source_version = v_d.source_version;
+            SELECT COALESCE(jsonb_agg(q.value ORDER BY q.value ->> 'question_key'), '[]'::jsonb)
+              INTO v_targets
+              FROM jsonb_array_elements(v_questions) AS q(value)
+             WHERE EXISTS (SELECT 1 FROM {schema}.m05_av_document_targets AS t
+                            WHERE t.document_id = v_d.document_id
+                              AND t.source_version = v_d.source_version
+                              AND (t.question_key)::text = q.value ->> 'question_key'
+                              AND t.state = 'pending');
+            v_docs := v_docs || {schema}.av_claim_row(v_d.document_id, v_d.source_version,
+                                                      v_claim, v_targets);
+            v_n := v_n + 1;
+            CONTINUE;
+        END IF;
+        v_reopen := v_d.state = 'review_required' AND EXISTS (
+            SELECT 1 FROM {schema}.m05_av_document_targets AS t
+             WHERE t.document_id = v_d.document_id AND t.source_version = v_d.source_version);
         IF v_reopen THEN
             -- the re-enable transition: only the reopenable targets return to pending
             UPDATE {schema}.m05_av_document_targets AS t
@@ -761,8 +1066,11 @@ _T211_BODY: Final = _gateway(("limit", "lease_seconds", "owner"), r"""
                 'reopened_after_enable', NULL, v_owner, NULL, NULL, v_now);
         ELSIF NOT EXISTS (SELECT 1 FROM {schema}.m05_av_document_targets AS t
                            WHERE t.document_id = v_d.document_id
-                             AND t.source_version = v_d.source_version)
-              AND v_d.state = 'pending' THEN
+                             AND t.source_version = v_d.source_version) THEN
+            IF v_d.state = 'review_required' THEN      -- the disabled untargeted intake
+                PERFORM {schema}.av_doc_history(v_d.document_id, v_d.source_version, NULL,
+                    'reopened_after_enable', NULL, v_owner, NULL, NULL, v_now);
+            END IF;
             -- untargeted: the current questions the source is authoritative for and whose
             -- adequacy is not adequate (PD07 / X14: adequacy-filtered), written now
             v_resolved := 0;
@@ -802,21 +1110,13 @@ _T211_BODY: Final = _gateway(("limit", "lease_seconds", "owner"), r"""
                 'no_adapters', NULL, v_owner, NULL, NULL, v_now);
             CONTINUE;
         END IF;
-        IF v_d.state = 'claimed' AND v_d.lease_owner = v_owner AND v_d.lease_until >= v_now THEN
-            -- the owner's own live claim: the same claim id and the PINNED adapter set
-            v_claim := v_d.claim_id;
-            UPDATE {schema}.m05_av_documents
-               SET lease_until = v_now + make_interval(secs => v_lease), updated_at = v_now
-             WHERE document_id = v_d.document_id AND source_version = v_d.source_version;
-        ELSE
-            v_claim := gen_random_uuid();
-            UPDATE {schema}.m05_av_documents
-               SET state = 'claimed', claim_id = v_claim, lease_owner = v_owner,
-                   lease_until = v_now + make_interval(secs => v_lease), adapter_set = v_set,
-                   adapter_set_digest = v_set_digest, validator_version = '__VALIDATOR__',
-                   normalization_version = '__NORMALIZATION__', reason = NULL, updated_at = v_now
-             WHERE document_id = v_d.document_id AND source_version = v_d.source_version;
-        END IF;
+        v_claim := gen_random_uuid();
+        UPDATE {schema}.m05_av_documents
+           SET state = 'claimed', claim_id = v_claim, lease_owner = v_owner,
+               lease_until = v_now + make_interval(secs => v_lease), adapter_set = v_set,
+               adapter_set_digest = v_set_digest, validator_version = '__VALIDATOR__',
+               normalization_version = '__NORMALIZATION__', reason = NULL, updated_at = v_now
+         WHERE document_id = v_d.document_id AND source_version = v_d.source_version;
         SELECT COALESCE(jsonb_agg(q.value ORDER BY q.value ->> 'question_key'), '[]'::jsonb)
           INTO v_targets
           FROM jsonb_array_elements(v_questions) AS q(value)
@@ -825,25 +1125,8 @@ _T211_BODY: Final = _gateway(("limit", "lease_seconds", "owner"), r"""
                           AND t.source_version = v_d.source_version
                           AND (t.question_key)::text = q.value ->> 'question_key'
                           AND t.state = 'pending');
-        SELECT v_docs || jsonb_build_object(
-                   'document_id', (d.document_id)::text, 'source_version', d.source_version,
-                   'appointment_ref', (d.appointment_ref)::text, 'claim_id', (v_claim)::text,
-                   'source_class', d.source_class, 'provenance', d.provenance,
-                   'observed_at', {schema}.av_iso(d.observed_at),
-                   'received_at', {schema}.av_iso(d.received_at), 'environment', d.environment,
-                   'text', d.text, 'text_digest', d.text_digest, 'adapter_set', d.adapter_set,
-                   'adapter_set_digest', d.adapter_set_digest,
-                   'questions', (SELECT COALESCE(jsonb_agg(q.value - 'adequacy'), '[]'::jsonb)
-                                   FROM jsonb_array_elements(v_targets) AS q(value)),
-                   'target_keys', (SELECT COALESCE(jsonb_agg(t.question_key
-                                                             ORDER BY t.question_key), '[]'::jsonb)
-                                     FROM {schema}.m05_av_document_targets AS t
-                                    WHERE t.document_id = d.document_id
-                                      AND t.source_version = d.source_version
-                                      AND t.state = 'pending'))
-          INTO v_docs
-          FROM {schema}.m05_av_documents AS d
-         WHERE d.document_id = v_d.document_id AND d.source_version = v_d.source_version;
+        v_docs := v_docs || {schema}.av_claim_row(v_d.document_id, v_d.source_version, v_claim,
+                                                  v_targets);
         v_n := v_n + 1;
     END LOOP;
     RETURN """ + _out(outcome="'ok'", claimed="v_n", documents="v_docs", test_fault="v_fault")
@@ -895,11 +1178,15 @@ _T212_BODY: Final = _gateway(("document_id", "source_version", "claim_id", "cand
     IF jsonb_typeof(p_command -> 'candidates') IS DISTINCT FROM 'array' THEN
         """ + _MALFORMED + r"""
     END IF;
-    v_cands := p_command -> 'candidates';
-    FOR v_c IN SELECT c.value FROM jsonb_array_elements(v_cands) AS c(value) LOOP
-        IF NOT {schema}.av_candidate_shape_ok(v_c) THEN
+    -- the closed typed projection, BEFORE any lock or write; only the projection is kept
+    v_cands := '[]'::jsonb;
+    FOR v_c IN SELECT c.value FROM jsonb_array_elements(p_command -> 'candidates') AS c(value)
+    LOOP
+        v_c := {schema}.av_candidate_project(v_c);
+        IF v_c IS NULL THEN
             """ + _MALFORMED + r"""
         END IF;
+        v_cands := v_cands || v_c;
     END LOOP;
     -- step 1: scope (the document belongs to this tenant schema)
     SELECT d.* INTO v_d FROM {schema}.m05_av_documents AS d
@@ -909,8 +1196,10 @@ _T212_BODY: Final = _gateway(("document_id", "source_version", "claim_id", "cand
     END IF;
     PERFORM 1 FROM {schema}.m05_el_appointments AS a
      WHERE a.appointment_ref = v_d.appointment_ref FOR UPDATE;
+    -- the document row lock serializes this settlement with any concurrent re-claim (t211
+    -- locks the same row): the winning claim is checked under that lock
     SELECT d.* INTO v_d FROM {schema}.m05_av_documents AS d
-     WHERE d.document_id = v_doc AND d.source_version = v_ver;
+     WHERE d.document_id = v_doc AND d.source_version = v_ver FOR UPDATE;
     v_digest := {schema}.av_digest(jsonb_build_object('text_digest', v_d.text_digest,
         'adapter_set_digest', v_d.adapter_set_digest, 'validator_version', v_d.validator_version,
         'normalization_version', v_d.normalization_version, 'candidates', v_cands));
@@ -931,7 +1220,8 @@ _T212_BODY: Final = _gateway(("document_id", "source_version", "claim_id", "cand
             RETURN """ + _out(outcome="'SETTLE_CONFLICT'", document_id="(v_doc)::text",
                                source_version="v_ver", claim_id="(v_claim)::text") + r""";
         END IF;
-        SELECT a.* INTO v_att FROM {schema}.m05_av_extract_attempts AS a WHERE a.claim_id = v_claim;
+        SELECT a.* INTO v_att FROM {schema}.m05_av_extract_attempts AS a
+         WHERE a.document_id = v_doc AND a.source_version = v_ver AND a.claim_id = v_claim;
         IF FOUND THEN
             RETURN v_att.result;                         -- 2(ii): a known earlier attempt
         END IF;
@@ -944,8 +1234,9 @@ _T212_BODY: Final = _gateway(("document_id", "source_version", "claim_id", "cand
                 v_d.validator_version, v_d.normalization_version, v_result, v_now);
         RETURN v_result;                                 -- 2(iii): an unknown claim
     END IF;
-    -- step 3: attempt dedup (an uncommitted identity)
-    SELECT a.* INTO v_att FROM {schema}.m05_av_extract_attempts AS a WHERE a.claim_id = v_claim;
+    -- step 3: attempt dedup (an uncommitted identity; scoped to document / version / claim)
+    SELECT a.* INTO v_att FROM {schema}.m05_av_extract_attempts AS a
+     WHERE a.document_id = v_doc AND a.source_version = v_ver AND a.claim_id = v_claim;
     IF FOUND THEN
         RETURN v_att.result;
     END IF;
@@ -1173,11 +1464,8 @@ _T213_BODY: Final = _staff_body(
     IF v_doc IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {schema}.m05_av_documents AS d
                                           WHERE d.document_id = v_doc
                                             AND d.appointment_ref = v_ref) THEN
-        -- a deterministic document id (v8) that is not this tenant's can only be another
-        -- tenant's: FORBIDDEN without echo; anything else is unknown here
-        IF substr((v_doc)::text, 15, 1) = '8' THEN
-            RETURN """ + _out(outcome="'FORBIDDEN'") + r""";
-        END IF;
+        -- green v1r1: a UUID version nibble is a format, not ownership. Every document id
+        -- that is not in the actor's tenant gets ONE uniform, non-disclosing outcome
         RETURN """ + _out(outcome="'NOT_FOUND'") + r""";
     END IF;
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -1257,10 +1545,7 @@ _T214_BODY: Final = _staff_body(
     SELECT d.* INTO v_d FROM {schema}.m05_av_documents AS d
      WHERE d.document_id = v_doc AND d.source_version = v_ver;
     IF NOT FOUND THEN
-        IF substr((v_doc)::text, 15, 1) = '8' THEN
-            RETURN """ + _out(outcome="'FORBIDDEN'") + r""";
-        END IF;
-        RETURN """ + _out(outcome="'NOT_FOUND'") + r""";
+        RETURN """ + _out(outcome="'NOT_FOUND'") + r""";   -- uniform, non-disclosing (green v1r1)
     END IF;
     PERFORM 1 FROM {schema}.m05_el_appointments AS a
      WHERE a.appointment_ref = v_d.appointment_ref FOR UPDATE;
