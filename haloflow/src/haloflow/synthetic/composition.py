@@ -217,7 +217,7 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
                             include_fx2: bool = False, include_fx3: bool = False,
                             include_fx4: bool = False, include_fx5: bool = False,
                             include_d3a: bool = False, include_d3b: bool = False,
-                            include_d3c: bool = False) -> Any:
+                            include_d3c: bool = False, include_d3c2: bool = False) -> Any:
     """The synthetic statement catalogue: the S-I TEST catalogue plus (by default) the three
     B5 keys. `include_b5=False` is the S-I TEST catalogue alone, as the M05 S-I/S-J test
     harness uses it (`tests/m05/si_support.si_catalog`). Pinned by B1-E2 / B5-E2.
@@ -254,6 +254,8 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         raise ValueError("appointment verification D3b composes on D3a")
     if include_d3c and not (include_d3b and include_el5):
         raise ValueError("appointment verification D3c composes on D3b and eligibility E5")
+    if include_d3c2 and not include_d3c:
+        raise ValueError("appointment verification D3c-2 composes on D3c-1")
     # FX1/FX2 add no statement key: their gateways are reached by test rows and, from FX3, by
     # the fax services (FX3's five keys, below).
     extra: tuple[StatementDefinitions, ...] = (B5_STATEMENTS,) if include_b5 else ()
@@ -311,6 +313,10 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         # OD-D3C1-4: the staff action keys re-bind to the D3c-aware v5 gateways (as E3b
         # re-bound them to v4); the E3b bindings give way
         extra = (*(e for e in extra if e is not EL3B_STATEMENTS), D3C_REBOUND, D3C_STATEMENTS)
+    if include_d3c2:                      # D3c-2: extraction contracts (synthetic only)
+        from haloflow.m05.av_statements import D3C2_STATEMENTS
+
+        extra = (*extra, D3C2_STATEMENTS)
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
                                    activation_protected=_protected())
 
@@ -324,7 +330,7 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_d3b: bool = False,
                              include_d3b2: bool | None = None,
                              include_d3b3: bool | None = None,
-                             include_d3c: bool = False) -> Any:
+                             include_d3c: bool = False, include_d3c2: bool = False) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -357,6 +363,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
     if include_d3c and not (include_d3b and include_el5 and include_d3b2 is not False
                             and include_d3b3 is not False):
         raise ValueError("appointment verification D3c composes on D3b slice 3 and E5")
+    if include_d3c2 and not include_d3c:
+        raise ValueError("appointment verification D3c-2 composes on D3c-1")
     from haloflow.m05.eligibility_doc_units import (
         EL5_INSTALLED_STATE_PROFILES,
         EL5_TENANT_MIGRATIONS,
@@ -448,6 +456,14 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         fx1_units = (*fx1_units, D3C_TENANT_MIGRATIONS)
         fx1_profiles.update(D3C_INSTALLED_STATE_PROFILES)
         fx5_amendments = (*fx5_amendments, *D3C_ACL_AMENDMENTS)   # t208 closes t123 / t124
+    if include_d3c2:  # D3c-2: t209..t215 (extraction contracts; target 215)
+        from haloflow.m05.av_extract_units import (
+            D3C2_INSTALLED_STATE_PROFILES,
+            D3C2_TENANT_MIGRATIONS,
+        )
+
+        fx1_units = (*fx1_units, D3C2_TENANT_MIGRATIONS)
+        fx1_profiles.update(D3C2_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()

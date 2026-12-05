@@ -885,8 +885,8 @@ async def publisher_runtime(install: Any, *, caps: frozenset[str] | None = None,
                 pool=pool, control_store=PsycopgControlStore(pool),
                 migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
                 provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
-            registry=d3c_registry(), catalog=d3c_catalog(),
-            supported_schema_versions=d3c_supported(),
+            registry=install.runtime_registry(), catalog=install.runtime_catalog(),
+            supported_schema_versions=frozenset({int(install.runtime_target)}),
             activation_policy=ActivationPolicy.ENFORCE)
 
         async def context() -> Any:
@@ -960,8 +960,8 @@ async def staff_runtime(install: Any, actor: str
                 pool=pool, control_store=PsycopgControlStore(pool),
                 migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
                 provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
-            registry=d3c_registry(), catalog=d3c_catalog(),
-            supported_schema_versions=d3c_supported(),
+            registry=install.runtime_registry(), catalog=install.runtime_catalog(),
+            supported_schema_versions=frozenset({int(install.runtime_target)}),
             activation_policy=ActivationPolicy.ENFORCE)
 
         async def context() -> Any:
