@@ -195,13 +195,14 @@ CREATE FUNCTION {schema}.av_emr_is_int(p_v jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p_v) = 'number' AND (p_v #>> '{}') ~ '^[0-9]{1,9}$'
+SELECT COALESCE(jsonb_typeof(p_v) = 'number' AND (p_v #>> '{}') ~ '^[0-9]{1,9}$', false)
 $body$;
 CREATE FUNCTION {schema}.av_emr_text_ok(p_v jsonb, p_max integer) RETURNS boolean
     LANGUAGE sql IMMUTABLE SECURITY INVOKER
     SET search_path = pg_catalog, {schema}, pg_temp
     AS $body$
-SELECT jsonb_typeof(p_v) = 'string' AND char_length(p_v #>> '{}') BETWEEN 1 AND p_max
+SELECT COALESCE(jsonb_typeof(p_v) = 'string' AND char_length(p_v #>> '{}') BETWEEN 1 AND p_max,
+                false)
 $body$;
 -- The envelope validator (A1 / A3 step 1, the typed result of step 6): NULL when acceptable,
 -- else {code, detail} with a FIXED detail shape (C2: constant pointers only). The order is
@@ -230,7 +231,8 @@ BEGIN
         RETURN {schema}.av_emr_malformed('/');
     END IF;
     SELECT max(d.declaration_version) INTO v_dv FROM {schema}.m05_av_emr_declarations AS d;
-    IF NOT {schema}.av_emr_is_int(p_env -> 'declaration_version') THEN
+    -- every predicate below rejects NULL (`IS NOT TRUE`), never `NOT` (GREEN v1 F2)
+    IF {schema}.av_emr_is_int(p_env -> 'declaration_version') IS NOT TRUE THEN
         RETURN {schema}.av_emr_malformed('/declaration_version');
     END IF;
     IF (p_env ->> 'declaration_version')::integer <> v_dv THEN
@@ -283,14 +285,16 @@ BEGIN
     IF v_entity IS NULL OR v_entity NOT IN (__ENTITIES__) THEN
         RETURN {schema}.av_emr_malformed('/source/entity');
     END IF;
-    IF NOT {schema}.av_emr_text_ok(v_src -> 'source_id', 128) THEN
+    IF NOT (v_src ? 'source_id')
+       OR {schema}.av_emr_text_ok(v_src -> 'source_id', 128) IS NOT TRUE THEN
         RETURN {schema}.av_emr_malformed('/source/source_id');
     END IF;
-    IF NOT {schema}.av_emr_is_int(v_src -> 'source_version')
+    IF NOT (v_src ? 'source_version')
+       OR {schema}.av_emr_is_int(v_src -> 'source_version') IS NOT TRUE
        OR (v_src ->> 'source_version')::integer < 1 THEN
         RETURN {schema}.av_emr_malformed('/source/source_version');
     END IF;
-    IF NOT {schema}.av_emr_text_ok(p_env -> 'appointment_id', 128) THEN
+    IF {schema}.av_emr_text_ok(p_env -> 'appointment_id', 128) IS NOT TRUE THEN
         RETURN {schema}.av_emr_malformed('/appointment_id');
     END IF;
     v_prov := p_env -> 'provenance';
@@ -307,8 +311,9 @@ BEGIN
        OR (v_prov ->> 'author') NOT IN ('emr', 'haloflow') THEN
         RETURN {schema}.av_emr_malformed('/provenance/author');
     END IF;
-    IF NOT (v_prov ? 'marker') OR NOT (jsonb_typeof(v_prov -> 'marker') = 'null'
-                                       OR {schema}.av_emr_text_ok(v_prov -> 'marker', 64)) THEN
+    IF NOT (v_prov ? 'marker') OR (jsonb_typeof(v_prov -> 'marker') = 'null'
+                                   OR {schema}.av_emr_text_ok(v_prov -> 'marker', 64)) IS NOT TRUE
+    THEN
         RETURN {schema}.av_emr_malformed('/provenance/marker');
     END IF;
     IF jsonb_typeof(p_env -> 'observed_at') IS DISTINCT FROM 'string'
@@ -367,7 +372,7 @@ BEGIN
         IF jsonb_typeof(v_fields -> v_f.field) = 'null' AND v_needed AND v_when IS NOT NULL THEN
             RETURN {schema}.av_emr_malformed('/fields/' || v_f.field);
         END IF;
-        IF NOT {schema}.av_emr_value_ok(v_f.spec, v_fields -> v_f.field) THEN
+        IF {schema}.av_emr_value_ok(v_f.spec, v_fields -> v_f.field) IS NOT TRUE THEN
             RETURN {schema}.av_emr_malformed('/fields/' || v_f.field);
         END IF;
     END LOOP;
@@ -610,11 +615,20 @@ BEGIN""" + _TENANT + r"""
         IF v_att.outcome IN (__LEDGER__) OR v_att.outcome = 'replayed' THEN
             RETURN {schema}.av_emr_attempt(v_req, 'replayed', v_att.import_id, NULL, v_trace);
         END IF;
-        RETURN {schema}.av_emr_attempt(v_req, v_att.outcome, NULL, v_att.detail, v_trace);
+        -- a replayed refusal reserves nothing either: release an identity this call claimed
+        -- (GREEN v1 F3)
+        """ + _refuse("v_att.outcome", "v_att.detail") + r"""
     END IF;
     -- every effect on one appointment serializes on its key (A2 / C1)
     PERFORM pg_advisory_xact_lock(hashtextextended('m05_av_emr:appt:' || v_tenant || ':'
                                                    || (v_ref)::text, 0));
+    -- then the SHARED E1 key-row lock (the _LOCK_KEY protocol of t155/E2/staff; av_append's
+    -- precondition), held to commit through every coverage/context/evidence read, the append
+    -- and the ledger write. Lock order: request advisory, appointment advisory, E1 row. Every
+    -- E1 read below happens under it, so the coverage binding is (re)validated after the wait
+    -- (GREEN v1 F1).
+    PERFORM 1 FROM {schema}.m05_el_appointments AS a WHERE a.appointment_ref = v_ref FOR UPDATE;
+    v_exists := FOUND;
     -- 4. version
     SELECT l.import_id, l.material_digest INTO v_led FROM {schema}.m05_av_emr_imports AS l
      WHERE l.source_entity = v_entity AND l.source_id = v_sid AND l.source_version = v_ver;
@@ -1160,6 +1174,12 @@ GRANT EXECUTE ON FUNCTION {schema}.av_documentation(uuid), {schema}.av_doc_scope
     {schema}.av_doc_key(uuid, jsonb), {schema}.av_doc_live(uuid), {schema}.av_doc_history(uuid),
     {schema}.av_request(uuid), {schema}.av_staff_indicator(uuid),
     {schema}.av_staff_packet(uuid, text, integer) TO haloflow_m05_owner;
+-- the renamed D3c-2 bodies keep only the owner's EXECUTE (a rename carries the old grants; the
+-- t209 packet body was PUBLIC-executable - GREEN v1r1 F5 finding, closed here, not widened)
+REVOKE ALL ON FUNCTION {schema}.av_request_d3c2(uuid), {schema}.av_staff_indicator_d3c2(uuid),
+    {schema}.av_staff_packet_d3c2(uuid, text, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION {schema}.av_request_d3c2(uuid), {schema}.av_staff_indicator_d3c2(uuid),
+    {schema}.av_staff_packet_d3c2(uuid, text, integer) TO haloflow_m05_owner;
 """).replace("__SELECTION__", _SELECTION).replace("__ACTIVE__", _in(DOC_STATES_ACTIVE)) \
     .replace("__TERMINAL__", _in(DOC_STATES_TERMINAL))
 

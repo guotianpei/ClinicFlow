@@ -495,45 +495,6 @@ _DOC_ACTIVE: Final = ["queued", "reconciliation_pending", "failed"]
 _DOC_HISTORY: Final = [*_DOC_ACTIVE, "confirmed", "staff_reported_manual_entry"]
 _UUID_OR_NULL: Final = {"anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}]}
 
-PACKET_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
-    "$schema": _DRAFT, "$id": "urn:haloflow:d3c3:packet.response:v1",
-    "type": "object", "required": ["schema_version", "outcome", "documentation",
-                                   "documentation_history"],
-    "properties": {
-        "schema_version": {"const": 1},
-        "outcome": {"const": "ok"},
-        "documentation": {"type": "array", "items": {"$ref": "#/$defs/documentation_active"}},
-        "documentation_history": {"type": "array",
-                                  "items": {"$ref": "#/$defs/documentation_history"}},
-    },
-    "$defs": {
-        "doc_state_active": {"enum": _DOC_ACTIVE},
-        "doc_state_history": {"enum": _DOC_HISTORY},
-        "documentation_active": {
-            "type": "object", "additionalProperties": False,
-            "required": ["obligation_key", "event_id", "doc_state", "item_id", "action",
-                         "owner", "state"],
-            "properties": {"obligation_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                           "event_id": {"type": "string", "format": "uuid"},
-                           "doc_state": {"$ref": "#/$defs/doc_state_active"},
-                           "item_id": _UUID_OR_NULL,
-                           "action": {"const": "DOCUMENT"}, "owner": {"const": "e5_item"},
-                           "state": {"enum": ["ready", "blocked"]}}},
-        "documentation_history": {
-            "type": "object", "additionalProperties": False,
-            "required": ["event_id", "class", "reason", "coverage_version", "doc_state",
-                         "outcome_code", "created_at"],
-            "properties": {"event_id": {"type": "string", "format": "uuid"},
-                           "class": {"type": "string"}, "reason": {"type": "string"},
-                           "coverage_version": {"type": ["integer", "null"]},
-                           "verification_id": _UUID_OR_NULL,
-                           "doc_state": {"$ref": "#/$defs/doc_state_history"},
-                           "item_id": _UUID_OR_NULL,
-                           "outcome_code": {"type": ["string", "null"]},
-                           "created_at": {"type": "string"}}},
-    },
-}
-
 
 def _closed(required: list[str], props: dict[str, Any], sid: str,
             defs: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -580,31 +541,218 @@ def _staff_command(action: str, body_ref: str) -> dict[str, Any]:
 
 _COMMAND_KEYS: Final = ["schema_version", "appointment_ref", "obligation_key", "action", "token",
                         "body", "idempotency_key", "attribution"]
-_CHANNELS: Final = ["payer_phone", "payer_portal", "payer_fax", "patient_provided",
-                    "emr_record", "other"]
-_DISPOSITION_TYPES: Final = ["proceed_self_pay_acknowledged", "proceed_clinic_risk",
-                             "reschedule", "cancel_visit"]
+# The existing staff gateway's vocabularies (t196 `av_staff_units`; restated so this module
+# stays free of unit imports; the unit row U-F4 pins equality with the gateway's constants).
+CHANNELS: Final = ("payer_phone", "payer_portal", "payer_fax", "patient_provided", "emr_record",
+                   "other")
+PAYER_FACT_CHANNELS: Final = ("payer_phone", "payer_portal", "payer_fax", "emr_record", "other")
+CLAIM_LEVELS: Final = ("suggested", "prepared", "sent", "acknowledged",
+                       "staff_reported_completed")
+WAITING_REASONS: Final = ("patient", "payer", "clinic")
+DISPOSITION_TYPES: Final = ("proceed_self_pay_acknowledged", "proceed_clinic_risk",
+                            "reschedule", "cancel_visit")
+CLARIFICATION_DIMS: Final = ("category", "site", "provider", "procedure_code")
+OBLIGATION_TYPES: Final = ("verification", "clarification", "disposition", "handoff_auth")
+WORK_STATES: Final = ("open", "waiting", "closed")
+#: The t196 instant (`av_parse_instant`): microseconds and Z, exactly.
+STAFF_INSTANT_RE: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$"
+#: WRK-07: an explicit treatment per remaining open question.
+REMAINING_RE: Final = r"^(accepted_unresolved|cease_to_apply:[a-z][a-z0-9_]{0,63})$"
 
+_STAFF_INSTANT: Final = {"type": "string", "pattern": STAFF_INSTANT_RE}
+_LIMITATIONS: Final = {"type": "string", "minLength": 1, "maxLength": 500}
+_TEXT: Final = {"type": "string", "minLength": 1, "maxLength": 500}
+_OTHER_NEEDS_LIMITATIONS: Final = {"if": {"properties": {"channel": {"const": "other"}},
+                                          "required": ["channel"]},
+                                   "then": {"required": ["limitations"]}}
+
+#: record_evidence bodies: one CLOSED variant per kind the gateway accepts (t196 lines
+#: `v_kind IN ('answer', 'contact', 'clarification_answer')`); a channel is required for every
+#: kind; `other` requires limitations (1..500).
 _RECORD_EVIDENCE_DEFS: Final[dict[str, Any]] = {
-    "channel": {"enum": _CHANNELS},
-    "body": {"type": "object", "required": ["kind"],
-             "properties": {"kind": {"enum": ["answer", "contact", "no_answer"]}},
-             "if": {"properties": {"kind": {"const": "contact"}}},
-             "then": {"required": ["channel"],
-                      "properties": {"channel": {"$ref": "#/$defs/channel"}},
-                      "if": {"properties": {"channel": {"const": "other"}},
-                             "required": ["channel"]},
-                      "then": {"required": ["limitations"],
-                               "properties": {"limitations": {"type": "string",
-                                                              "minLength": 1}}}}},
+    "instant": _STAFF_INSTANT,
+    "limitations": _LIMITATIONS,
+    "channel": {"enum": list(CHANNELS)},
+    "answer": {
+        "type": "object", "additionalProperties": False,
+        "required": ["kind", "finding", "channel", "observed_at"],
+        "properties": {
+            "kind": {"const": "answer"},
+            "finding": {"type": "string", "pattern": "^[a-z_]{1,40}$"},
+            "channel": {"enum": list(PAYER_FACT_CHANNELS)},
+            "observed_at": {"$ref": "#/$defs/instant"},
+            "scope": {"type": "object", "propertyNames": {"pattern": "^[a-z_]{1,32}$"},
+                      "additionalProperties": {"type": "string", "minLength": 1,
+                                               "maxLength": 128}},
+            "valid_from": {"$ref": "#/$defs/instant"},
+            "valid_to": {"$ref": "#/$defs/instant"},
+            "conditions": {"type": "array", "minItems": 1, "maxItems": 16,
+                           "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+            "reference": {"type": "string", "minLength": 1, "maxLength": 128},
+            "limitations": {"$ref": "#/$defs/limitations"}},
+        **_OTHER_NEEDS_LIMITATIONS},
+    "contact": {
+        "type": "object", "additionalProperties": False,
+        "required": ["kind", "channel", "claim_level", "awaiting_reply"],
+        "properties": {
+            "kind": {"const": "contact"},
+            "channel": {"$ref": "#/$defs/channel"},
+            "claim_level": {"enum": list(CLAIM_LEVELS)},
+            "awaiting_reply": {"type": "boolean"},
+            "waiting_reason": {"enum": list(WAITING_REASONS)},
+            "review_at": {"$ref": "#/$defs/instant"},
+            "limitations": {"$ref": "#/$defs/limitations"}},
+        "allOf": [_OTHER_NEEDS_LIMITATIONS,
+                  {"if": {"properties": {"awaiting_reply": {"const": True}},
+                          "required": ["awaiting_reply"]},
+                   "then": {"required": ["waiting_reason", "review_at"]}}]},
+    "clarification_answer": {
+        "type": "object", "additionalProperties": False,
+        "required": ["kind", "dim", "value", "channel", "observed_at"],
+        "properties": {
+            "kind": {"const": "clarification_answer"},
+            "dim": {"enum": list(CLARIFICATION_DIMS)},
+            "value": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$"},
+            "channel": {"$ref": "#/$defs/channel"},
+            "observed_at": {"$ref": "#/$defs/instant"},
+            "clinic_confirmed": {"type": "boolean"},
+            "service_id": {"type": "string", "minLength": 1, "maxLength": 64},
+            "reference": {"type": "string", "minLength": 1, "maxLength": 128},
+            "limitations": {"$ref": "#/$defs/limitations"}},
+        **_OTHER_NEEDS_LIMITATIONS},
+    "body": {"oneOf": [{"$ref": "#/$defs/answer"}, {"$ref": "#/$defs/contact"},
+                       {"$ref": "#/$defs/clarification_answer"}]},
 }
+#: disposition body (t196 + WRK-07): type from the owner-approved list, a non-blank reason of
+#: at most 500 characters, and `remaining` mapping each open question KEY to its treatment.
 _DISPOSITION_DEFS: Final[dict[str, Any]] = {
-    "disposition_type": {"enum": _DISPOSITION_TYPES},
-    "body": {"type": "object", "required": ["type", "reason", "remaining"],
-             "properties": {"type": {"$ref": "#/$defs/disposition_type"},
-                            "reason": {"type": "string", "minLength": 1},
-                            "remaining": {"type": "object"}}},
+    "disposition_type": {"enum": list(DISPOSITION_TYPES)},
+    "body": {"type": "object", "additionalProperties": False,
+             "required": ["type", "reason", "remaining"],
+             "properties": {
+                 "type": {"$ref": "#/$defs/disposition_type"},
+                 "reason": {"type": "string", "minLength": 1, "maxLength": 500,
+                            "pattern": r"\S"},
+                 "remaining": {"type": "object",
+                               "propertyNames": {"pattern": "^[0-9a-f]{64}$"},
+                               "additionalProperties": {"type": "string",
+                                                        "pattern": REMAINING_RE}}}},
 }
+
+_S: Final = {"type": "string"}
+_S_NULL: Final = {"type": ["string", "null"]}
+_INT_NULL: Final = {"type": ["integer", "null"]}
+_KEY64_NULL: Final = {"anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                {"type": "null"}]}
+
+
+def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    """A closed object; every listed property required unless `required` narrows it."""
+    return {"type": "object", "additionalProperties": False,
+            "required": list(props) if required is None else required, "properties": props}
+
+
+#: The staff packet as `av_staff_packet` returns it at t218: the D3c-1 body (t196), the D3c-2
+#: `documents` (t209) and the D3c-3 overlay (t218: documentation, documentation_history,
+#: evidence, dispositions). Every level is closed.
+_PACKET_DEFS: Final[dict[str, Any]] = {
+    "doc_state_active": {"enum": _DOC_ACTIVE},
+    "doc_state_history": {"enum": _DOC_HISTORY},
+    "documentation_active": _obj({
+        "obligation_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "event_id": {"type": "string", "format": "uuid"},
+        "doc_state": {"$ref": "#/$defs/doc_state_active"},
+        "item_id": _UUID_OR_NULL,
+        "action": {"const": "DOCUMENT"}, "owner": {"const": "e5_item"},
+        "state": {"enum": ["ready", "blocked"]}}),
+    "documentation_history": _obj({
+        "event_id": {"type": "string", "format": "uuid"},
+        "class": _S, "reason": _S, "coverage_version": _INT_NULL,
+        "verification_id": _UUID_OR_NULL,
+        "doc_state": {"$ref": "#/$defs/doc_state_history"},
+        "item_id": _UUID_OR_NULL, "outcome_code": _S_NULL, "created_at": _S},
+        ["event_id", "class", "reason", "coverage_version", "doc_state", "outcome_code",
+         "created_at"]),
+    "question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "scope": {"type": "object"},
+                      "finding": _S_NULL, "adequacy": _S_NULL, "reason": _S_NULL}, []),
+    "service": _obj({"service_id": _S_NULL, "category": _S_NULL,
+                     "confirmed": {"type": ["boolean", "null"]},
+                     "codes": {"type": "array", "items": {"type": "object"}},
+                     "service_date": _S_NULL, "provider": _S_NULL, "site": _S_NULL}, []),
+    "insurance": _obj({"payer_id": _S_NULL, "product": {"type": "null"},
+                       "member_last4": {"type": ["string", "null"], "maxLength": 4}}, []),
+    "known_evidence": _obj({"question_type": _S, "finding": _S_NULL,
+                            "status": {"enum": ["accepted", "rejected"]},
+                            "reason": _S_NULL, "environment": _S_NULL},
+                           ["question_type", "finding", "status"]),
+    "prior_attempt": _obj({"attempt_id": {"type": "string", "format": "uuid"}, "state": _S,
+                           "operation_ref": _S_NULL, "reason": _S_NULL, "created_at": _S},
+                          ["attempt_id", "state", "created_at"]),
+    "channel": _obj({"route": _S, "approved_destination": {"enum": ["PORTAL", None]}},
+                    ["route"]),
+    "residual_question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "label": _S_NULL}, []),
+    "capture": _obj({"required": {"type": "array", "items": _S},
+                     "optional": {"type": "array", "items": _S},
+                     "fields": {"type": "array", "items": _obj({"name": _S,
+                                                                "label": _S_NULL}, ["name"])}}),
+    "waiting": _obj({"reason": _S, "review_at": _S_NULL}, ["reason"]),
+    "contact": _obj({"channel": {"enum": list(CHANNELS)},
+                     "claim_level": {"enum": [*CLAIM_LEVELS, "independently_confirmed"]},
+                     "awaiting_reply": {"type": "boolean"}, "actor": _S,
+                     "idempotency_key": _S, "created_at": _S,
+                     "limitations": {"type": ["string", "null"], "maxLength": 500}},
+                    ["channel", "claim_level", "awaiting_reply", "created_at"]),
+    "document": _obj({"document_id": {"type": "string", "format": "uuid"},
+                      "source_version": {"type": "integer", "minimum": 1},
+                      "source_class": _S, "observed_at": _S_NULL, "state": _S,
+                      "outcome": _S_NULL, "reason": _S_NULL,
+                      "untrusted_content_noted": {"type": "boolean"},
+                      "advisory": {"type": "array",
+                                   "items": _obj({"kind": _S, "label": _S_NULL}, ["kind"])},
+                      "reference_hint": {"type": "string",
+                                         "pattern": "^doc:[0-9a-f-]{36}:[0-9]+$"}}),
+    "evidence": _obj({"seq": {"type": "integer", "minimum": 1}, "question_type": _S,
+                      "coverage_version": _INT_NULL, "source_class": _S_NULL,
+                      "finding": _S_NULL, "reason": _S_NULL, "environment": _S_NULL,
+                      "observed_at": _S_NULL}),
+    "disposition": _obj({"type": {"enum": list(DISPOSITION_TYPES)},
+                         "obligation_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                         "occurrence": {"type": "integer", "minimum": 0}, "created_at": _S}),
+}
+_PACKET_PROPS: Final[dict[str, Any]] = {
+    "schema_version": {"const": 1},
+    "obligation_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "occurrence": {"type": "integer", "minimum": 0},
+    "obligation_type": {"enum": list(OBLIGATION_TYPES)},
+    "state": {"enum": list(WORK_STATES)},
+    "question": {"$ref": "#/$defs/question"},
+    "why_required": _S_NULL,
+    "service": {"$ref": "#/$defs/service"},
+    "insurance": {"$ref": "#/$defs/insurance"},
+    "known_evidence": {"type": "array", "items": {"$ref": "#/$defs/known_evidence"}},
+    "prior_attempts": {"type": "array", "items": {"$ref": "#/$defs/prior_attempt"}},
+    "channel": {"$ref": "#/$defs/channel"},
+    "residual_question": {"$ref": "#/$defs/residual_question"},
+    "capture": {"$ref": "#/$defs/capture"},
+    "authorized_actions": {"type": "array", "items": {"type": "string",
+                                                       "pattern": "^[A-Z_]{1,32}$"}},
+    "owner": _S_NULL, "queue": _S_NULL, "due": _S_NULL,
+    "waiting": {"$ref": "#/$defs/waiting"},
+    "contacts": {"type": "array", "items": {"$ref": "#/$defs/contact"}},
+    "labels": {"type": "object", "additionalProperties": _S_NULL},
+    "documents": {"type": "array", "items": {"$ref": "#/$defs/document"}},
+    "documentation": {"type": "array", "items": {"$ref": "#/$defs/documentation_active"}},
+    "documentation_history": {"type": "array",
+                              "items": {"$ref": "#/$defs/documentation_history"}},
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+    "dispositions": {"type": "array", "items": {"$ref": "#/$defs/disposition"}},
+}
+#: The packet object itself (embedded in prepare as `packet`).
+PACKET_OBJECT: Final[dict[str, Any]] = _obj(_PACKET_PROPS)
+
+PACKET_RESPONSE_SCHEMA: Final[dict[str, Any]] = _closed(
+    [*_PACKET_PROPS, "outcome"], {**_PACKET_PROPS, "outcome": {"const": "ok"}},
+    "packet.response", _PACKET_DEFS)
 
 
 _QTYPE: Final = {"enum": ["M", "B", "N", "A"]}
@@ -633,15 +781,15 @@ _INQUIRY_RESPONSE: Final = _closed(
                         "conditions": {"type": "array", "minItems": 1, "maxItems": 16,
                                        "items": {"type": "string"}}}}}},
     "inquiry.response")
-#: S04 the staff prepare response: the packet (open: the D3c-2 packet plus the D3c-3
-#: documentation lists, pinned by packet.response) and the token resent on apply.
+#: S04 the staff prepare response: the CLOSED t218 packet (the same object packet.response
+#: pins) and the token resent on apply.
 _PREPARE: Final = _closed(
     ["schema_version", "outcome", "action", "packet", "token"],
     {"schema_version": {"const": 1}, "outcome": {"const": "ok"},
      "action": {"enum": ["record_evidence", "disposition"]},
-     "packet": {"type": "object", "required": ["documentation", "documentation_history"]},
+     "packet": PACKET_OBJECT,
      "token": _TOKEN},
-    "record_evidence.prepare")
+    "record_evidence.prepare", _PACKET_DEFS)
 _ACTION_EVENT: Final = {
     "type": "object", "additionalProperties": False,
     "required": ["dedupe_key", "event_id", "event_type", "metadata", "occurred_at",
@@ -749,6 +897,34 @@ def _staff_resp(action: str, state: str) -> dict[str, Any]:
             "obligation_key": _KEY_EXAMPLE, "occurrence": 1, "state": state, "version": 2}
 
 
+_INSTANT_EXAMPLE: Final = "2026-12-05T11:59:00.000000Z"
+_PACKET_EXAMPLE: Final[dict[str, Any]] = {
+    "schema_version": 1, "obligation_key": _KEY_EXAMPLE, "occurrence": 1,
+    "obligation_type": "verification", "state": "open",
+    "question": {"type": "B", "key": "1" * 64, "scope": {"coverage_id": "cov:SYN-ANTHEM",
+                                                         "coverage_version": 2},
+                 "finding": "unknown", "adequacy": "insufficient", "reason": "no_evidence"},
+    "why_required": "Benefit coverage must be confirmed",
+    "service": {"service_id": "S1", "category": "consult", "confirmed": True,
+                "codes": [{"code": "99213", "confirmed": True}],
+                "service_date": "2026-12-09", "provider": "prv-1", "site": "site-1"},
+    "insurance": {"payer_id": "SYN-ANTHEM", "product": None, "member_last4": "0001"},
+    "known_evidence": [{"question_type": "M", "finding": "active", "status": "accepted",
+                        "reason": "payer_answer", "environment": None}],
+    "prior_attempts": [], "channel": {"route": "none", "approved_destination": None},
+    "residual_question": {"type": "B", "key": "1" * 64, "label": "Benefit"},
+    "capture": {"required": ["finding", "observed_at", "channel"], "optional": [],
+                "fields": [{"name": "finding", "label": "Finding"}]},
+    "authorized_actions": ["RECORD_EVIDENCE"], "owner": None, "queue": "av",
+    "due": "2026-12-06T12:00:00.000000Z", "waiting": {"reason": "none", "review_at": None},
+    "contacts": [], "labels": {"obligation.verification": "Verification"}, "documents": [],
+    "documentation": [], "documentation_history": [],
+    "evidence": [{"seq": 1, "question_type": "M", "coverage_version": 2,
+                  "source_class": "emr", "finding": "active", "reason": "emr_record",
+                  "environment": "simulated", "observed_at": "2026-12-04T12:00:00.000000Z"}],
+    "dispositions": []}
+
+
 def _env_example(entity: str, fields: dict[str, Any], source_id: str) -> dict[str, Any]:
     return {"schema": SCHEMA_ID, "declaration_version": DECLARATION_VERSION,
             "trace_id": "trace-example", "source": {"entity": entity, "source_id": source_id,
@@ -807,20 +983,30 @@ EXAMPLES: Final[dict[str, list[dict[str, Any]]]] = {
     "inquiry.refusal": [{"schema_version": 1, "outcome": "not_found"}],
     "record_evidence.prepare": [{"schema_version": 1, "outcome": "ok",
                                  "action": "record_evidence",
-                                 "packet": {"documentation": [], "documentation_history": []},
+                                 "packet": dict(_PACKET_EXAMPLE),
                                  "token": dict(_TOKEN_EXAMPLE)}],
-    "record_evidence.request": [_staff_cmd("record_evidence",
-                                           {"kind": "answer", "finding": "participating"})],
+    "record_evidence.request": [
+        _staff_cmd("record_evidence", {"kind": "answer", "finding": "participating",
+                                       "channel": "payer_phone",
+                                       "observed_at": _INSTANT_EXAMPLE}),
+        _staff_cmd("record_evidence", {"kind": "contact", "channel": "payer_phone",
+                                       "claim_level": "sent", "awaiting_reply": True,
+                                       "waiting_reason": "payer",
+                                       "review_at": "2026-12-06T12:00:00.000000Z"}),
+        _staff_cmd("record_evidence", {"kind": "clarification_answer", "dim": "category",
+                                       "value": "consult", "channel": "emr_record",
+                                       "observed_at": _INSTANT_EXAMPLE}),
+    ],
     "record_evidence.response": [_staff_resp("record_evidence", "open")],
     "record_evidence.refusal": [{"schema_version": 1, "outcome": "MALFORMED",
                                  "fields": ["limitations"]}],
-    "disposition.request": [_staff_cmd("disposition", {"type": "proceed_clinic_risk",
-                                                       "reason": "synthetic reason",
-                                                       "remaining": {}})],
+    "disposition.request": [_staff_cmd("disposition", {
+        "type": "proceed_clinic_risk", "reason": "synthetic reason",
+        "remaining": {"1" * 64: "accepted_unresolved",
+                      "2" * 64: "cease_to_apply:service_cancelled"}})],
     "disposition.response": [_staff_resp("disposition", "closed")],
     "disposition.refusal": [{"schema_version": 1, "outcome": "MALFORMED", "fields": ["type"]}],
-    "packet.response": [{"schema_version": 1, "outcome": "ok", "documentation": [],
-                         "documentation_history": []}],
+    "packet.response": [{**_PACKET_EXAMPLE, "outcome": "ok"}],
 }
 
 __all__ = ["CONNECTOR", "CONNECTOR_PRINCIPAL", "DECLARATION", "DECLARATION_VERSION", "ENTITIES",
