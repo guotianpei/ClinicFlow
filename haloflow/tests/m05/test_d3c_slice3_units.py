@@ -5,6 +5,8 @@ U02 finding map, U03 declaration digest + consumed-fields rule, U04 static impor
 S01 / S03 / S04 / S05 JSON Schema 2020-12 sets (import, targeted inquiry, record_evidence,
 disposition) with request / response / refusal examples and negative examples. Every row is
 class A on a2c74a6: `haloflow.m05.av_emr` does not exist. Interface pins: `d3c3_support.py`.
+v1r6 (Codex red v1r5 review): the S04/S05 request negatives mutate the real command BODY;
+`test_d3c3_s04_s05_negative_construction_control` is a CONTROL that passes on the baseline.
 """
 
 from __future__ import annotations
@@ -12,10 +14,12 @@ from __future__ import annotations
 import importlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import d3c3_support as z
+import d3c_support as c
 import pytest
 
 
@@ -210,21 +214,150 @@ def test_d3c3_s03_s05_staff_schema_sets(family: str) -> None:
         with pytest.raises(validation_error()):
             v.validate({**examples[0], "zzz_extra": 1})
     if family == "record_evidence":
-        req = validator(m.SCHEMAS["record_evidence.request"])
         chans = m.SCHEMAS["record_evidence.request"]["$defs"]["channel"]["enum"]
         assert set(chans) == {"payer_phone", "payer_portal", "payer_fax", "patient_provided",
                               "emr_record", "other"}
-        with pytest.raises(validation_error()):
-            req.validate({**m.EXAMPLES["record_evidence.request"][0], "channel": "other"})
     if family == "disposition":
         types = m.SCHEMAS["disposition.request"]["$defs"]["disposition_type"]["enum"]
         assert set(types) == {"proceed_self_pay_acknowledged", "proceed_clinic_risk",
                               "reschedule", "cancel_visit"}
-        req = validator(m.SCHEMAS["disposition.request"])
-        no_reason = {k: v for k, v in m.EXAMPLES["disposition.request"][0].items()
-                     if k != "reason"}
-        with pytest.raises(validation_error()):
-            req.validate(no_reason)
+    if family in STAFF_NEGATIVE_FAMILIES:          # v1r6: negatives on the real command BODY
+        req = validator(m.SCHEMAS[f"{family}.request"])
+        check_staff_request_negatives(family, m.EXAMPLES[f"{family}.request"][0], req.is_valid)
+
+
+# --- S04 / S05 command-body negatives (v1r6; Codex red v1r5 review) ---------------------------
+#
+# The real staff command nests the action payload: {schema_version, appointment_ref,
+# obligation_key, action, token, body, idempotency_key, attribution} (`c.actor_cmd`, the PG
+# captures in test_d3c_slice3_postgres S03/S05, `av_staff.py`). Negatives deep-copy the valid
+# command and change ONLY the body location under test; no flat request format exists.
+
+STAFF_NEGATIVE_FAMILIES = ("record_evidence", "disposition")
+#: The record_evidence contact body the gateway requires limitation text for (`s1.contact`).
+OTHER_CONTACT = {"kind": "contact", "channel": "other", "claim_level": "sent",
+                 "awaiting_reply": False, "limitations": "synthetic limitation text"}
+
+
+def _paths(a: Any, b: Any, at: str = "") -> set[str]:
+    """JSON-pointer locations where `a` and `b` differ."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out: set[str] = set()
+        for k in set(a) | set(b):
+            if k not in a or k not in b:
+                out.add(f"{at}/{k}")
+            else:
+                out |= _paths(a[k], b[k], f"{at}/{k}")
+        return out
+    return set() if a == b else {at}
+
+
+def staff_request_cases(family: str, valid: dict[str, Any]
+                        ) -> list[tuple[str, dict[str, Any], dict[str, Any], set[str]]]:
+    """(label, valid control, negative, the ONLY differing location) for one family, built
+    from the family's valid command-shaped request example."""
+    assert isinstance(valid.get("body"), dict) and valid.get("action") == family, valid
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], set[str]]] = []
+    if family == "disposition":
+        assert valid["body"].get("reason"), valid             # the control carries a reason
+        neg = json.loads(json.dumps(valid))
+        del neg["body"]["reason"]
+        cases.append(("disposition body.reason absent", valid, neg, {"/body/reason"}))
+        neg = json.loads(json.dumps(valid))
+        neg["body"]["type"] = "not_a_type"
+        cases.append(("disposition body.type outside the enum", valid, neg, {"/body/type"}))
+    elif family == "record_evidence":
+        control = json.loads(json.dumps(valid))
+        control["body"] = dict(OTHER_CONTACT)                  # channel other WITH limitations
+        neg = json.loads(json.dumps(control))
+        del neg["body"]["limitations"]
+        cases.append(("record_evidence body.channel other without body.limitations", control,
+                      neg, {"/body/limitations"}))
+        neg = json.loads(json.dumps(control))
+        neg["body"]["channel"] = "carrier_pigeon"
+        cases.append(("record_evidence body.channel outside the enum", control, neg,
+                      {"/body/channel"}))
+    else:
+        raise AssertionError(family)
+    return cases
+
+
+def check_staff_request_negatives(family: str, valid: dict[str, Any],
+                                  accepts: Callable[[dict[str, Any]], bool]) -> None:
+    """Every valid control is accepted; every negative differs from its control ONLY at the
+    intended body location and is rejected. The top-level extra-property negative stays a
+    SEPARATE check (`zzz_extra` above), so these cannot pass on it."""
+    for label, control, neg, where in staff_request_cases(family, valid):
+        assert _paths(control, neg) == where, (label, _paths(control, neg))
+        assert set(neg) == set(control), label                 # no top-level change
+        assert accepts(control), f"valid control rejected: {label}"
+        assert not accepts(neg), f"negative accepted: {label}"
+
+
+def _command(action: str, body: dict[str, Any]) -> dict[str, Any]:
+    """The real command shape (`c.actor_cmd`), synthetic values."""
+    return c.actor_cmd(c.ST1, appointment_ref="00000000-0000-0000-0000-0000000000a1",
+                       obligation_key="0" * 64, action=action, token={"version": 1},
+                       body=body, idempotency_key="idem-synthetic")
+
+
+def _acceptor(*, reason: bool = True, types: bool = True, limitations: bool = True,
+              channels: bool = True) -> Callable[[dict[str, Any]], bool]:
+    """A validation DOUBLE for the control below: rejects top-level extras always, and each
+    body requirement unless switched off."""
+    def accepts(cmd: dict[str, Any]) -> bool:
+        if set(cmd) - {"schema_version", "appointment_ref", "obligation_key", "action",
+                       "token", "body", "idempotency_key", "attribution"}:
+            return False
+        body = cmd["body"]
+        if cmd["action"] == "disposition":
+            if reason and not body.get("reason"):
+                return False
+            if types and body.get("type") not in ("proceed_self_pay_acknowledged",
+                                                  "proceed_clinic_risk", "reschedule",
+                                                  "cancel_visit"):
+                return False
+        if cmd["action"] == "record_evidence" and body.get("kind") == "contact":
+            if channels and body.get("channel") not in OTHER_CHANNELS:
+                return False
+            if limitations and body.get("channel") == "other" and not body.get("limitations"):
+                return False
+        return True
+    return accepts
+
+
+OTHER_CHANNELS = ("payer_phone", "payer_portal", "payer_fax", "patient_provided", "emr_record",
+                  "other")
+
+
+def test_d3c3_s04_s05_negative_construction_control() -> None:
+    """CONTROL (v1r6; passes on the baseline: no av_emr, no jsonschema). On command-shaped
+    examples (`c.actor_cmd`, body nested as the PG captures send it): a validator double with
+    every body requirement accepts each valid control and rejects each negative; a double
+    missing ANY single requirement (body.reason, body.type enum, limitations for `other`,
+    body.channel enum) is CAUGHT by `check_staff_request_negatives`; and a double that only
+    rejects top-level extras is caught too. Pins Codex red v1r5 review, finding P2."""
+    examples = {
+        "disposition": _command("disposition", {"type": "proceed_clinic_risk",
+                                                "reason": "synthetic reason", "remaining": {}}),
+        "record_evidence": _command("record_evidence",
+                                    {"kind": "answer", "finding": "participating"}),
+    }
+    for family, valid in examples.items():
+        check_staff_request_negatives(family, valid, _acceptor())
+    defective = {"disposition": ("reason", "types"),
+                 "record_evidence": ("limitations", "channels")}
+    for family, switches in defective.items():
+        for switch in switches:
+            with pytest.raises(AssertionError, match="negative accepted"):
+                check_staff_request_negatives(family, examples[family],
+                                              _acceptor(**{switch: False}))
+        with pytest.raises(AssertionError, match="negative accepted"):
+            check_staff_request_negatives(family, examples[family],
+                                          _acceptor(**{s: False for s in switches}))
+    with pytest.raises(AssertionError):                        # a flat command is refused
+        staff_request_cases("disposition", {"action": "disposition",
+                                            "type": "proceed_clinic_risk", "reason": "r"})
 
 
 def test_d3c3_s02_packet_schema_pins_doc_state_enums() -> None:
