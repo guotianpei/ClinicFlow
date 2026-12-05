@@ -622,13 +622,22 @@ BEGIN""" + _TENANT + r"""
     -- every effect on one appointment serializes on its key (A2 / C1)
     PERFORM pg_advisory_xact_lock(hashtextextended('m05_av_emr:appt:' || v_tenant || ':'
                                                    || (v_ref)::text, 0));
-    -- then the SHARED E1 key-row lock (the _LOCK_KEY protocol of t155/E2/staff; av_append's
-    -- precondition), held to commit through every coverage/context/evidence read, the append
-    -- and the ledger write. Lock order: request advisory, appointment advisory, E1 row. Every
-    -- E1 read below happens under it, so the coverage binding is (re)validated after the wait
-    -- (GREEN v1 F1).
-    PERFORM 1 FROM {schema}.m05_el_appointments AS a WHERE a.appointment_ref = v_ref FOR UPDATE;
-    v_exists := FOUND;
+    -- then, for every entity EXCEPT appointment, the SHARED E1 key-row lock (the _LOCK_KEY
+    -- protocol of t155/E2/staff; av_append's precondition), held to commit through every
+    -- coverage/context/evidence read, the append and the ledger write. Lock order: request
+    -- advisory, appointment advisory, E1 row. Every E1 read below happens under it, so the
+    -- coverage binding is (re)validated after the wait (GREEN v1 F1).
+    -- An appointment envelope takes NO shared business-row lock here: it dispatches through
+    -- m05_directory_v4, whose order is contact_state rows (sorted) -> m05_appointments row ->
+    -- E1 row (m05_el_intake put). Locking E1 first would invert that order against an ordinary
+    -- directory put on the same appointment (deadlock; GREEN v1r1 R1). The appointment path
+    -- reads E1 only for v_exists (step 2, unlocked; E1 rows are never deleted) and its later
+    -- t171 release takes E1 through _LOCK_KEY after the directory already holds it.
+    IF v_entity <> 'appointment' THEN
+        PERFORM 1 FROM {schema}.m05_el_appointments AS a WHERE a.appointment_ref = v_ref
+           FOR UPDATE;
+        v_exists := FOUND;
+    END IF;
     -- 4. version
     SELECT l.import_id, l.material_digest INTO v_led FROM {schema}.m05_av_emr_imports AS l
      WHERE l.source_entity = v_entity AND l.source_id = v_sid AND l.source_version = v_ver;

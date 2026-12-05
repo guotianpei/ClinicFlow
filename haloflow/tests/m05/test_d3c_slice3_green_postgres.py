@@ -30,6 +30,7 @@ F3 - replaying a terminal refusal reserves nothing: two identical COVERAGE_UNKNO
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import d3a_support as d
@@ -37,11 +38,13 @@ import d3c3_support as z
 import d3c_support as c
 import el1_support as el
 import m02_support
+import psycopg
 import pytest
 import sa_support as sa
 import si_support as si
 import test_d3c_slice1_postgres as s1
 import test_d3c_slice3_postgres as t3
+from psycopg import sql
 
 pytestmark = pytest.mark.postgres
 
@@ -248,6 +251,86 @@ def test_d3c3_v1r1_f1d_staff_apply_first_import_waits_then_applies(install: Any)
     assert staff_rows(inst, ref) == 1
     ((cv, coverage_id, subject, _key),) = emr_rows(inst, ref)
     assert (cv, coverage_id, subject) == (2, *cv2)
+
+
+# --- v1r2 R1: appointment import vs ordinary directory put (lock order) -------------------------
+
+
+@contextmanager
+def row_held(inst: Any, table: str, ref: str) -> Iterator[None]:
+    """FIXTURE gate: an admin transaction holding ONE row lock (no gateway logic), so the two
+    real gateways can be lined up at the same point deterministically; commits on exit."""
+    with psycopg.connect(inst.ids.admin) as conn, conn.transaction():
+        conn.execute(sql.SQL("SELECT 1 FROM {}.{} WHERE appointment_ref = %s FOR UPDATE").format(
+            sql.Identifier(inst.schema), sql.Identifier(table)), (ref,))
+        yield
+
+
+def e1_row_free(inst: Any, ref: str) -> bool:
+    """Is the E1 appointment row lockable right now (NOWAIT probe, released immediately)?"""
+    try:
+        d.q(inst, "SELECT 1 FROM {s}.m05_el_appointments WHERE appointment_ref = %s"
+                  " FOR UPDATE NOWAIT", (ref,))
+    except psycopg.errors.LockNotAvailable:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("with_contact", [False, True], ids=["no_contact", "contact_state"])
+def test_d3c3_v1r2_r1_appointment_import_and_directory_put_follow_one_lock_order(
+        install: Any, with_contact: bool) -> None:
+    """Codex v1r1 R1. The ordinary directory put locks contact_state rows (sorted), then the
+    m05_appointments row, then the E1 row (m05_el_intake put). Gate: hold the m05_appointments
+    row; the ordinary put D queues on it (after its contact_state locks, if any); the existing-
+    appointment import I then starts. On 5e538ff I takes the E1 row first (unconditional F1
+    lock) and queues behind D on the contact_state/m05_appointments row, so releasing the gate
+    lets D reach E1 and wait on I: a deadlock (D aborted 40P01, or I's dispatch caught as
+    DISPATCH_REFUSED). Corrected, I takes no shared business-row lock before its directory
+    dispatch: while both wait the E1 row is FREE, and both valid updates apply in order."""
+    inst, ref, patient = t3.arrange_imported(install, "APT-R1")
+    phones = [str(r[0]) for r in d.q(inst, "SELECT phone FROM {s}.m05_patient_contacts"
+                                           " WHERE patient_id = %s", (patient,))]
+    if with_contact and not phones:
+        phones = [sa.fresh_phone()]
+        got = sa.call(inst, "m05_directory_v4", sa.directory_cmd(
+            "contact_put", phone=phones[0], patient_id=patient))
+        assert got["outcome"] in ("applied", "existing"), got
+    if not with_contact:                     # no contact_state lock in either lock set
+        for phone in phones:
+            got = sa.call(inst, "m05_directory_v4", sa.directory_cmd(
+                "contact_remove", phone=phone, patient_id=patient))
+            assert got["outcome"] == "applied", got
+    assert bool(d.q(inst, "SELECT count(*) FROM {s}.m05_patient_contacts WHERE patient_id = %s",
+                    (patient,))[0][0]) is with_contact
+    start = d.q(inst, "SELECT start_at FROM {s}.m05_el_appointments WHERE appointment_ref = %s",
+                (ref,))[0][0]
+    d_start, i_start = z.now_z(5 * 86400), z.now_z(6 * 86400)
+    d_cmd = {"schema_version": 1, "op": "appointment_put",
+             **si.appointment3(ref, patient, d_start, status="booked", department_tz=el.NY),
+             "attribution": sa.attribution(sa.W_DIRECTORY)}
+    i_env = z.env("appointment", z.appointment_fields("APT-R1", patient, i_start),
+                  appointment_id="APT-R1", source_id="APT-R1", version=2)
+    assert start is not None and z.el_appointment(inst, ref)["coverage_version"] == 2
+    queue = "m05_contact_state" if with_contact else "m05_appointments"
+    with row_held(inst, "m05_appointments", ref):
+        w_dir = sa.Waiter(inst, "m05_directory_v4", d_cmd).start_and_block()
+        assert queued_on(inst, w_dir) == {"m05_appointments"}
+        w_imp = sa.Waiter(inst, z.IMPORT_FN, import_cmd(i_env)).start_and_block()
+        assert queued_on(inst, w_imp) == {queue}
+        assert e1_row_free(inst, ref), "the import holds the E1 row ahead of the directory put"
+    assert w_dir.join() == {"schema_version": 1, "outcome": "applied"}
+    out = w_imp.join()
+    assert (out["outcome"], out.get("detail", {}).get("dispatch")) == (
+        "applied", "appointment_put"), out
+    # both applied, directory first then the import: the import's start is the final value
+    assert d.q(inst, "SELECT start_at = %s::timestamptz FROM {s}.m05_appointments"
+                     " WHERE appointment_ref = %s", (i_start, ref))[0][0] is True
+    assert d.q(inst, "SELECT start_at = %s::timestamptz FROM {s}.m05_el_appointments"
+                     " WHERE appointment_ref = %s", (i_start, ref))[0][0] is True
+    assert z.el_appointment(inst, ref)["coverage_version"] == 2     # coverage untouched (W1d)
+    assert sorted((r["source_version"], r["outcome"])
+                  for r in z.ledger(inst, "appointment", "APT-R1")) == [(1, "applied"),
+                                                                       (2, "applied")]
 
 
 # --- F2 ------------------------------------------------------------------------------------------
