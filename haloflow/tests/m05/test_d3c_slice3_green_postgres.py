@@ -25,10 +25,26 @@ F2 - missing / JSON-null / wrong-typed `source.source_id` and `source.source_ver
 F3 - replaying a terminal refusal reserves nothing: two identical COVERAGE_UNKNOWN refusals leave
       no identity and no ledger row; the same source identity then binds to another
       appointment and applies.
+
+GREEN v1r2 (Codex v1r1 review `codex_d3c3-green-v1r1-review.md`):
+R1  - an existing-appointment import and an ordinary directory put on the same appointment
+      follow ONE lock order (contact_state -> m05_appointments -> E1). Gated (an admin row lock
+      on m05_appointments lines both gateways up), with and without contact_state locks: on
+      5e538ff the import held the E1 row first and the pair deadlocked (the import caught it as
+      DISPATCH_REFUSED{directory_refused}); corrected, the E1 row is free while both wait and
+      both updates apply in order.
+R2  - the DATA-05 schema-to-gateway matrix against REAL t196 / t218 responses: (a) the
+      clinical-confirmation body condition equals the gateway's MALFORMED{channel} decision on
+      every dim x channel x confirmation case, authority stays runtime; (b) a null reference is
+      applied and recorded 'unavailable'; (c) real B / N / disposition / clarification /
+      waiting packets validate and every one-field mutation is rejected; (d) the waiting
+      success and the CONFLICT recovery validate, free text never echoes.
 """
 
 from __future__ import annotations
 
+import json
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -276,6 +292,22 @@ def e1_row_free(inst: Any, ref: str) -> bool:
     return True
 
 
+def deadlocks(inst: Any) -> int:
+    """pg_stat_database.deadlocks for this database (diagnostic only: reported in the failure
+    message so an old-source run shows WHY the import was refused; never asserted, since the
+    cumulative statistics are flushed asynchronously)."""
+    return int(d.q(inst, "SELECT deadlocks FROM pg_stat_database"
+                         " WHERE datname = current_database()")[0][0])
+
+
+def settle(waiter: sa.Waiter) -> dict[str, Any]:
+    """The waiter's result, or its database error as {'error': sqlstate, 'message': ...}."""
+    try:
+        return waiter.join()
+    except psycopg.Error as error:
+        return {"error": error.sqlstate, "message": error.diag.message_primary}
+
+
 @pytest.mark.parametrize("with_contact", [False, True], ids=["no_contact", "contact_state"])
 def test_d3c3_v1r2_r1_appointment_import_and_directory_put_follow_one_lock_order(
         install: Any, with_contact: bool) -> None:
@@ -312,16 +344,20 @@ def test_d3c3_v1r2_r1_appointment_import_and_directory_put_follow_one_lock_order
                   appointment_id="APT-R1", source_id="APT-R1", version=2)
     assert start is not None and z.el_appointment(inst, ref)["coverage_version"] == 2
     queue = "m05_contact_state" if with_contact else "m05_appointments"
+    before = deadlocks(inst)
     with row_held(inst, "m05_appointments", ref):
         w_dir = sa.Waiter(inst, "m05_directory_v4", d_cmd).start_and_block()
         assert queued_on(inst, w_dir) == {"m05_appointments"}
         w_imp = sa.Waiter(inst, z.IMPORT_FN, import_cmd(i_env)).start_and_block()
         assert queued_on(inst, w_imp) == {queue}
-        assert e1_row_free(inst, ref), "the import holds the E1 row ahead of the directory put"
-    assert w_dir.join() == {"schema_version": 1, "outcome": "applied"}
-    out = w_imp.join()
-    assert (out["outcome"], out.get("detail", {}).get("dispatch")) == (
-        "applied", "appointment_put"), out
+        free = e1_row_free(inst, ref)
+    # settle BOTH sides before asserting, so a failing run records the actual cycle outcome
+    dir_out, imp_out = settle(w_dir), settle(w_imp)
+    seen = (dir_out, imp_out, f"deadlocks counted: {deadlocks(inst) - before}")
+    assert dir_out == {"schema_version": 1, "outcome": "applied"}, seen
+    assert (imp_out.get("outcome"), imp_out.get("detail", {}).get("dispatch")) == (
+        "applied", "appointment_put"), seen
+    assert free, "the import held the E1 row ahead of the directory put"
     # both applied, directory first then the import: the import's start is the final value
     assert d.q(inst, "SELECT start_at = %s::timestamptz FROM {s}.m05_appointments"
                      " WHERE appointment_ref = %s", (i_start, ref))[0][0] is True
@@ -331,6 +367,255 @@ def test_d3c3_v1r2_r1_appointment_import_and_directory_put_follow_one_lock_order
     assert sorted((r["source_version"], r["outcome"])
                   for r in z.ledger(inst, "appointment", "APT-R1")) == [(1, "applied"),
                                                                        (2, "applied")]
+
+
+# --- v1r2 R2: the DATA-05 schema-to-gateway matrix (the real gateway is the oracle) -------------
+
+
+def valid(name: str, payload: Any) -> bool:
+    import jsonschema
+
+    from haloflow.m05.av_emr import SCHEMAS
+
+    return bool(jsonschema.Draft202012Validator(SCHEMAS[name]).is_valid(payload))
+
+
+def why(name: str, payload: Any) -> list[str]:
+    """The validation errors (path: message), for assertion messages."""
+    import jsonschema
+
+    from haloflow.m05.av_emr import SCHEMAS
+
+    return [f"{list(e.absolute_path)}: {e.message[:200]}"
+            for e in jsonschema.Draft202012Validator(SCHEMAS[name]).iter_errors(payload)]
+
+
+def apply_capture(inst: Any, ref: str, key: str, body: dict[str, Any], actor: str = c.ST1,
+                  token: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(the command exactly as the staff service sends it, the gateway's response); a raised
+    refusal is returned as {'raised': CODE}."""
+    if token is None:
+        token = c.staff_prepare(inst, ref, key, "record_evidence", actor)["token"]
+    idem = str(uuid.uuid4())
+    cmd = c.actor_cmd(actor, appointment_ref=ref, obligation_key=key, action="record_evidence",
+                      token=token, body=body, idempotency_key=idem)
+    try:
+        out = c.staff_apply(inst, ref, key, "record_evidence", token, body, actor, idem)
+    except psycopg.Error as error:
+        out = {"raised": str(error.diag.message_primary).split(":")[0]}
+    return cmd, out
+
+
+CLINICAL = ("category", "procedure_code")
+DIM_VALUES = {"category": "consult", "procedure_code": "99213", "site": "SITE1",
+              "provider": s1.PROVIDER}
+
+
+def test_d3c3_v1r2_r2a_clinical_confirmation_schema_equals_gateway(install: Any) -> None:
+    """R2(a). Every dim x {patient_provided, emr_record} x clinic_confirmed {absent, false,
+    true} through the REAL gateway: the schema rejects a command exactly when t196 refuses
+    the body-only condition (MALFORMED naming `channel`). Actor authority stays a runtime
+    check: the schema-valid confirmed body is FORBIDDEN for a read+act actor and applies for
+    clinic_admin (ST4). Site / provider carry no condition."""
+    inst, ref, k = s1.ambiguous_fixture(install)
+    rows = []
+    for dim in DIM_VALUES:
+        for channel in ("patient_provided", "emr_record"):
+            for confirmed in ("absent", False, True):
+                body = {"kind": "clarification_answer", "dim": dim, "value": DIM_VALUES[dim],
+                        "channel": channel, "observed_at": s1.at(-1)}
+                if confirmed != "absent":
+                    body["clinic_confirmed"] = confirmed
+                cmd, out = apply_capture(inst, ref, k, body)
+                refused = out.get("outcome") == "MALFORMED" and "channel" in out.get("fields", [])
+                rows.append((dim, channel, confirmed, valid("record_evidence.request", cmd),
+                             refused, out.get("outcome", out.get("raised"))))
+    assert [r for r in rows if r[3] == r[4]] == [], rows        # schema-valid == not refused
+    assert {r[:3] for r in rows if not r[3]} == {
+        (dim, "patient_provided", conf) for dim in CLINICAL for conf in ("absent", False)}, rows
+    assert {r[5] for r in rows if r[0] in CLINICAL and r[1] == "patient_provided"
+            and r[2] is True} == {"FORBIDDEN"}, rows             # authority: runtime only
+    body = {"kind": "clarification_answer", "dim": "procedure_code", "value": "99213",
+            "channel": "patient_provided", "clinic_confirmed": True, "observed_at": s1.at(-1)}
+    cmd, out = apply_capture(inst, ref, k, body, actor=c.ST4)
+    assert valid("record_evidence.request", cmd) and out.get("outcome") == "ok", out
+    assert valid("record_evidence.response", out), out
+    assert c.staff_evidence(inst, ref)[-1]["content"]["clinic_confirmed_by"] == c.ST4
+    pk = z.packet(inst, ref, k)                                   # the clarification packet
+    assert pk["obligation_type"] == "clarification" and valid("packet.response", pk), pk
+
+
+def test_d3c3_v1r2_r2b_null_reference_through_schema_and_gateway(install: Any) -> None:
+    """R2(b) WRK-02. A JSON-null reference is a declared value: schema-valid on the answer and
+    clarification variants and applied by the gateway, which records it as 'unavailable'; a
+    string reference is recorded verbatim. Empty, over-long and non-string references are
+    schema-invalid (deliberately stricter than the gateway's COALESCE; documented)."""
+    inst, ref, _p, _rev = s1.setup(install)
+    s1.pass_(inst, ref)
+    k_n = s1.obligation_key(inst, ref, "N")
+    answer = s1.answer("participating", provider=s1.PROVIDER)
+    clar = {"kind": "clarification_answer", "dim": "site", "value": "SITE1",
+            "channel": "patient_provided", "observed_at": s1.at(-1)}
+    for body, recorded in (({**answer, "reference": None}, "unavailable"),
+                           ({**answer, "reference": "REF-123"}, "REF-123"),
+                           ({**clar, "reference": None}, "unavailable"),
+                           (answer, "unavailable")):
+        cmd, out = apply_capture(inst, ref, k_n, body)
+        assert valid("record_evidence.request", cmd), body
+        assert out.get("outcome") == "ok", (body, out)
+        assert valid("record_evidence.response", out), out
+        assert c.staff_evidence(inst, ref)[-1]["content"]["origin"]["reference"] == recorded
+    for bad in ("", "R" * 129, 7, ["REF"]):
+        cmd = c.actor_cmd(c.ST1, appointment_ref=ref, obligation_key=k_n,
+                          action="record_evidence", token=c.staff_prepare(
+                              inst, ref, k_n, "record_evidence")["token"],
+                          body={**answer, "reference": bad}, idempotency_key="idem-r2b")
+        assert not valid("record_evidence.request", cmd), bad
+
+
+def test_d3c3_v1r2_r2d_waiting_success_and_conflict_recovery_validate(install: Any) -> None:
+    """R2(d). Captured from the real gateway: an accepted contact with awaiting_reply=true
+    returns state `waiting` (valid; `closed` for a record_evidence result is not), the waiting
+    packet validates, and a stale-token apply returns the CONFLICT recovery (changed token
+    fields, fresh packet and token, structured keys only) which validates as a refusal. Free
+    text never appears in submitted_structured, and the schema rejects it there."""
+    inst, ref, _p, _rev = s1.setup(install)
+    s1.pass_(inst, ref)
+    k_n = s1.obligation_key(inst, ref, "N")
+    stale = c.staff_prepare(inst, ref, k_n, "record_evidence")
+    assert valid("record_evidence.prepare", stale), why("record_evidence.prepare", stale)
+    waiting = s1.contact("payer_phone", awaiting=True, waiting_reason="payer",
+                         review_at=s1.at(3600))
+    cmd, out = apply_capture(inst, ref, k_n, waiting)
+    assert (out.get("outcome"), out.get("state"), out.get("covered")) == ("ok", "waiting", [])
+    assert valid("record_evidence.request", cmd) and valid("record_evidence.response", out)
+    assert not valid("record_evidence.response", {**out, "state": "closed"})
+    pk = z.packet(inst, ref, k_n)
+    assert pk["state"] == "waiting" and pk["waiting"]["reason"] == "payer" and pk["contacts"]
+    assert valid("packet.response", pk), pk
+    body = {**s1.answer("participating", provider=s1.PROVIDER), "reference": "QZX-REF-R2D",
+            "limitations": "QZX-LIM-R2D"}
+    _cmd, conflict = apply_capture(inst, ref, k_n, body, token=stale["token"])
+    assert conflict.get("outcome") == "CONFLICT", conflict
+    assert "QZX" not in json.dumps(conflict["submitted_structured"]), conflict
+    assert conflict["submitted_structured"]["action"] == "record_evidence"
+    assert valid("record_evidence.refusal", conflict), conflict
+    assert not valid("record_evidence.response", conflict)
+    for mutate in (lambda x: x["submitted_structured"].update(limitations="x"),
+                   lambda x: x["submitted_structured"].update(reference="x"),
+                   lambda x: x["submitted_structured"].update(reason="x"),
+                   lambda x: x["submitted_structured"].pop("action"),
+                   lambda x: x.pop("packet"), lambda x: x.pop("token"),
+                   lambda x: x.update(conflict_fields=[]),
+                   lambda x: x.update(conflict_fields=["not_a_token_field"]),
+                   lambda x: x.update(outcome="MALFORMED"),
+                   lambda x: x["packet"]["question"]["scope"].update(coverage_version=[]),
+                   lambda x: x.update(extra=1)):
+        bad = json.loads(json.dumps(conflict))
+        mutate(bad)
+        assert not valid("record_evidence.refusal", bad), bad
+
+
+def packet_mutations(pk: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """One-field mutations of a REAL packet: every key of every nested object deleted (each
+    is always emitted by the builder), an undeclared key added to every object, and Codex's
+    v1r1 counterexamples. `labels` is a free label map; `question.scope` has optional keys
+    with dependencies and is mutated separately."""
+    out: list[tuple[str, dict[str, Any]]] = []
+
+    def walk(node: Any, path: tuple[Any, ...]) -> None:
+        if isinstance(node, dict):
+            if path[-1:] not in (("labels",), ("scope",)):
+                for key in node:
+                    out.append((f"del {path + (key,)}", _mutated(pk, path, lambda n, k=key:
+                                                                    n.pop(k))))
+            if path[-1:] != ("labels",):
+                out.append((f"add {path}", _mutated(pk, path, lambda n: n.update(zz_extra=1))))
+            for key, value in node.items():
+                walk(value, path + (key,))
+        elif isinstance(node, list):
+            for i, value in enumerate(node[:1]):
+                walk(value, path + (i,))
+
+    walk(pk, ())
+    scope = pk["question"]["scope"]
+    if "coverage_id" in scope:
+        out.append(("scope without coverage_version", _mutated(
+            pk, ("question", "scope"), lambda n: n.pop("coverage_version"))))
+        out.append(("scope coverage_version=[]", _mutated(
+            pk, ("question", "scope"), lambda n: n.update(coverage_version=[]))))
+    out += [("codes [{code: [], confirmed: 'yes'}]", _mutated(
+                pk, ("service",), lambda n: n.update(codes=[{"code": [], "confirmed": "yes"}]))),
+            ("question {}", _mutated(pk, (), lambda n: n.update(question={}))),
+            ("service {}", _mutated(pk, (), lambda n: n.update(service={}))),
+            ("insurance {}", _mutated(pk, (), lambda n: n.update(insurance={})))]
+    return out
+
+
+def _mutated(pk: dict[str, Any], path: tuple[Any, ...], change: Any) -> dict[str, Any]:
+    copy = json.loads(json.dumps(pk))
+    node = copy
+    for step in path:
+        node = node[step]
+    change(node)
+    return copy
+
+
+def nulled(pk: dict[str, Any]) -> dict[str, Any]:
+    """The same packet with every builder-nullable value null (no matched service, no member,
+    no question key / finding, no review time): still valid - nullable is not optional."""
+    copy = json.loads(json.dumps(pk))
+    copy["service"] = {"service_id": None, "category": None, "confirmed": None, "codes": [],
+                       "service_date": None, "provider": None, "site": None}
+    copy["insurance"].update(payer_id=None, member_last4=None)
+    copy["question"].update(type=None, key=None, finding=None, adequacy=None, reason=None)
+    copy["residual_question"].update(type=None, key=None, label=None)
+    copy["waiting"]["review_at"] = None
+    copy.update(why_required=None, owner=None, due=None)
+    return copy
+
+
+def test_d3c3_v1r2_r2c_real_packet_branches_and_one_field_mutations(install: Any) -> None:
+    """R2(c). Real packets of the B (service scope + codes), N (provider/site scope) and
+    disposition branches validate as packet.response and inside the prepare response; the
+    all-nullable variant stays valid; every one-field mutation (each nested key deleted, an
+    undeclared key added anywhere, Codex's scope / code / empty-object counterexamples) is
+    rejected by BOTH packet.response and prepare."""
+    inst, ref, _p, _rev = s1.setup(install, services=[s1.S1_CODED], settle_b=False)
+    s1.pass_(inst, ref)
+    packets: dict[str, dict[str, Any]] = {}
+    for qtype in ("B", "N"):
+        key = s1.obligation_key(inst, ref, qtype)
+        prep = c.staff_prepare(inst, ref, key, "record_evidence")
+        assert valid("record_evidence.prepare", prep), why("record_evidence.prepare", prep)
+        packets[qtype] = z.packet(inst, ref, key)
+    assert packets["B"]["service"]["codes"] == [{"code": "99213", "confirmed": True}]
+    assert {"coverage_id", "coverage_version", "service_id"} <= set(
+        packets["B"]["question"]["scope"])
+    assert {"provider", "site"} <= set(packets["N"]["question"]["scope"])
+    ref2, k_disp, _km = s1.negative_m_fixture_on(inst)
+    prep = c.staff_prepare(inst, ref2, k_disp, "disposition")
+    assert valid("record_evidence.prepare", prep), why("record_evidence.prepare", prep)
+    packets["disposition"] = z.packet(inst, ref2, k_disp)
+    assert packets["disposition"]["obligation_type"] == "disposition"
+    counted = 0
+    for name, pk in packets.items():
+        assert valid("packet.response", pk), (name, why("packet.response", pk))
+        assert valid("packet.response", nulled(pk)), (name, why("packet.response", nulled(pk)))
+        base_prep = {"schema_version": 1, "outcome": "ok", "action": "record_evidence",
+                     "token": prep["token"]}
+        assert valid("record_evidence.prepare", {     # the positive control of the sweep
+            **base_prep, "packet": {k: v for k, v in pk.items() if k != "outcome"}}), name
+        for label, bad in packet_mutations(pk):
+            assert not valid("packet.response", bad), (name, label)
+            counted += 1
+            if label == "del ('outcome',)":           # the response wrapper, not the packet
+                continue
+            body = {k: v for k, v in bad.items() if k != "outcome"}
+            assert not valid("record_evidence.prepare", {**base_prep, "packet": body}), (
+                name, label)
+    print(f"R2c packet mutations rejected (packet.response; prepare also): {counted}")
+    assert counted > 150, counted
 
 
 # --- F2 ------------------------------------------------------------------------------------------

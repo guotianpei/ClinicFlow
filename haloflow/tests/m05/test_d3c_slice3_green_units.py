@@ -11,6 +11,12 @@ clarification_answer), a channel for every kind, the gateway's enums and bounds,
 disposition body whose `remaining` maps question keys to WRK-07 treatments, and a closed t218
 packet. Codex's seven reproduced counterexamples (`codex_d3c3-green-v1-probe.py`) are pinned
 invalid; the W16 clarification body is pinned valid.
+
+v1r2 R2 (Codex v1r1 review): the schema side of the schema-to-gateway matrix - the clinical-
+confirmation condition on every dim x channel x confirmation case, the nullable (not unbounded)
+reference, the waiting / closed / covered response branches, the CONFLICT recovery without free
+text, the CONFLICT echo keys pinned to t196 `_STRUCTURED_KEYS`, and Codex's packet holes closed
+in packet.response, prepare and the CONFLICT packet.
 """
 
 from __future__ import annotations
@@ -276,3 +282,112 @@ def test_d3c3_v1r1_f4_vocabularies_equal_the_gateway_constants() -> None:
     for b in POSITIVE_BODIES:
         assert set(b) <= set(av_emr().SCHEMAS["record_evidence.request"]["$defs"][b["kind"]]
                              ["properties"])
+
+
+# --- v1r2 R2: the schema side of the schema-to-gateway matrix (the gateway side is in
+# test_d3c_slice3_green_postgres.py, against the real t196 / t218 responses) ---------------------
+
+CONFIRM_CASES = [(dim, channel, confirmed)
+                 for dim in ("category", "procedure_code", "site", "provider")
+                 for channel in ("patient_provided", "payer_phone", "other", "emr_record")
+                 for confirmed in ("absent", False, True)]
+
+
+def clar(dim: str, channel: str, confirmed: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"kind": "clarification_answer", "dim": dim, "value": "V1",
+                            "channel": channel, "observed_at": "2026-12-05T11:59:00.000000Z"}
+    if channel == "other":
+        body["limitations"] = "rep said so"
+    if confirmed != "absent":
+        body["clinic_confirmed"] = confirmed
+    return body
+
+
+@pytest.mark.parametrize(("dim", "channel", "confirmed"), CONFIRM_CASES)
+def test_d3c3_v1r2_r2a_clinical_confirmation_condition(dim: str, channel: str,
+                                                       confirmed: Any) -> None:
+    """t196: dim category/procedure_code from any channel but emr_record needs
+    clinic_confirmed true in the body; site/provider and EMR-sourced values do not."""
+    needs = dim in ("category", "procedure_code") and channel != "emr_record"
+    assert ok("record_evidence.request")(staff_cmd("record_evidence", clar(
+        dim, channel, confirmed))) is (not needs or confirmed is True)
+
+
+@pytest.mark.parametrize("kind", ["answer", "clarification_answer"])
+def test_d3c3_v1r2_r2b_reference_is_nullable_not_unbounded(kind: str) -> None:
+    body = (POSITIVE_BODIES[0] if kind == "answer" else clar("site", "patient_provided",
+                                                             "absent"))
+    assert body["kind"] == kind
+    req = ok("record_evidence.request")
+    for good in (None, "R", "R" * 128):
+        assert req(staff_cmd("record_evidence", {**body, "reference": good})), good
+    for bad in ("", "R" * 129, 7, ["R"], {"r": 1}):
+        assert not req(staff_cmd("record_evidence", {**body, "reference": bad})), bad
+
+
+def test_d3c3_v1r2_r2d_response_branches() -> None:
+    m = av_emr()
+    rec, disp = ok("record_evidence.response"), ok("disposition.response")
+    refusal = ok("record_evidence.refusal")
+    (opened, waiting) = m.EXAMPLES["record_evidence.response"]
+    assert (opened["state"], waiting["state"]) == ("open", "waiting")
+    assert rec(opened) and rec(waiting)
+    assert not rec({**opened, "state": "closed"})                     # never closes
+    assert not rec({**opened, "covered": [{"obligation_key": "0" * 64, "occurrence": 1}]})
+    (closed,) = m.EXAMPLES["disposition.response"]
+    assert disp(closed) and not disp({**closed, "state": "open"})
+    assert not disp({**closed, "covered": []})                       # covers its target
+    plain, conflict = m.EXAMPLES["record_evidence.refusal"]
+    assert refusal(plain) and refusal(conflict)
+    assert not refusal({**plain, "outcome": "CONFLICT"})             # CONFLICT has a packet
+    for key in ("reason", "limitations", "reference", "conditions", "note"):
+        bad = copy.deepcopy(conflict)
+        bad["submitted_structured"][key] = "free text"
+        assert not refusal(bad), key
+    assert ok("disposition.refusal")({**conflict, "submitted_structured": {
+        "action": "disposition", "type": "reschedule", "remaining": {}}})
+
+
+def test_d3c3_v1r2_r2_structured_keys_equal_the_gateway() -> None:
+    from haloflow.m05 import av_staff_units as u
+
+    assert av_emr().STRUCTURED_KEYS == u._STRUCTURED_KEYS  # noqa: SLF001
+    assert set(av_emr().STRUCTURED_KEYS).isdisjoint({"reason", "limitations", "reference",
+                                                     "conditions"})
+    recovery = av_emr().SCHEMAS["record_evidence.refusal"]["oneOf"][1]
+    token = recovery["properties"]["token"]
+    assert set(recovery["properties"]["conflict_fields"]["items"]["enum"]) \
+        == set(token["required"]) == set(token["properties"])
+
+
+PROBE_HOLES: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+    ("scope coverage_version=[]",
+     lambda p: p["question"]["scope"].update(coverage_version=[])),
+    ("scope undeclared key", lambda p: p["question"]["scope"].update(zz=1)),
+    ("codes [{code: [], confirmed: 'yes'}]",
+     lambda p: p["service"].update(codes=[{"code": [], "confirmed": "yes"}])),
+    ("code undeclared key", lambda p: p["service"]["codes"][0].update(zz=1)),
+    ("question {}", lambda p: p.update(question={})),
+    ("service {}", lambda p: p.update(service={})),
+    ("insurance {}", lambda p: p.update(insurance={})),
+    ("insurance without member_last4", lambda p: p["insurance"].pop("member_last4")),
+    ("waiting reason unknown", lambda p: p["waiting"].update(reason="later")),
+    ("channel without approved_destination", lambda p: p["channel"].pop("approved_destination")),
+]
+
+
+@pytest.mark.parametrize(("label", "mutate"), PROBE_HOLES, ids=[h[0] for h in PROBE_HOLES])
+def test_d3c3_v1r2_r2c_codex_packet_holes_closed(label: str, mutate: Any) -> None:
+    """Codex v1r1 R2(c): the packet counterexamples are invalid in packet.response, in prepare,
+    and inside the CONFLICT recovery; the unmutated example is the positive control."""
+    m = av_emr()
+    resp = copy.deepcopy(m.EXAMPLES["packet.response"][0])
+    prep = copy.deepcopy(m.EXAMPLES["record_evidence.prepare"][0])
+    conflict = copy.deepcopy(m.EXAMPLES["record_evidence.refusal"][1])
+    assert ok("packet.response")(resp) and ok("record_evidence.prepare")(prep)
+    assert ok("record_evidence.refusal")(conflict)
+    for payload, packet, name in ((resp, resp, "packet.response"),
+                                  (prep, prep["packet"], "record_evidence.prepare"),
+                                  (conflict, conflict["packet"], "record_evidence.refusal")):
+        mutate(packet)
+        assert not ok(name)(payload), (label, name)
