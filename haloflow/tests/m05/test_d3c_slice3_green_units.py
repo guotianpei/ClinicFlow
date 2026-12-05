@@ -383,11 +383,13 @@ def test_d3c3_v1r2_r2c_codex_packet_holes_closed(label: str, mutate: Any) -> Non
     m = av_emr()
     resp = copy.deepcopy(m.EXAMPLES["packet.response"][0])
     prep = copy.deepcopy(m.EXAMPLES["record_evidence.prepare"][0])
-    conflict = copy.deepcopy(m.EXAMPLES["record_evidence.refusal"][1])
     assert ok("packet.response")(resp) and ok("record_evidence.prepare")(prep)
-    assert ok("record_evidence.refusal")(conflict)
     for payload, packet, name in ((resp, resp, "packet.response"),
-                                  (prep, prep["packet"], "record_evidence.prepare"),
-                                  (conflict, conflict["packet"], "record_evidence.refusal")):
+                                  (prep, prep["packet"], "record_evidence.prepare")):
         mutate(packet)
         assert not ok(name)(payload), (label, name)
+    # the same hole inside the CONFLICT recovery's fresh packet (a v1r2 example)
+    conflict = copy.deepcopy(m.EXAMPLES["record_evidence.refusal"][1])
+    assert ok("record_evidence.refusal")(conflict)
+    mutate(conflict["packet"])
+    assert not ok("record_evidence.refusal")(conflict), label
