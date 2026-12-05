@@ -39,6 +39,14 @@ R2  - the DATA-05 schema-to-gateway matrix against REAL t196 / t218 responses: (
       applied and recorded 'unavailable'; (c) real B / N / disposition / clarification /
       waiting packets validate and every one-field mutation is rejected; (d) the waiting
       success and the CONFLICT recovery validate, free text never echoes.
+
+GREEN v1r3 (Codex v1r2 review `codex_d3c3-green-v1r2-review.md`, R1 enrollment freshness):
+the first-put pending coverage must never replace coverage installed while the appointment
+import waited. (a) importer-only: T1's enrolment + insurance commit while T2 waits on the
+source-identity insert (wait captured before T1 commits); (b) ordinary directory: a directory
+enrolment with present coverage commits while the import waits inside m05_directory_v4. On
+2642db0 both sent pending over present; corrected, (a) re-reads existence after the importer
+waits and (b) is caught by E1 under its row lock and redone without coverage.
 """
 
 from __future__ import annotations
@@ -367,6 +375,127 @@ def test_d3c3_v1r2_r1_appointment_import_and_directory_put_follow_one_lock_order
     assert sorted((r["source_version"], r["outcome"])
                   for r in z.ledger(inst, "appointment", "APT-R1")) == [(1, "applied"),
                                                                        (2, "applied")]
+
+
+# --- v1r3 R1 freshness: the first-put enrolment decision vs concurrent enrolment ----------------
+
+
+def ready_for_import(install: Any) -> Any:
+    """`t3.arrange_imported`'s tenant preparation WITHOUT importing the appointment under test
+    (it must still be absent when the race starts)."""
+    inst = d.ready(install)
+    d.set_policy(inst, c.policy_bundle(("M",)))
+    assert d.outcome(t3.routing_m_only(inst)) == "applied"
+    c.seed_staff(inst)
+    return inst
+
+
+def ungranted(inst: Any, waiter: sa.Waiter) -> set[str]:
+    """The lock types the blocked waiter is queued for (a unique-index wait on an uncommitted
+    conflicting row is a 'transactionid' wait on the inserting transaction)."""
+    return {str(r[0]) for r in d.q(
+        inst, "SELECT l.locktype FROM pg_stat_activity AS a JOIN pg_locks AS l ON l.pid = a.pid"
+        " WHERE a.application_name = %s AND NOT l.granted", (waiter.name,))}
+
+
+def test_d3c3_v1r3_r1_importer_enrolment_committed_during_identity_wait_is_seen(
+        install: Any) -> None:
+    """Codex v1r2 review R1, the exact T1/T2 sequence. T1 imports appointment A v1 (fresh
+    enrolment, pending coverage v1) and keeps its transaction open. T2 imports A v2: A is not
+    yet visible (its ownership read is false) and it queues on the source-identity insert T1
+    holds - captured BEFORE T1 commits. In the same open T1 transaction A's insurance is
+    imported (present coverage v2, importer binding v2); T1 commits. On 2642db0 T2 kept the
+    pre-wait 'absent' result and sent coverage {state: pending}: E1 coverage v3 pending, the
+    binding still named v2, evidence then refused coverage_replaced. Corrected, T2 re-reads
+    existence after the importer waits and omits coverage (W1d)."""
+    inst = ready_for_import(install)
+    aid, patient = "APT-RACE", sa.new_id()
+    start = z.now_z(3 * 86400)
+    v1 = z.env("appointment", z.appointment_fields(aid, patient, start), appointment_id=aid,
+               source_id=aid, version=1)
+    v2 = z.env("appointment", z.appointment_fields(aid, patient, z.now_z(4 * 86400)),
+               appointment_id=aid, source_id=aid, version=2)
+    ins = z.env("insurance", z.insurance_fields(f"COV-{aid}"), appointment_id=aid,
+                source_id=f"COV-{aid}")
+    with sa.runtime_conn(inst) as t1, t1.transaction():
+        got = z.imp_in(t1, inst, v1)
+        assert (got["outcome"], got["detail"]["coverage_sent"]) == ("applied", True), got
+        t2 = sa.Waiter(inst, z.IMPORT_FN, import_cmd(v2)).start_and_block()
+        # the identity wait, before T1 commits: T2 is queued on T1's transaction and
+        # nothing of A is committed yet
+        assert ungranted(inst, t2) == {"transactionid"}, ungranted(inst, t2)
+        assert z.identity(inst, "appointment", aid) == []
+        assert d.q(inst, "SELECT count(*) FROM {s}.m05_el_appointments WHERE"
+                         " appointment_ref = {s}.av_emr_ref(%s, %s)",
+                   (inst.tenant_id, aid))[0][0] == 0
+        got = z.imp_in(t1, inst, ins)
+        assert got["outcome"] == "applied", got
+    out = settle(t2)
+    ref = z.appointment_ref_for(inst, aid)
+    seen = (out, z.el_coverage(inst, ref), z.intake(inst, aid))
+    assert out.get("outcome") == "applied", seen
+    assert out["detail"]["coverage_sent"] is False, seen
+    # final E1 coverage: still the insurance's present version 2 (no pending v3)
+    assert z.el_appointment(inst, ref)["coverage_state"] == "present", seen
+    assert z.el_appointment(inst, ref)["coverage_version"] == 2, seen
+    assert [(r["coverage_version"], r["state"]) for r in z.el_coverage(inst, ref)] == [
+        (1, "pending"), (2, "present")], seen
+    # the importer insurance binding is unchanged and still matches E1
+    bound = z.intake(inst, aid)
+    assert bound is not None
+    assert (bound["coverage_version"], bound["coverage_id"]) == (2, f"COV-{aid}"), bound
+    # T2's own update applied (start moved), and both appointment versions are ledgered applied
+    assert d.q(inst, "SELECT start_at > %s::timestamptz FROM {s}.m05_el_appointments"
+                     " WHERE appointment_ref = %s", (start, ref))[0][0] is True
+    assert sorted((r["source_version"], r["outcome"])
+                  for r in z.ledger(inst, "appointment", aid)) == [(1, "applied"),
+                                                                  (2, "applied")]
+    # imported evidence on the bound coverage is usable
+    z.av_setup_on(inst, ref, services=[s1.S1_CODED])
+    s1.pass_(inst, ref)
+    ev = z.imp(inst, evidence(aid, "EV-1"))
+    assert ev["outcome"] == "applied", ev
+    ((cv, coverage_id, subject, _key),) = emr_rows(inst, ref)
+    assert (cv, coverage_id, subject) == (2, *bound_identity(inst, ref, 2))
+
+
+def test_d3c3_v1r3_r1_ordinary_enrolment_while_import_waits_in_the_directory(
+        install: Any) -> None:
+    """The ordinary-directory enrolment interleaving (Codex v1r2 review R1, 'address or bound
+    it with evidence'). An ordinary directory put enrols A with PRESENT coverage and holds its
+    transaction. The import of A v1 starts: A is invisible at every importer read (ownership
+    and the post-advisory re-read are both 'absent'), so it builds the first put with
+    pending coverage and queues INSIDE the directory, on the m05_appointments row. The
+    directory put commits. On 2642db0 the import's pending block then replaced the present
+    coverage (E1 v2 pending). Corrected, E1 - under its row lock, inside the directory's own
+    lock order - reports the row as existing (version != 1 after the put), the attempt rolls
+    back to its savepoint and is redone without coverage: E1 keeps present v1, one coverage
+    row, and the import applies with coverage_sent false."""
+    inst = ready_for_import(install)
+    aid, patient = "APT-DIR", sa.new_id()
+    ref = str(d.q(inst, "SELECT {s}.av_emr_ref(%s, %s)", (inst.tenant_id, aid))[0][0])
+    d_cmd = {"schema_version": 1, "op": "appointment_put",
+             **si.appointment3(ref, patient, z.now_z(3 * 86400), status="booked",
+                               department_tz=el.NY),
+             "attribution": sa.attribution(sa.W_DIRECTORY)}
+    d_cmd["coverage"] = el.present(el.PRIORITY[0], member_id="M000777")
+    v1 = z.env("appointment", z.appointment_fields(aid, patient, z.now_z(4 * 86400)),
+               appointment_id=aid, source_id=aid, version=1)
+    with sa.held(inst, "m05_directory_v4", d_cmd) as got:
+        assert got["outcome"] == "applied", got
+        w_imp = sa.Waiter(inst, z.IMPORT_FN, import_cmd(v1)).start_and_block()
+        assert ungranted(inst, w_imp) & {"transactionid", "tuple"}, ungranted(inst, w_imp)
+        assert z.ledger(inst, "appointment", aid) == []        # not past the directory yet
+    out = settle(w_imp)
+    seen = (out, z.el_coverage(inst, ref))
+    assert out.get("outcome") == "applied", seen
+    assert out["detail"]["coverage_sent"] is False, seen
+    assert z.el_appointment(inst, ref)["coverage_state"] == "present", seen
+    assert [(r["coverage_version"], r["state"], r["member_id"])
+            for r in z.el_coverage(inst, ref)] == [(1, "present", "M000777")], seen
+    assert z.intake(inst, aid) is not None and z.appointment_ref_for(inst, aid) == ref
+    assert [(r["source_version"], r["outcome"])
+            for r in z.ledger(inst, "appointment", aid)] == [(1, "applied")]
 
 
 # --- v1r2 R2: the DATA-05 schema-to-gateway matrix (the real gateway is the oracle) -------------
