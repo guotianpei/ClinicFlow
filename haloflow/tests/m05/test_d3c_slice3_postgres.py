@@ -97,6 +97,12 @@ def arrange(install: Any, *, types: tuple[str, ...] = ("M", "B"), routing: Any =
     return inst, ref, patient
 
 
+#: GREEN HARNESS CORRECTION (proposed, D3c-3 green v1) FISO_REASSESS: E2's settlement appends
+#: the M evidence and marks the assessment stale; nothing reassesses (`av_runner.reassess_one`
+#: is only the publisher), so the stored assessment keeps M's open SYSTEM obligation (CHECK_M)
+#: and the aligned v1r2 rule ("undetermined iff open system obligations") yields
+#: 'undetermined'. The F-ISO rows that assert follow_up 'no' therefore run the normal runner
+#: pass after `settle_e2` (E08d already does), so 'no' is attributable to documentation alone.
 def f_iso(install: Any) -> tuple[Any, str, str]:
     """F-ISO: M only — no other staff work can exist (follow_up 'no' is meaningful)."""
     return arrange(install, types=("M",), routing=routing_m_only)
@@ -271,16 +277,22 @@ def test_d3c3_i01_exact_first_import(install: Any) -> None:
     assert got["outcome"] == "applied" and got["detail"]["gateway"] == "unchanged", got
     assert z.el_appointment(inst, ref)["coverage_version"] == 2
     # (c)(d)(e) orders
-    assert z.gimp(inst, z.env("order", z.order_fields("ORD-1"), appointment_id=aid,
+    # GREEN HARNESS CORRECTION (proposed, D3c-3 green v1): the orders carry the category of the
+    # fixture policy's only template (`consult`, `av_units.DEFAULT_POLICY`); with the support
+    # default `office_visit` no template matches (`av_units.py` question expansion), D1 yields
+    # only the `policy` question and (g) can never see an M question.
+    cat = "consult"
+    assert z.gimp(inst, z.env("order", z.order_fields("ORD-1", category=cat), appointment_id=aid,
                              source_id="ORD-1"))["outcome"] == "applied"
     iv, svc = z.services(inst, ref)
     assert iv == 1 and [s["service_id"] for s in svc] == ["S1"]
     assert z.gimp(inst, z.env("order", z.order_fields("ORD-2", service_id="S2",
-                                                     procedure_code="71046"),
+                                                     procedure_code="71046", category=cat),
                              appointment_id=aid, source_id="ORD-2"))["outcome"] == "applied"
     iv, svc = z.services(inst, ref)
     assert iv == 2 and sorted(s["service_id"] for s in svc) == ["S1", "S2"]
-    got = z.gimp(inst, z.env("order", z.order_fields("ORD-1", procedure_code="99214"),
+    got = z.gimp(inst, z.env("order", z.order_fields("ORD-1", procedure_code="99214",
+                                                    category=cat),
                             appointment_id=aid, source_id="ORD-1", version=2))
     assert got["outcome"] == "applied", got
     iv, svc = z.services(inst, ref)
@@ -755,6 +767,7 @@ def test_d3c3_e03_crash_after_mark_sent_reconciles_to_one_entry(install: Any) ->
 
     inst, ref, _p = f_iso(install)
     ev = z.settle_e2(inst, ref, "booking")
+    c.runner_pass(inst, ref)        # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     eid = ev["event_id"]
     z.doc_pass(inst)
 
@@ -793,6 +806,7 @@ def test_d3c3_e04_lost_acknowledgement_reconciles_by_read_back(install: Any) -> 
     reconciliation_pending -> read match -> appended -> confirmed; one entry; one append."""
     inst, ref, _p = f_iso(install)
     ev = z.settle_e2(inst, ref, "booking")
+    c.runner_pass(inst, ref)        # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     eid = ev["event_id"]
     z.doc_pass(inst)
     counts = z.doc_pass(inst, chart_setup=lambda ch: ch.unknown_next(1))
@@ -840,6 +854,7 @@ def test_d3c3_e06_manual_action_two_terminal_outcomes(install: Any) -> None:
     manual with the entry present -> entry_confirmed -> confirmed; history keeps both."""
     inst, ref, _p = f_iso(install)
     ev = z.settle_e2(inst, ref, "booking")
+    c.runner_pass(inst, ref)        # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     item = to_needs_check(inst, ref, ev["event_id"])
     version = int(next(i["version"] for i in z.doc_items(inst, ref) if i["item_id"] == item))
     assert z.doc_manual(inst, item, version) == "manual_documentation"
@@ -1043,7 +1058,9 @@ def test_d3c3_e08d_configuration_exception_suppresses_primary(install: Any) -> N
     assert [(dd["doc_state"], dd["item_id"]) for dd in ind["documentation"]] == [("failed", item)]
     c.runner_pass(inst, ref)
     result = x.assessment(inst, ref, int(d.current(inst, ref)[0]))
-    assert result.get("exception") and result["primary"] is None
+    # GREEN HARNESS CORRECTION (proposed): D1 publishes the conflict as
+    # `configuration_exception` (assessment/evaluator.py result shape); no `exception` key exists
+    assert result.get("configuration_exception") and result["primary"] is None
     assert result["primary_state"] == "blocked" and result["actions"] == []
     ind = z.indicator(inst, ref)
     assert (ind["next_action"], ind.get("primary_state"), ind["follow_up"]) == (
@@ -1090,11 +1107,14 @@ def test_d3c3_e09_follow_up_from_live_states(install: Any) -> None:
         d.sync(inst, r)
         assert d.outcome(d.reassess(inst, r, s1.at(-5))) == "published"
     ev_b = z.settle_e2(inst, ref_b, "booking")
+    c.runner_pass(inst, ref_b)      # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     z.doc_pass(inst)
     assert z.doc_pass(inst, chart_setup=lambda ch: ch.unknown_next(1))["reconciling"] == 1
     ev_c = z.settle_e2(inst, ref_c, "booking")
+    c.runner_pass(inst, ref_c)      # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     to_needs_check(inst, ref_c, ev_c["event_id"])
     ev_a = z.settle_e2(inst, ref_a, "booking")
+    c.runner_pass(inst, ref_a)      # GREEN HARNESS CORRECTION (proposed): see FISO_REASSESS
     assert doc_row(inst, ref_a, ev_a["event_id"])["doc_state"] == "queued"
     assert doc_row(inst, ref_b, ev_b["event_id"])["doc_state"] == "reconciliation_pending"
     assert doc_row(inst, ref_c, ev_c["event_id"])["doc_state"] == "failed"
@@ -1218,6 +1238,12 @@ def test_d3c3_e11_trace_paths_bound_by_exact_identities(install: Any) -> None:
     v2 = z.settle_e2(inst, ref, "dayof")
     assert v1["verification_id"] != v2["verification_id"] != v0["verification_id"]
     assert v1["coverage_version"] == v2["coverage_version"] == cv
+    # GREEN HARNESS CORRECTION (proposed): the AV context and assessment are brought onto cv
+    # (the normal sync + runner pass) BEFORE the B obligation is captured; otherwise k_b is the
+    # cv2 obligation, which ceases when the context moves to cv (obligation keys carry the
+    # coverage version), and cv evidence must not answer a cv2 question (witness ruling 1).
+    d.sync(inst, ref)
+    c.runner_pass(inst, ref)
     # P-ev: the traced B evidence answers the OPEN B question; the captured B obligation then
     # resolves av_completed at the next publication (the transition bound to that question)
     k_b = s1.obligation_key(inst, ref, "B")
@@ -1676,9 +1702,21 @@ def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None
     assert x.installed_target(inst) == z.D3C3_TARGET
     (n,) = d.q(inst, "SELECT count(*) FROM {s}.m05_av_emr_declarations")[0]
     assert int(n) == 1
+    # GREEN HARNESS CORRECTION (proposed): t217 is the runtime GATEWAY - `imp` itself calls it
+    # as haloflow_runtime (`sa.call`), and the test login INHERITS haloflow_runtime, so "runtime
+    # cannot call t217" contradicts every import row. The direct paths that must be closed to
+    # runtime are the t216 owner helpers and tables (and t218, below); runtime's only t217
+    # privilege is EXECUTE on the gateway itself.
+    assert d.q(inst, "SELECT has_function_privilege('haloflow_runtime', %s, 'EXECUTE'),"
+               " has_function_privilege('haloflow_runtime', %s, 'EXECUTE'),"
+               " has_table_privilege('haloflow_runtime', %s, 'SELECT')",
+               (f"{inst.schema}.{z.IMPORT_FN}(jsonb)", f"{inst.schema}.av_emr_validate(jsonb)",
+                f"{inst.schema}.m05_av_emr_imports")) == [(True, False, False)]
     with psycopg.connect(inst.ids.logins[sa.RUNTIME], autocommit=True) as conn:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            conn.execute(f"SELECT {inst.schema}.{z.IMPORT_FN}('{{}}'::jsonb)")
+            conn.execute(f"SELECT {inst.schema}.av_emr_validate('{{}}'::jsonb)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute(f"SELECT count(*) FROM {inst.schema}.m05_av_emr_imports")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(f"SELECT * FROM {inst.schema}.{z.DOC_FN}(gen_random_uuid())")
     d.set_policy(inst, c.policy_bundle(("M",)))
