@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -121,8 +122,10 @@ def arrange_imported(install: Any, aid: str, *, types: tuple[str, ...] = ("M", "
     d.set_policy(inst, policy or c.policy_bundle(types))
     assert d.outcome((routing or s1.routing_no_benefit)(inst)) == "applied"
     c.seed_staff(inst)
+    inst.import_responses = {}  # type: ignore[attr-defined]
     ref, patient = z.import_appointment(inst, aid, days=days, insurance=insurance,
-                                        trace_id=trace_id)
+                                        trace_id=trace_id,
+                                        responses=inst.import_responses)  # type: ignore[attr-defined]
     z.av_setup_on(inst, ref, services=[s1.S1_CODED])
     s1.pass_(inst, ref)
     inst.payer = b3.SimPayer3()  # type: ignore[attr-defined]
@@ -476,21 +479,30 @@ def test_d3c3_i03_typed_evidence_conditions(install: Any) -> None:
     rev0 = d.current(inst, ref)
     for n, status in enumerate(("absent", "inaccessible", "pending", "failed"), start=1):
         got = z.imp(inst, z.env("eligibility_evidence",
-                                z.evidence_fields(f"EV-{n}", status=status, finding=None),
+                                z.evidence_fields(f"EV-{n}",
+                                                  coverage_id=f"COV-{aid}", status=status,
+                                                  finding=None),
                                 appointment_id=aid, source_id=f"EV-{n}"))
         assert got["outcome"] == f"evidence_{status}", got
     assert z.emr_evidence(inst, ref) == []
     assert not z.stale(inst, ref)
     assert d.current(inst, ref) == rev0
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-5", finding=None),
+    got = z.imp(inst, z.env("eligibility_evidence",
+                            z.evidence_fields("EV-5", coverage_id=f"COV-{aid}", finding=None),
                             appointment_id=aid, source_id="EV-5"))
     assert (got["outcome"], got["detail"]) == ("MALFORMED", {"path": "/fields/result/finding"})
     got = z.imp(inst, z.env("eligibility_evidence",
-                            z.evidence_fields("EV-6", status="pending", finding="active"),
+                            z.evidence_fields("EV-6", coverage_id=f"COV-{aid}", status="pending",
+                                              finding="active"),
                             appointment_id=aid, source_id="EV-6"))
     assert (got["outcome"], got["detail"]) == ("MALFORMED", {"path": "/fields/result/finding"})
-    c.runner_pass(inst, ref)
-    assert "answer_absent" in json.dumps(b3.obligations(inst, ref)) or True
+    for n in range(1, 5):                                          # after EACH typed non-answer
+        c.runner_pass(inst, ref)
+        result = x.assessment(inst, ref, int(d.current(inst, ref)[0]))
+        (m,) = [q for q in x.qmap(result).values() if q["type"] == "M"]
+        assert (m["adequacy"], m["finding"], m["reason"], m["accepted"]) == (
+            "missing", "unknown", "answer_absent", []), (n, m)     # PR-6: still unanswered
+    assert z.emr_evidence(inst, ref) == []
     ind = z.indicator(inst, ref)
     assert ind["documentation"] == [] and ind["requires_staff"] == []
 
@@ -501,12 +513,13 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
     superseded_on_arrival; watermark = 2."""
     inst, ref, _p = arrange_imported(install, "APT-I04", types=("M",), routing=routing_m_only)
     aid = "APT-I04"
-    v1 = z.env("eligibility_evidence", z.evidence_fields("EV-1"), appointment_id=aid,
-               source_id="EV-1", observed_at=z.now_z(-100))
+    v1 = z.env("eligibility_evidence", z.evidence_fields("EV-1", coverage_id=f"COV-{aid}"),
+               appointment_id=aid, source_id="EV-1", observed_at=z.now_z(-100))
     assert z.imp(inst, v1)["outcome"] == "applied"
     got = z.imp(inst, v1)
     assert got["outcome"] == "replayed", got
-    v2 = z.env("eligibility_evidence", z.evidence_fields("EV-1", finding="inactive"),
+    v2 = z.env("eligibility_evidence", z.evidence_fields("EV-1", finding="inactive",
+                                                         coverage_id=f"COV-{aid}"),
                appointment_id=aid, source_id="EV-1", version=2, observed_at=z.now_z(-50))
     assert z.imp(inst, v2)["outcome"] == "applied"
     rows = z.emr_evidence(inst, ref)
@@ -516,10 +529,11 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
     got = z.imp(inst, v1_again)
     assert got["outcome"] == "replayed", got
     assert len(z.emr_evidence(inst, ref)) == 2
-    v9b = z.env("eligibility_evidence", z.evidence_fields("EV-9"), appointment_id=aid,
-                source_id="EV-9", version=2)
+    v9b = z.env("eligibility_evidence", z.evidence_fields("EV-9", coverage_id=f"COV-{aid}"),
+                appointment_id=aid, source_id="EV-9", version=2)
     assert z.imp(inst, v9b)["outcome"] == "applied"
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-9", finding="inactive"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-9", finding="inactive",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-9", version=1))
     assert got["outcome"] == "superseded_on_arrival", got
     assert len(z.emr_evidence(inst, ref)) == 3
@@ -532,10 +546,12 @@ def test_d3c3_i05_version_conflict(install: Any) -> None:
     byte-identical."""
     inst, ref, _p = arrange_imported(install, "APT-I05", types=("M",), routing=routing_m_only)
     aid = "APT-I05"
-    assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
+    assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1",
+                                                                       coverage_id=f"COV-{aid}"),
                              appointment_id=aid, source_id="EV-1"))["outcome"] == "applied"
     before = (z.ledger(inst), z.emr_evidence(inst, ref))
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1", finding="inactive"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1", finding="inactive",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-1"))
     assert (got["outcome"], got.get("detail", {})) == ("VERSION_CONFLICT", {}), got
     assert z.alerts(inst, ref, "emr_version_conflict") == 1
@@ -555,14 +571,14 @@ def test_d3c3_i06_ownership_binding_and_uniform_refusals(install: Any, install_b
     d.set_policy(inst_b, c.policy_bundle(("M",)))
     assert d.outcome(routing_m_only(inst_b)) == "applied"
     ref_b, _pb = z.import_appointment(inst_b, "APT-B1")            # B's own appointment
-    ev1 = z.env("eligibility_evidence", z.evidence_fields("EV-1"), appointment_id=aid,
-                source_id="EV-1")
+    ev1 = z.env("eligibility_evidence", z.evidence_fields("EV-1", coverage_id=f"COV-{aid}"),
+                appointment_id=aid, source_id="EV-1")
     assert z.imp(inst, ev1)["outcome"] == "applied"
     snap_a = (z.ledger(inst), z.attempts(inst), z.identity(inst, "eligibility_evidence", "EV-2"))
     # (a) from tenant B: A's external id is unknown to B; (e) nonexistent under B
-    foreign = z.env("eligibility_evidence", z.evidence_fields("EV-2"), appointment_id=aid,
-                    source_id="EV-2")
-    nonexist = z.env("eligibility_evidence", z.evidence_fields("EV-2"),
+    foreign = z.env("eligibility_evidence", z.evidence_fields("EV-2", coverage_id=f"COV-{aid}"),
+                    appointment_id=aid, source_id="EV-2")
+    nonexist = z.env("eligibility_evidence", z.evidence_fields("EV-2", coverage_id=f"COV-{aid}"),
                      appointment_id="APT-NOPE", source_id="EV-2")
     got_a, got_e = z.imp(inst_b, foreign), z.imp(inst_b, nonexist)
     assert got_a == got_e and got_a["outcome"] == "DEPENDENCY_MISSING", (got_a, got_e)
@@ -581,7 +597,8 @@ def test_d3c3_i06_ownership_binding_and_uniform_refusals(install: Any, install_b
     assert z.el_appointment(inst_b, ref_b)["coverage_version"] == 2   # B's own rows unchanged
     # (b) same tenant, identity reused at another imported appointment
     z.import_appointment(inst, "APT-I06b")
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id="APT-I06b", source_id="EV-1", version=2))
     assert got["outcome"] == "IDENTITY_REBOUND", got
     # (c) coverage mismatch
@@ -594,16 +611,18 @@ def test_d3c3_i06_ownership_binding_and_uniform_refusals(install: Any, install_b
                 (ref,))[0][0]
     el.put(inst, ref, p, start, coverage=el.present(member_id="M000555"))
     assert z.el_appointment(inst, ref)["coverage_version"] == 3
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-4"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-4",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-4"))
     assert (got["outcome"], got["detail"]) == ("COVERAGE_UNKNOWN",
                                                {"reason": "coverage_replaced"}), got
-    got = z.imp(inst, z.env("insurance", z.insurance_fields("COV-1", member_id="M000555"),
-                            appointment_id=aid, source_id="COV-1", version=2))
+    got = z.imp(inst, z.env("insurance", z.insurance_fields(f"COV-{aid}", member_id="M000555"),
+                            appointment_id=aid, source_id=f"COV-{aid}", version=2))
     assert got["outcome"] == "applied", got
     assert z.intake(inst, aid)["coverage_version"] == \
         z.el_appointment(inst, ref)["coverage_version"]
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-4"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-4",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-4", trace_id="trace-f"))
     assert got["outcome"] == "applied", got
 
@@ -618,7 +637,8 @@ def test_d3c3_i07_own_note_by_provenance_only(install: Any) -> None:
     to_confirmed(inst, ref, ev["event_id"])
     before = (z.doc(inst, ref), z.emr_evidence(inst, ref), z.intake(inst, aid),
               z.doc_ops_digest(inst, ref), c.publisher_calls())
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("NOTE-1"),
+    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("NOTE-1",
+                                                                      coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id=f"note:{ev['event_id']}",
                             author="haloflow", marker=z.MARKER))
     assert got["outcome"] == "applied" and got["detail"] == {"own_note": True}, got
@@ -626,7 +646,8 @@ def test_d3c3_i07_own_note_by_provenance_only(install: Any) -> None:
             z.doc_ops_digest(inst, ref), c.publisher_calls()) == before
     assert not z.stale(inst, ref)
     got = z.imp(inst, z.env("eligibility_evidence",
-                            z.evidence_fields("EV-7", source_note=z.MARKER),
+                            z.evidence_fields("EV-7", source_note=z.MARKER,
+                                              coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-7", author="emr"))
     assert got["outcome"] == "applied" and got.get("detail", {}).get("own_note") is not True
     assert len(z.emr_evidence(inst, ref)) == 1
@@ -652,8 +673,8 @@ def test_d3c3_e01_confirmed_documentation(install: Any) -> None:
     assert row["doc_state"] == "confirmed" and len(z.chart_entries(inst, ref)) == 1
     ind = z.indicator(inst, ref)
     assert ind["documentation"] == []
-    k_m = b3.key_of(inst, ref, "M")
-    hist = z.packet(inst, ref, k_m)["documentation_history"]
+    k_b = s1.obligation_key(inst, ref, "B")                          # PR-2: an obligation key
+    hist = z.packet(inst, ref, k_b)["documentation_history"]
     assert [(h["event_id"], h["doc_state"]) for h in hist] == [(ev["event_id"], "confirmed")]
     c.runner_pass(inst, ref)
     docs = [o for o in b3.obligations(inst, ref) if o["type"] == "documentation"]
@@ -703,7 +724,7 @@ def test_d3c3_e03_crash_after_mark_sent_reconciles_to_one_entry(install: Any) ->
     assert z.doc_pass(inst, hooks={"after_mark_sent": crash}) == {"crashed": True}
     op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
     assert (op["state"], op["permit_sent"]) == ("claimed", True)
-    assert doc_row(inst, ref, eid)["doc_state"] == "reconciliation_pending"
+    assert doc_row(inst, ref, eid)["doc_state"] == "reconciliation_pending"   # fresh reader
     ind = z.indicator(inst, ref)
     assert [dd["doc_state"] for dd in ind["documentation"]] == ["reconciliation_pending"]
     assert ind["follow_up"] == "no"
@@ -723,8 +744,9 @@ def test_d3c3_e03_crash_after_mark_sent_reconciles_to_one_entry(install: Any) ->
     assert doc_row(inst, ref, eid)["doc_state"] == "confirmed"
     op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
     assert len(op["issued_permits"]) == 2 and len(z.chart_entries(inst, ref)) == 1
-    hist = z.packet(inst, ref, b3.key_of(inst, ref, "M"))["documentation_history"]
-    assert "delivered" not in {h["doc_state"] for h in hist}
+    # F-ISO has no staff occurrence, hence no packet (PR-2): the durable derivation is read
+    assert doc_row(inst, ref, eid)["doc_state"] == "confirmed"
+    assert "delivered" not in {r["doc_state"] for r in z.doc(inst, ref)}
 
 
 def test_d3c3_e04_lost_acknowledgement_reconciles_by_read_back(install: Any) -> None:
@@ -787,8 +809,8 @@ def test_d3c3_e06_manual_action_two_terminal_outcomes(install: Any) -> None:
     item2 = needs_check_with_entry(inst, ref, ev2["event_id"])
     assert z.doc_manual(inst, item2, item_version(inst, ref, item2)) == "entry_confirmed"
     assert doc_row(inst, ref, ev2["event_id"])["doc_state"] == "confirmed"
-    hist = z.packet(inst, ref, b3.key_of(inst, ref, "M"))["documentation_history"]
-    assert sorted((h["doc_state"], h["outcome_code"]) for h in hist) == [
+    rows = z.doc(inst, ref)                                          # PR-2: no packet on F-ISO
+    assert sorted((r["doc_state"], r["outcome_code"]) for r in rows) == [
         ("confirmed", "entry_confirmed"), ("staff_reported_manual_entry", "manual_documentation")]
     ind = z.indicator(inst, ref)
     assert ind["documentation"] == [] and ind["follow_up"] == "no"
@@ -1147,8 +1169,8 @@ def test_d3c3_e11_trace_paths_bound_by_exact_identities(install: Any) -> None:
     assert z.el_appointment(inst, ref)["coverage_version"] == 2
     v0 = z.settle_e2(inst, ref, "booking")                       # settled on cv2 (prior)
     assert v0["coverage_version"] == 2
-    got = z.imp(inst, z.env("insurance", z.insurance_fields("COV-1", member_id="M000321"),
-                            appointment_id=aid, source_id="COV-1", version=2, trace_id=tr))
+    got = z.imp(inst, z.env("insurance", z.insurance_fields(f"COV-{aid}", member_id="M000321"),
+                            appointment_id=aid, source_id=f"COV-{aid}", version=2, trace_id=tr))
     assert got["outcome"] == "applied"
     cv = int(got["detail"]["coverage_version"])
     assert cv == 3 == z.el_appointment(inst, ref)["coverage_version"]
@@ -1162,20 +1184,23 @@ def test_d3c3_e11_trace_paths_bound_by_exact_identities(install: Any) -> None:
     k_b = s1.obligation_key(inst, ref, "B")
     occ = s1.ws(inst, ref, k_b)["occurrence"]
     got = z.imp(inst, z.env("eligibility_evidence",
-                            z.evidence_fields("EV-1", question_type="B", finding="covered"),
+                            z.evidence_fields("EV-1", question_type="B", finding="covered",
+                                              coverage_id=f"COV-{aid}"),
                             appointment_id=aid, source_id="EV-1", trace_id=tr))
     assert got["outcome"] == "applied", got
     c.runner_pass(inst, ref)
     s1.pass_(inst, ref)
     assert s1.ws(inst, ref, k_b, occ)["state"] == "closed"
     k_n = s1.obligation_key(inst, ref, "N")
-    tok = c.staff_prepare(inst, ref, k_n, "claim")
+    tok = c.staff_prepare(inst, ref, k_n, "claim")["token"]                       # PR-1
     assert c.staff_apply(inst, ref, k_n, "claim", tok, {})["outcome"] == "ok"   # unrelated
     # P-doc: a D3c-2 document with the same trace, accepted for B (second lineage)
     x.set_adapter(inst, "stub-pattern", "1", enabled=True, position=1)
     x.set_adapter(inst, "stub-table", "1", enabled=True, position=2)
-    x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-E11", question_keys=[k_b],
-                                 trace_id=tr))
+    q_b = b3.key_of(inst, ref, "B", "S1")                            # PR-3: a QUESTION key
+    got_ing = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-E11", question_keys=[q_b],
+                                           trace_id=tr))
+    assert d.outcome(got_ing) in ("ok", "created") and got_ing.get("document_id"), got_ing
     x.run_extractor(inst)
     # E5 for both events of cv
     z.doc_pass(inst)
@@ -1233,7 +1258,8 @@ def test_d3c3_e12_gap_register_nothing_else_is_charted(install: Any) -> None:
         "remaining": remaining})
     assert got["outcome"] == "ok", got
     assert z.doc_ops(inst, ref2) == [] and len(z.doc_ops(inst, ref)) == 1
-    assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
+    assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1",
+                                                                       coverage_id=f"COV-{aid}"),
                              appointment_id=aid, source_id="EV-1"))["outcome"] == "applied"
     assert len(z.doc_ops(inst, ref)) == 1
     s1.pass_(inst, ref)
@@ -1263,7 +1289,7 @@ def test_d3c3_s02_real_payloads_validate_and_delivered_is_impossible(install: An
     inst, ref, _p = f_mix(install)
     ev = z.settle_e2(inst, ref, "booking")
     to_needs_check(inst, ref, ev["event_id"])
-    pk = z.packet(inst, ref, b3.key_of(inst, ref, "B"))
+    pk = z.packet(inst, ref, s1.obligation_key(inst, ref, "B"))        # PR-2
     schema = SCHEMAS["packet.response"]
     jsonschema.Draft202012Validator(schema).validate(pk)
     active = schema["$defs"]["doc_state_active"]["enum"]
@@ -1296,13 +1322,14 @@ def test_d3c3_s06_privacy_sweep_with_unique_inputs(install: Any, caplog: Any) ->
         trace_id="QZXTRACES06")
     aid = "APT-S06"
     returned["refusal"] = z.imp(inst, z.env(
-        "insurance", {**z.insurance_fields("COV-1", member_id="QZX-MEM-S06"),
+        "insurance", {**z.insurance_fields(f"COV-{aid}", member_id="QZX-MEM-S06"),
                       "qzx_key_s06": "QZX-KEYVAL-S06"},
-        appointment_id=aid, source_id="COV-1", version=2))
+        appointment_id=aid, source_id=f"COV-{aid}", version=2))
     assert returned["refusal"] == {"schema_version": 1, "outcome": "UNDECLARED_FIELD",
                                    "detail": {"path": z.UNDECLARED_PATH, "count": 1}}
     returned["evidence"] = z.imp(inst, z.env(
-        "eligibility_evidence", z.evidence_fields("EV-1", source_note="QZX-NOTE-S06"),
+        "eligibility_evidence", z.evidence_fields("EV-1", source_note="QZX-NOTE-S06",
+                                                  coverage_id=f"COV-{aid}"),
         appointment_id=aid, source_id="EV-1", trace_id="QZXTRACES06"))
     assert returned["evidence"]["outcome"] == "applied"
     c.runner_pass(inst, ref)
@@ -1324,70 +1351,91 @@ def test_d3c3_s06_privacy_sweep_with_unique_inputs(install: Any, caplog: Any) ->
     assert {t for t, n in hits.items() if n} == {"m05_av_emr_imports", "m05_av_emr_attempts"}
     hits = z.sentinel_hits(inst, "QZX-LIM-S06")
     assert {t for t, n in hits.items() if n} == {"m05_av_staff_text"}, hits
-    # logs and returned payloads
-    for needle in ("QZX-MEM-S06", "QZX-NOTE-S06", "qzx_key_s06", "QZX-KEYVAL-S06",
-                   "QZX-LIM-S06"):
+    # logs and returned payloads (incl. the captured appointment/insurance import responses)
+    returned.update(inst.import_responses)  # type: ignore[attr-defined]
+    for needle in ("QZX-MEM-S06", "QZX-NOTE-S06", "qzx_key_s06", "QZX-KEYVAL-S06"):
         assert z.text_hits(logs, needle) == [], needle
         assert z.text_hits(returned, needle) == [], (needle, z.text_hits(returned, needle))
+    # PR-4: the recorded contact's limitations text is AUTHORIZED in the staff packet's
+    # contacts[].limitations (positive control) and appears on no other surface
+    (contact,) = [ct for ct in returned["packet"].get("contacts", []) if ct.get("limitations")]
+    assert contact["limitations"] == "QZX-LIM-S06"
+    rest = {k: v for k, v in returned["packet"].items() if k != "contacts"}
+    others = {k: v for k, v in returned.items() if k != "packet"}
+    assert "QZX-LIM-S06" not in json.dumps(rest)
+    assert z.text_hits(others, "QZX-LIM-S06") == [] and z.text_hits(logs, "QZX-LIM-S06") == []
     # the authorized D3c-2 document read still returns text
     x.set_adapter(inst, "stub-pattern", "1", enabled=True, position=1)
-    doc_id = str(x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-S06",
-                                              question_keys=[k_b]))["document_id"])
+    got_ing = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-S06",
+                                           question_keys=[b3.key_of(inst, ref, "B", "S1")]))
+    assert got_ing.get("document_id"), got_ing                     # PR-3
+    doc_id = str(got_ing["document_id"])
     read = x.documents_read(inst, ref, document_id=doc_id)
     assert "covered benefit" in json.dumps(read)
 
 
 def test_d3c3_s03_s05_real_gateway_payloads_validate(install: Any) -> None:
-    """A (DATA-05). Real captured payloads — not implementation examples — validate against
-    the frozen schema sets: S03 the D3b bound payer request / result and a claim refusal; S04
-    record_evidence prepare/apply request, response and a MALFORMED refusal; S05 disposition
-    request, response and a refusal; the packet response (S02)."""
-    from haloflow.m05.av_emr import SCHEMAS
-
-    js = _jsonschema()
-
-    def ok(name: str, payload: Any) -> None:
-        js.Draft202012Validator(SCHEMAS[name]).validate(payload)
-
+    """A (DATA-05). Real captured payloads validate against the frozen schema sets: S03 the D3b
+    bound payer request / result and a claim refusal; S04 the ACTUAL record_evidence prepare
+    response, the ACTUAL apply command (token + idempotency_key, as the service sends it,
+    av_staff.py:55), its success response and a MALFORMED refusal; S05 the disposition
+    command/response and a refusal captured WHILE the occurrence is still open (PR-5: after
+    success, prepare raises NOT_OPEN); the packet response (S02). Every capture and staff
+    success is asserted BEFORE the schema module is imported, so on the baseline the staff
+    sequences are proven independently of the missing module (PR-1 tokens)."""
+    captured: dict[str, Any] = {}
     inst, ref, _p, _rev = s1.setup(install)                       # M run by the payer
     s1.pass_(inst, ref)
-    (attempt,) = d.q(inst, "SELECT attempt_id::text FROM {s}.m05_av_attempts WHERE"
-                     " appointment_ref = %s AND state = 'settled' ORDER BY created_at LIMIT 1",
-                     (ref,))[0:1]
-    request, _keys = b3.bound(inst, str(attempt[0]))
-    (res,) = d.q(inst, "SELECT result FROM {s}.m05_av_attempts WHERE attempt_id = %s",
-                 (attempt[0],))[0]
-    ok("inquiry.request", request)
-    ok("inquiry.response", res)
+    rows = d.q(inst, "SELECT attempt_id::text, result FROM {s}.m05_av_attempts WHERE"
+               " appointment_ref = %s AND state = 'settled' ORDER BY created_at LIMIT 1", (ref,))
+    assert rows, "no settled attempt"
+    attempt_id, captured["inquiry.response"] = str(rows[0][0]), rows[0][1]
+    captured["inquiry.request"], _keys = b3.bound(inst, attempt_id)
     stale = d.gw(inst, "m05_av_claim_v3", appointment_ref=ref,
-                 question_key=b3.key_of(inst, ref, "M"), context_revision=0, worker=d.W1)
-    ok("inquiry.refusal", stale)
+                 question_key=b3.key_of(inst, ref, "M"),
+                 context_revision=int(d.current(inst, ref)[1]) + 5, worker=d.W1)
+    assert stale["outcome"] == "not_found", stale                 # a non-current revision
+    captured["inquiry.refusal"] = stale
     k_n = s1.obligation_key(inst, ref, "N")
     body = s1.answer("participating", provider=s1.PROVIDER)
-    tok = c.staff_prepare(inst, ref, k_n, "record_evidence")
-    ok("record_evidence.request", {**c.actor_cmd(c.ST1, appointment_ref=ref, obligation_key=k_n,
-                                                 action="record_evidence", token=tok,
-                                                 body=body)})
-    resp = c.staff_apply(inst, ref, k_n, "record_evidence", tok, body)
-    ok("record_evidence.response", resp)
+    prep = c.staff_prepare(inst, ref, k_n, "record_evidence")
+    assert prep["outcome"] == "ok" and prep.get("token"), prep
+    captured["record_evidence.prepare"] = prep
+    idem = str(uuid.uuid4())
+    captured["record_evidence.request"] = c.actor_cmd(
+        c.ST1, appointment_ref=ref, obligation_key=k_n, action="record_evidence",
+        token=prep["token"], body=body, idempotency_key=idem)
+    resp = c.staff_apply(inst, ref, k_n, "record_evidence", prep["token"], body, c.ST1, idem)
+    assert resp["outcome"] == "ok", resp
+    captured["record_evidence.response"] = resp
     bad = s1.apply_(inst, ref, k_n, "record_evidence", s1.contact("other"))
-    assert bad["outcome"] == "MALFORMED"
-    ok("record_evidence.refusal", bad)
+    assert bad["outcome"] == "MALFORMED", bad
+    captured["record_evidence.refusal"] = bad
     ref2, k_disp, km = s1.negative_m_fixture_on(inst)
     remaining = {k: "accepted_unresolved" for ks in b3.keys_by_type(inst, ref2).values()
                  for k in ks}
+    bad = s1.apply_(inst, ref2, k_disp, "disposition",
+                    {"type": "not_a_type", "reason": "x", "remaining": remaining})
+    assert bad["outcome"] == "MALFORMED", bad                     # refusal while still open
+    captured["disposition.refusal"] = bad
     dbody = {"type": "proceed_clinic_risk", "reason": "patient will self-attest",
              "remaining": remaining}
-    tok = c.staff_prepare(inst, ref2, k_disp, "disposition")
-    ok("disposition.request", {**c.actor_cmd(c.ST1, appointment_ref=ref2, obligation_key=k_disp,
-                                             action="disposition", token=tok, body=dbody)})
-    resp = c.staff_apply(inst, ref2, k_disp, "disposition", tok, dbody)
-    ok("disposition.response", resp)
-    bad = s1.apply_(inst, ref2, k_disp, "disposition", {"type": "not_a_type", "reason": "x",
-                                                        "remaining": remaining})
-    assert bad["outcome"] in ("MALFORMED", "NOT_OPEN", "CONFLICT")
-    ok("disposition.refusal", bad)
-    ok("packet.response", z.packet(inst, ref, k_n))
+    prep = c.staff_prepare(inst, ref2, k_disp, "disposition")
+    idem2 = str(uuid.uuid4())
+    captured["disposition.request"] = c.actor_cmd(
+        c.ST1, appointment_ref=ref2, obligation_key=k_disp, action="disposition",
+        token=prep["token"], body=dbody, idempotency_key=idem2)
+    resp = c.staff_apply(inst, ref2, k_disp, "disposition", prep["token"], dbody, c.ST1, idem2)
+    assert resp["outcome"] == "ok", resp
+    captured["disposition.response"] = resp
+    assert c.code_of(lambda: c.staff_prepare(inst, ref2, k_disp, "disposition")) == "NOT_OPEN"
+    captured["packet.response"] = z.packet(inst, ref, k_n)
+    # --- the schema module (missing on the baseline) ---
+    from haloflow.m05.av_emr import SCHEMAS
+
+    js = _jsonschema()
+    for name, payload in captured.items():
+        js.Draft202012Validator(SCHEMAS[name]).validate(payload)
 
 
 # ==================================================================================================
@@ -1422,34 +1470,56 @@ def test_d3c3_g01_declaration_three_way_same_projection(install: Any) -> None:
     assert av_emr.DECLARATION["writes"] == "none"
 
 
-def test_d3c3_g02_durable_effects_with_e5_idle(install: Any) -> None:
-    """A/B. After every importer call of a full import sequence with E5 idle: sim_chart.entries,
-    m05_el_doc_ops, doc items and m05_av_work_state byte-identical (schema-wide); the
-    installed importer's write set ⊆ the five D3c-3 tables."""
-    inst = d.ready(install)
-    d.set_policy(inst, c.policy_bundle(("M", "B")))
-    assert d.outcome(s1.routing_no_benefit(inst)) == "applied"
-    c.seed_staff(inst)
-    z.ensure_sim_chart(inst)
-    aid, patient = "APT-G02", sa.new_id()
+def protected_rows(inst: Any, ref: str) -> tuple[Any, ...]:
+    """Full ordered rows (identities AND values) of the surfaces D3c-3 must never write."""
+    return (z.chart_entries(inst, ref), z.doc_ops(inst, ref), z.doc_items(inst, ref),
+            c.work_state(inst, ref),
+            d.q(inst, "SELECT item_id::text, state, outcome_code, version FROM"
+                " {s}.m05_followup_items ORDER BY item_id"))
 
-    def snapshot() -> tuple[Any, ...]:
-        return (d.q(inst, "SELECT count(*) FROM sim_chart.entries"),
-                d.q(inst, "SELECT count(*) FROM {s}.m05_el_doc_ops"),
-                z.doc_items(inst),
-                d.q(inst, "SELECT count(*) FROM {s}.m05_av_work_state"))
-    snap = snapshot()
-    for e in (z.env("appointment", z.appointment_fields(aid, patient, z.now_z(3 * 86400)),
-                    appointment_id=aid, source_id=aid),
-              z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                    source_id="COV-1"),
-              z.env("order", z.order_fields("ORD-1"), appointment_id=aid, source_id="ORD-1"),
-              z.env("eligibility_evidence", z.evidence_fields("EV-1"), appointment_id=aid,
-                    source_id="EV-1"),
-              z.env("insurance", {**z.insurance_fields("COV-1"), "zzz": 1}, appointment_id=aid,
-                    source_id="COV-1", version=2)):
-        z.imp(inst, e)
-        assert snapshot() == snap
+
+def test_d3c3_g02_durable_effects_with_e5_idle(install: Any) -> None:
+    """A/B. With REPRESENTATIVE protected rows seeded (an E2 settlement documented by E5 -> a
+    doc op and a chart entry; a second event at needs_check -> an E5 item; the B work-state
+    row), every importer call of the frozen I-paths — applied, held, replay, VERSION_CONFLICT,
+    UNDECLARED_FIELD, own-note, typed non-answer — leaves those rows byte-identical (full
+    ordered rows, not counts) with E5 idle, and each call's outcome is asserted. The
+    installed importer's SQL write set ⊆ the five D3c-3 tables (supplemental)."""
+    inst, ref, _p = arrange_imported(install, "APT-G02")
+    aid = "APT-G02"
+    ev1 = z.settle_e2(inst, ref, "booking")
+    to_confirmed(inst, ref, ev1["event_id"])
+    ev2 = z.settle_e2(inst, ref, "dayof")
+    to_needs_check(inst, ref, ev2["event_id"])
+    assert len(z.chart_entries(inst, ref)) == 1 and len(z.doc_items(inst, ref)) == 1
+    assert c.work_state(inst, ref)
+    snap = protected_rows(inst, ref)
+    ev = z.env("eligibility_evidence", z.evidence_fields("EV-1", coverage_id=f"COV-{aid}"),
+               appointment_id=aid, source_id="EV-1")
+    steps = [
+        (z.env("order", z.order_fields("ORD-1"), appointment_id=aid, source_id="ORD-1"),
+         "applied"),
+        (z.env("order", z.order_fields("ORD-9"), appointment_id="APT-G02-LATE",
+               source_id="ORD-9"), "held"),
+        (ev, "applied"),
+        (ev, "replayed"),
+        (z.env("eligibility_evidence",
+               z.evidence_fields("EV-1", finding="inactive", coverage_id=f"COV-{aid}"),
+               appointment_id=aid, source_id="EV-1"), "VERSION_CONFLICT"),
+        (z.env("insurance", {**z.insurance_fields(f"COV-{aid}"), "zzz": 1},
+               appointment_id=aid, source_id=f"COV-{aid}", version=2), "UNDECLARED_FIELD"),
+        (z.env("eligibility_evidence", z.evidence_fields("NOTE-1", coverage_id=f"COV-{aid}"),
+               appointment_id=aid, source_id=f"note:{ev1['event_id']}", author="haloflow",
+               marker=z.MARKER), "applied"),
+        (z.env("eligibility_evidence",
+               z.evidence_fields("EV-2", coverage_id=f"COV-{aid}", status="pending",
+                                 finding=None), appointment_id=aid, source_id="EV-2"),
+         "evidence_pending"),
+    ]
+    for envelope, expected in steps:
+        got = z.imp(inst, envelope)
+        assert got["outcome"] == expected, (expected, got)
+        assert protected_rows(inst, ref) == snap, expected
     (body,) = d.q(inst, "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON"
                   " n.oid = p.pronamespace WHERE n.nspname = %s AND p.proname = %s",
                   (inst.schema, z.IMPORT_FN))[0]
@@ -1509,6 +1579,13 @@ def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None
     DEPENDENCY_MISSING with no effect in A; owner grants as §5."""
     inst = d.ready(baseline)
     assert x.installed_target(inst) == z.BASELINE_TARGET
+
+    def grants_of(i: Any, table: str) -> set[tuple[str, str]]:
+        return {(str(r[0]), str(r[1])) for r in d.q(
+            i, "SELECT grantee, privilege_type FROM information_schema.role_table_grants"
+               " WHERE table_schema = %s AND table_name = %s", (i.schema, table))}
+    grants_before = {t: grants_of(inst, t) for t in ("m05_el_doc_ops", "m05_followup_items",
+                                                     "m05_el_case_events")}
     z.upgrade_to_d3c3(inst)
     assert x.installed_target(inst) == z.D3C3_TARGET
     (n,) = d.q(inst, "SELECT count(*) FROM {s}.m05_av_emr_declarations")[0]
@@ -1538,11 +1615,9 @@ def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None
             entity, got_known, got_absent)
     assert (z.ledger(inst), z.attempts(inst), z.el_coverage(inst, ref_a)) == snap_a
     assert z.ledger(inst_b) == []
-    grants = d.q(inst, "SELECT privilege_type FROM information_schema.role_table_grants WHERE"
-                 " table_schema = %s AND table_name = 'm05_el_doc_ops' AND grantee = %s",
-                 (inst.schema, "haloflow_m05_owner"))
-    assert {g[0] for g in grants} <= {"SELECT", "INSERT", "UPDATE"}
-    grants = d.q(inst, "SELECT privilege_type FROM information_schema.role_table_grants WHERE"
-                 " table_schema = %s AND table_name = 'm05_followup_items' AND grantee = %s",
-                 (inst.schema, "haloflow_m05_owner"))
-    assert "SELECT" in {g[0] for g in grants}
+    # exact grants: the upgrade adds nothing to the owner's privileges on E5's / the item tables
+    assert grants_of(inst, "m05_el_doc_ops") == grants_before["m05_el_doc_ops"]
+    assert grants_of(inst, "m05_followup_items") == grants_before["m05_followup_items"]
+    assert grants_of(inst, "m05_el_case_events") == grants_before["m05_el_case_events"]
+    assert "SELECT" in {g for _r, g in grants_of(inst, "m05_followup_items")
+                        if _r == "haloflow_m05_owner"}

@@ -1,0 +1,139 @@
+"""D3c-3 red harness PREMISE CONTROLS on the t215 baseline (CONTROL class: pass on a2c74a6).
+
+Codex `codex_d3c3-red-v1r1-source-review.md` asked for baseline controls for the existing
+staff/token, packet-key, document-target and authorized-text premises before the red rows are
+corrected against them. Each control pins ONE existing contract the D3c-3 rows depend on:
+
+- PR-1 prepare returns {outcome, action, packet, token}; apply takes the TOKEN (the whole
+  prepare response is CONFLICT).
+- PR-2 the staff packet read is keyed by an OBLIGATION key of a work occurrence; a question
+  key raises NOT_OPEN; on an M-only fixture with no staff occurrence there is no packet.
+- PR-3 D3c-2 document targets are QUESTION keys; an obligation key is MALFORMED(question_keys).
+- PR-4 the authorized packet exposes a recorded contact's `limitations` text in
+  `contacts[].limitations` (and nowhere else in the packet); the indicator never carries it.
+- PR-5 after a successful disposition, a second prepare on the same obligation raises
+  NOT_OPEN (the refusal is an exception, not a dict).
+- PR-6 the published assessment's representation of an UNANSWERED M question (the shape I03's
+  non-answer assertions use): adequacy `missing`, no accepted lineage, reason `answer_absent`.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import d3a_support as d
+import d3b3_support as b3
+import d3c2_support as x
+import d3c3_support as z
+import d3c_support as c
+import m02_support
+import pytest
+import test_d3c_slice1_postgres as s1
+
+pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture
+def baseline(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
+             m05_reset: Any) -> Iterator[z.BaselineInstall]:
+    yield from z.module_install_baseline(request, m02_ids, m05_reset,
+                                         f"d3c3-prem:{request.node.name}")
+
+
+def test_d3c3_pr1_prepare_shape_and_token(baseline: Any) -> None:
+    inst, ref, _p, _rev = s1.setup(baseline)
+    s1.pass_(inst, ref)
+    k_n = s1.obligation_key(inst, ref, "N")
+    prep = c.staff_prepare(inst, ref, k_n, "record_evidence")
+    assert set(prep) >= {"outcome", "action", "packet", "token"} and prep["outcome"] == "ok"
+    body = s1.answer("participating", provider=s1.PROVIDER)
+    whole = c.staff_apply(inst, ref, k_n, "record_evidence", prep, body)
+    assert whole["outcome"] == "CONFLICT", whole      # the whole response is not a token
+    tok = c.staff_prepare(inst, ref, k_n, "record_evidence")["token"]
+    got = c.staff_apply(inst, ref, k_n, "record_evidence", tok, body)
+    assert got["outcome"] == "ok", got
+
+
+def test_d3c3_pr2_packet_is_keyed_by_obligation_key(baseline: Any) -> None:
+    inst, ref, _p, _rev = s1.setup(baseline, types=("M", "B"), routing=s1.routing_no_benefit,
+                                   settle_b=False)
+    s1.pass_(inst, ref)
+    k_b = s1.obligation_key(inst, ref, "B")
+    q_b = b3.key_of(inst, ref, "B", "S1")
+    assert k_b != q_b
+    pk = c.packet(inst, ref, k_b)
+    assert pk["outcome"] == "ok" and "documents" in pk or pk["outcome"] == "ok"
+    assert c.code_of(lambda: c.packet(inst, ref, q_b)) == "NOT_OPEN"
+    assert c.code_of(lambda: c.packet(inst, ref, b3.key_of(inst, ref, "M"))) == "NOT_OPEN"
+    # M-only fixture: no staff occurrence -> no packet for any key
+    inst2 = inst
+    ref2, _p2, _ = d.appointment(inst2, days=5)
+    d.sync(inst2, ref2)
+    assert d.outcome(d.reassess(inst2, ref2, s1.at(-5))) == "published"
+    assert c.work_state(inst2, ref2) == []
+    assert c.code_of(lambda: c.packet(inst2, ref2, b3.key_of(inst2, ref2, "M"))) == "NOT_OPEN"
+
+
+def test_d3c3_pr3_document_targets_are_question_keys(baseline: Any) -> None:
+    inst, ref, _p, _rev = s1.setup(baseline, types=("M", "B"), routing=s1.routing_no_benefit,
+                                   settle_b=False)
+    s1.pass_(inst, ref)
+    k_b = s1.obligation_key(inst, ref, "B")
+    q_b = b3.key_of(inst, ref, "B", "S1")
+    x.set_adapter(inst, "stub-pattern", "1", enabled=True, position=1)
+    bad = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-PR3a", question_keys=[k_b]))
+    assert (bad["outcome"], bad.get("fields")) == ("MALFORMED", ["question_keys"]), bad
+    good = x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-PR3b", question_keys=[q_b]))
+    assert d.outcome(good) in ("ok", "created") and good.get("document_id"), good
+
+
+def test_d3c3_pr4_authorized_contact_text_in_packet_only(baseline: Any) -> None:
+    inst, ref, _p, _rev = s1.setup(baseline)
+    s1.pass_(inst, ref)
+    k_n = s1.obligation_key(inst, ref, "N")
+    got = s1.apply_(inst, ref, k_n, "record_evidence",
+                    s1.contact("other", limitations="QZX-LIM-PR4"))
+    assert got["outcome"] == "ok", got
+    s1.pass_(inst, ref)
+    pk = c.packet(inst, ref, k_n)
+    (contact,) = [ct for ct in pk.get("contacts", []) if ct.get("limitations")]
+    assert contact["limitations"] == "QZX-LIM-PR4"
+    rest = {k: v for k, v in pk.items() if k != "contacts"}
+    assert "QZX-LIM-PR4" not in json.dumps(rest)
+    assert "QZX-LIM-PR4" not in json.dumps(c.indicator(inst, ref))
+    hits = z.sentinel_hits(inst, "QZX-LIM-PR4", strict=False)
+    assert {t for t, n in hits.items() if n} == {"m05_av_staff_text"}, hits
+
+
+def test_d3c3_pr5_second_prepare_after_disposition_raises_not_open(baseline: Any) -> None:
+    inst, ref, k_disp, km = s1.negative_m_fixture(baseline)
+    remaining = {k: "accepted_unresolved" for ks in b3.keys_by_type(inst, ref).values()
+                 for k in ks}
+    assert km in remaining
+    bad = s1.apply_(inst, ref, k_disp, "disposition",
+                    {"type": "not_a_type", "reason": "x", "remaining": remaining})
+    assert bad["outcome"] == "MALFORMED", bad                      # refusal while still open
+    good = s1.apply_(inst, ref, k_disp, "disposition",
+                     {"type": "proceed_clinic_risk", "reason": "patient will self-attest",
+                      "remaining": remaining})
+    assert good["outcome"] == "ok", good
+    assert c.code_of(lambda: c.staff_prepare(inst, ref, k_disp, "disposition")) == "NOT_OPEN"
+
+
+def test_d3c3_pr6_unanswered_m_representation(baseline: Any) -> None:
+    inst = d.ready(baseline)
+    d.set_policy(inst, c.policy_bundle(("M",)))
+    assert d.outcome(b3.routing_put(
+        inst, [{"capability_key": "membership", "operation_ref": s1.M_OP}],
+        permissions=b3.ALL_PERMISSIONS, readiness=b3.readiness_for())) == "applied"
+    ref, _p, _rev = d.appointment(inst, days=3)
+    d.sync(inst, ref)
+    assert d.outcome(d.reassess(inst, ref, s1.at(-5))) == "published"
+    result = x.assessment(inst, ref, int(d.current(inst, ref)[0]))
+    (m,) = [q for q in x.qmap(result).values() if q["type"] == "M"]
+    print("PREMISE PR6 M:", json.dumps({k: m.get(k) for k in (
+        "adequacy", "finding", "reason", "accepted", "rejected", "requiredness")}, default=str))
+    assert m["adequacy"] == "missing" and not m.get("accepted")
+    assert m.get("finding") in (None, "unknown")

@@ -18,7 +18,10 @@ key `m05.verification.emr_import`); t218 owner helper `av_documentation(uuid)` a
 Python: `haloflow.m05.av_emr` — `DECLARATION` (dict), `DECLARATION_VERSION = 1`,
 `OWN_NOTE_MARKER = 'HALOFLOW-AV'`, `ENTITIES`, `validate_envelope(env) -> None | Refusal(code,
 path, count)` (pure; mirrors t217 steps 1 and 6), `finding_kind(question_type, finding) -> str`,
-`declaration_digest() -> str` (sha256 of canonical JSON); `haloflow.m05.av_emr_units`
+`declaration_digest() -> str` (sha256 of canonical JSON), `SCHEMAS` (keys: import.request/
+.response/.refusal, inquiry.request/.response/.refusal, record_evidence.prepare/.request/
+.response/.refusal, disposition.request/.response/.refusal, packet.response) and `EXAMPLES`;
+`haloflow.m05.av_emr_units`
 (`D3C3_TENANT_MIGRATIONS`, `D3C3_INSTALLED_STATE_PROFILES`, `D3C3_TEST_PROFILE_SQL`);
 `haloflow.m05.av_statements.D3C3_STATEMENTS`.
 
@@ -776,16 +779,27 @@ def trace_paths(install: Any, ref: str, trace_id: str, *,
 
 def import_appointment(install: Any, aid: str, *, patient: str | None = None,
                        days: float = 3, insurance: dict[str, Any] | None = None,
-                       trace_id: str = "trace-at71") -> tuple[str, str]:
+                       trace_id: str = "trace-at71", coverage_source: str | None = None,
+                       responses: dict[str, Any] | None = None) -> tuple[str, str]:
     """appointment envelope (first put -> pending v1) then insurance (present v2); returns the
-    importer-bound (appointment_ref, patient). Red until t217 exists."""
+    importer-bound (appointment_ref, patient). The insurance source identity is DISTINCT per
+    appointment (`COV-<aid>` by default; identity = (entity, source_id) per tenant) and the
+    block's coverage_id equals it. `responses`, when given, captures both gateway responses
+    for the privacy sweep. Red until t217 exists."""
     patient = patient or sa.new_id()
+    cov = coverage_source or f"COV-{aid}"
+    block = dict(insurance) if insurance is not None else insurance_fields(cov)
+    block["coverage_id"] = cov
     got = imp(install, env("appointment", appointment_fields(aid, patient, now_z(days * 86400)),
                            appointment_id=aid, source_id=aid, trace_id=trace_id))
+    if responses is not None:
+        responses[f"import.appointment.{aid}"] = got
     assert got["outcome"] == "applied", got
     ref = appointment_ref_for(install, aid)
-    got = imp(install, env("insurance", insurance or insurance_fields("COV-1"),
-                           appointment_id=aid, source_id="COV-1", trace_id=trace_id))
+    got = imp(install, env("insurance", block, appointment_id=aid, source_id=cov,
+                           trace_id=trace_id))
+    if responses is not None:
+        responses[f"import.insurance.{aid}"] = got
     assert got["outcome"] == "applied", got
     return ref, patient
 
