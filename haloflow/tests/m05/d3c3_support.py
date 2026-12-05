@@ -508,24 +508,33 @@ def actions(install: Any, ref: str) -> list[dict[str, Any]]:
     return b3.actions(install, ref)
 
 
-def sentinel_hits(install: Any, needle: str) -> dict[str, int]:
-    """Where a sentinel string occurs: D3c-3 tables, evidence, audit, M02 observations and the
-    E1 coverage table (listed so S06 can assert its two authorized columns explicitly)."""
+SCAN_TABLES: Final = ("m05_av_emr_imports", "m05_av_emr_attempts", "m05_av_emr_identity",
+                      "m05_av_emr_intake", "m05_av_emr_orders", "m05_av_evidence", "m05_av_audit",
+                      "m05_av_staff_text", "m05_av_contexts", "m05_el_coverage",
+                      "m05_el_appointments", "m05_av_documents", "patient_events")
+
+
+def sentinel_hits(install: Any, needle: str, *, strict: bool = True) -> dict[str, int]:
+    """Rows per durable surface containing `needle` (row_to_json text). `strict` (the default,
+    used at target 218) raises on ANY scan error — a permission or SQL failure must never read
+    as "no hits" (Codex red review). `strict=False` is only for the witness rows that run on
+    the 215 baseline, where the D3c-3 tables do not exist; there an absent table counts 0."""
     out: dict[str, int] = {}
-    for table in ("m05_av_emr_imports", "m05_av_emr_attempts", "m05_av_emr_identity",
-                  "m05_av_emr_intake", "m05_av_emr_orders", "m05_av_evidence", "m05_av_audit",
-                  "m05_av_staff_text", "m05_av_contexts", "m05_el_coverage",
-                  "m05_el_appointments", "m05_av_documents"):
+    for table in SCAN_TABLES:
         try:
             (n,) = d.q(install, f"SELECT count(*) FROM {{s}}.{table} AS t"
                        " WHERE row_to_json(t)::text LIKE %s", (f"%{needle}%",))[0]
-        except Exception:  # noqa: BLE001 - a table absent on the baseline counts as 0
+        except Exception as error:  # noqa: BLE001 - strict re-raises with the surface named
+            if strict:
+                raise AssertionError(f"privacy scan could not read {table}: {error}") from error
             n = 0
         out[table] = int(n)
-    (n,) = d.q(install, "SELECT count(*) FROM {s}.patient_events AS o WHERE row_to_json(o)::text"
-               " LIKE %s", (f"%{needle}%",))[0]
-    out["patient_events"] = int(n)
     return out
+
+
+def text_hits(blobs: dict[str, Any], needle: str) -> list[str]:
+    """Names of captured non-table surfaces (logs, returned payloads) containing `needle`."""
+    return [name for name, blob in blobs.items() if needle in json.dumps(blob, default=str)]
 
 
 def coverage_cols_with(install: Any, ref: str, needle: str) -> set[str]:
@@ -759,6 +768,63 @@ def trace_paths(install: Any, ref: str, trace_id: str, *,
         paths["doc"] = x.trace(install, ref, trace_id, obligation_key=obligation_key,
                                occurrence=occurrence)
     return paths
+
+
+
+# --- fixtures through the importer (the imported appointment IS the appointment under test) -----
+
+
+def import_appointment(install: Any, aid: str, *, patient: str | None = None,
+                       days: float = 3, insurance: dict[str, Any] | None = None,
+                       trace_id: str = "trace-at71") -> tuple[str, str]:
+    """appointment envelope (first put -> pending v1) then insurance (present v2); returns the
+    importer-bound (appointment_ref, patient). Red until t217 exists."""
+    patient = patient or sa.new_id()
+    got = imp(install, env("appointment", appointment_fields(aid, patient, now_z(days * 86400)),
+                           appointment_id=aid, source_id=aid, trace_id=trace_id))
+    assert got["outcome"] == "applied", got
+    ref = appointment_ref_for(install, aid)
+    got = imp(install, env("insurance", insurance or insurance_fields("COV-1"),
+                           appointment_id=aid, source_id="COV-1", trace_id=trace_id))
+    assert got["outcome"] == "applied", got
+    return ref, patient
+
+
+def av_setup_on(install: Any, ref: str, *, services: list[dict[str, Any]] | None = None
+                ) -> None:
+    """D3a context + published assessment on an existing enrolled appointment."""
+    import test_d3c_slice1_postgres as s1
+
+    c.seed_protected(install, d.q(install, "SELECT patient_id::text FROM {s}.m05_el_appointments"
+                                           " WHERE appointment_ref = %s", (ref,))[0][0])
+    if services is not None:
+        assert d.outcome(d.services_put(install, ref, 1, services)) == "applied"
+    d.sync(install, ref)
+    assert d.outcome(d.reassess(install, ref, s1.at(-5))) == "published"
+
+
+def pin_event(install: Any, event_id: str, pinned: str) -> None:
+    """FIXTURE (E08b): give the E2 settlement's case event a constant id BEFORE any E5 op or
+    case note references it, so the documentation obligation key is computable offline.
+    Precondition asserted: no dependent rows yet (m05_el_doc_ops, m05_el_case_notes)."""
+    for table, col in (("m05_el_doc_ops", "event_id"), ("m05_el_case_notes", "case_event_id")):
+        (n,) = d.q(install, f"SELECT count(*) FROM {{s}}.{table} WHERE {col} = %s",
+                   (event_id,))[0]
+        assert int(n) == 0, (table, event_id)
+    d.q(install, "UPDATE {s}.m05_el_case_events SET event_id = %s WHERE event_id = %s",
+        (pinned, event_id))
+
+
+def obligation_key_for(tenant: str, ref: str, otype: str, qtype: str,
+                       scope: dict[str, Any]) -> str:
+    """The D1 obligation key rule (`evaluator.py:738-751`), computed independently."""
+    from haloflow.m05.assessment.canonical import digest as d1_digest
+
+    return d1_digest({"schema": "d1.key.v1", "kind": "obligation", "tenant": tenant,
+                      "clinic": tenant, "source_system": "haloflow-synthetic",
+                      "appointment_id": ref, "type": otype, "question_type": qtype,
+                      "scope": scope})
+
 
 
 __all__ = ["BASELINE_TARGET", "D3C3_TARGET", "D3C3Install", "DECLARED", "GAP_REGISTER",

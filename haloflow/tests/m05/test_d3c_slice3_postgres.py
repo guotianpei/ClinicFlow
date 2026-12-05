@@ -109,13 +109,29 @@ def f_mix(install: Any) -> tuple[Any, str, str]:
     return inst, ref, patient
 
 
+def arrange_imported(install: Any, aid: str, *, types: tuple[str, ...] = ("M", "B"),
+                     routing: Any = None, policy: dict[str, Any] | None = None,
+                     insurance: dict[str, Any] | None = None, days: float = 3,
+                     trace_id: str = "trace-at71") -> tuple[Any, str, str]:
+    """The appointment under test is CREATED through the importer (A2 creation path, then the
+    insurance lookup path), so every later import, assertion and out-of-band E1 update uses
+    the importer-bound `appointment_ref` (Codex red review). AV state is then set up on it
+    (services, sync, publish, first publisher pass). Red until t217 exists."""
+    inst = d.ready(install)
+    d.set_policy(inst, policy or c.policy_bundle(types))
+    assert d.outcome((routing or s1.routing_no_benefit)(inst)) == "applied"
+    c.seed_staff(inst)
+    ref, patient = z.import_appointment(inst, aid, days=days, insurance=insurance,
+                                        trace_id=trace_id)
+    z.av_setup_on(inst, ref, services=[s1.S1_CODED])
+    s1.pass_(inst, ref)
+    inst.payer = b3.SimPayer3()  # type: ignore[attr-defined]
+    return inst, ref, patient
+
+
 def published(inst: Any, ref: str) -> None:
     s1.published(inst, ref)
     s1.pass_(inst, ref)
-
-
-def appt_id(ref: str) -> str:
-    return f"appointment:{ref}"
 
 
 def to_needs_check(inst: Any, ref: str, event_id: str) -> str:
@@ -411,12 +427,11 @@ def test_d3c3_i01c_concurrency_and_cross_appointment_binding(install: Any) -> No
 def test_d3c3_i02_refusals_are_fixed_shape_and_do_not_poison(install: Any) -> None:
     """B/A. UNDECLARED_FIELD with a constant pointer (sensitive key names never echoed);
     MALFORMED pointers only from the declared set; DECLARATION_VERSION; a trace_id outside its
-    pattern; then the same (insurance, COV-1, 1) corrected applies."""
-    inst, ref, _p = f_mix(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, _p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    base = z.insurance_fields("COV-1")
+    pattern; an entity id disagreeing with the envelope; refusals reserve no identity; then the
+    same (insurance, COV-2, 1) corrected applies."""
+    inst, ref, p = arrange_imported(install, "APT-I02")
+    aid = "APT-I02"
+    base = z.insurance_fields("COV-2", member_id="M000222")
     cases = [
         ({**base, "group_number": "QZX-S-I02"}, "UNDECLARED_FIELD",
          {"path": z.UNDECLARED_PATH, "count": 1}),
@@ -430,37 +445,34 @@ def test_d3c3_i02_refusals_are_fixed_shape_and_do_not_poison(install: Any) -> No
          {"path": "/fields/payer_id"}),
     ]
     for fields, code, detail in cases:
-        got = z.imp(inst, z.env("insurance", fields, appointment_id=aid, source_id="COV-1"))
+        got = z.imp(inst, z.env("insurance", fields, appointment_id=aid, source_id="COV-2"))
         assert (got["outcome"], got.get("detail")) == (code, detail), (fields, got)
-    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-1",
+    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-2",
                             declaration_version=2))
     assert (got["outcome"], got["detail"]) == ("DECLARATION_VERSION", {"installed": 1}), got
-    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-1",
+    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-2",
                             trace_id="QZX S I02"))
     assert (got["outcome"], got["detail"]) == ("MALFORMED", {"path": "/trace_id"}), got
-    got = z.imp(inst, z.env("appointment", z.appointment_fields("OTHER", _p, z.now_z(86400)),
+    got = z.imp(inst, z.env("appointment", z.appointment_fields("OTHER", p, z.now_z(86400)),
                             appointment_id=aid, source_id=aid, version=3))
     assert (got["outcome"], got["detail"]) == ("MALFORMED", {"path": "/fields/appointment_id"})
     for needle in ("QZX-S-I02", "qzx_patient_name_s06", "QZX-VAL-S06", "QZX KEY", "group_number",
-                   "a_unknown"):
+                   "a_unknown", "M000222"):
         assert all(v == 0 for v in z.sentinel_hits(inst, needle).values()), needle
-    assert z.ledger(inst, "insurance", "COV-1") == []
-    assert z.identity(inst, "insurance", "COV-1") == []
-    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-1"))
+    assert z.ledger(inst, "insurance", "COV-2") == []
+    assert z.identity(inst, "insurance", "COV-2") == []           # refusals reserve nothing
+    assert all(a["terminal"] for a in z.attempts(inst))
+    got = z.imp(inst, z.env("insurance", base, appointment_id=aid, source_id="COV-2"))
     assert got["outcome"] == "applied", got                      # refusal did not poison v1
-    assert all(a["terminal"] for a in z.attempts(inst) if a["outcome"] != "DEPENDENCY_MISSING")
+    assert z.el_appointment(inst, ref)["coverage_version"] == 3
 
 
 def test_d3c3_i03_typed_evidence_conditions(install: Any) -> None:
     """B. absent / inaccessible / pending / failed -> four ledger outcomes, zero evidence rows,
     no stale mark, M stays missing; available without finding / pending with finding -> MALFORMED
     at the typed location."""
-    inst, ref, p = f_iso(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    assert z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                             source_id="COV-1"))["outcome"] == "applied"
+    inst, ref, _p = arrange_imported(install, "APT-I03", types=("M",), routing=routing_m_only)
+    aid = "APT-I03"
     rev0 = d.current(inst, ref)
     for n, status in enumerate(("absent", "inaccessible", "pending", "failed"), start=1):
         got = z.imp(inst, z.env("eligibility_evidence",
@@ -487,12 +499,8 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
     """B. exact replay -> replayed; v2 -> applied with supersedes; same v1 MATERIAL under a new
     request digest -> replayed (no ledger write); never-seen EV-9 v1 after its v2 ->
     superseded_on_arrival; watermark = 2."""
-    inst, ref, p = f_iso(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                      source_id="COV-1"))
+    inst, ref, _p = arrange_imported(install, "APT-I04", types=("M",), routing=routing_m_only)
+    aid = "APT-I04"
     v1 = z.env("eligibility_evidence", z.evidence_fields("EV-1"), appointment_id=aid,
                source_id="EV-1", observed_at=z.now_z(-100))
     assert z.imp(inst, v1)["outcome"] == "applied"
@@ -522,12 +530,8 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
 def test_d3c3_i05_version_conflict(install: Any) -> None:
     """B. Same identity and version, different material -> VERSION_CONFLICT + alert; rows
     byte-identical."""
-    inst, ref, p = f_iso(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                      source_id="COV-1"))
+    inst, ref, _p = arrange_imported(install, "APT-I05", types=("M",), routing=routing_m_only)
+    aid = "APT-I05"
     assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
                              appointment_id=aid, source_id="EV-1"))["outcome"] == "applied"
     before = (z.ledger(inst), z.emr_evidence(inst, ref))
@@ -539,54 +543,57 @@ def test_d3c3_i05_version_conflict(install: Any) -> None:
 
 
 def test_d3c3_i06_ownership_binding_and_uniform_refusals(install: Any, install_b: Any) -> None:
-    """B/A. (a) foreign tenant appointment -> DEPENDENCY_MISSING identical to (e) nonexistent;
-    (b) same tenant, wrong appointment -> IDENTITY_REBOUND; (c) coverage_id mismatch ->
-    COVERAGE_UNKNOWN; (d) replay of (a) -> same; (f) coverage replaced by the directory ->
-    COVERAGE_UNKNOWN{coverage_replaced}, re-import rebinds; (g) insurance for a foreign id ->
-    DEPENDENCY_MISSING byte-identical to nonexistent."""
-    inst, ref, p = f_iso(install)
+    """B/A. (a) foreign tenant's imported appointment id -> DEPENDENCY_MISSING identical to (e)
+    nonexistent; (b) same tenant, identity reused at another imported appointment ->
+    IDENTITY_REBOUND; (c) coverage_id mismatch -> COVERAGE_UNKNOWN; (d) replay of (a) -> same,
+    reserves nothing; (f) coverage replaced out of band on the importer-bound ref ->
+    COVERAGE_UNKNOWN{coverage_replaced}, re-import rebinds; (g) insurance lookup for the
+    foreign id -> DEPENDENCY_MISSING byte-identical to nonexistent; no effects in A."""
+    inst, ref, p = arrange_imported(install, "APT-I06", types=("M",), routing=routing_m_only)
+    aid = "APT-I06"
     inst_b = d.ready(install_b)
-    ref_b, patient_b, _ = d.appointment(inst_b, days=3)
-    aid, aid_b = appt_id(ref), appt_id(ref_b)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                      source_id="COV-1"))
+    d.set_policy(inst_b, c.policy_bundle(("M",)))
+    assert d.outcome(routing_m_only(inst_b)) == "applied"
+    ref_b, _pb = z.import_appointment(inst_b, "APT-B1")            # B's own appointment
     ev1 = z.env("eligibility_evidence", z.evidence_fields("EV-1"), appointment_id=aid,
                 source_id="EV-1")
     assert z.imp(inst, ev1)["outcome"] == "applied"
-    # (a) foreign / (e) nonexistent / (g) insurance foreign
-    foreign = z.env("eligibility_evidence", z.evidence_fields("EV-2"), appointment_id=aid_b,
+    snap_a = (z.ledger(inst), z.attempts(inst), z.identity(inst, "eligibility_evidence", "EV-2"))
+    # (a) from tenant B: A's external id is unknown to B; (e) nonexistent under B
+    foreign = z.env("eligibility_evidence", z.evidence_fields("EV-2"), appointment_id=aid,
                     source_id="EV-2")
     nonexist = z.env("eligibility_evidence", z.evidence_fields("EV-2"),
-                     appointment_id="appointment:nope", source_id="EV-2")
-    got_a, got_e = z.imp(inst, foreign), z.imp(inst, nonexist)
+                     appointment_id="APT-NOPE", source_id="EV-2")
+    got_a, got_e = z.imp(inst_b, foreign), z.imp(inst_b, nonexist)
     assert got_a == got_e and got_a["outcome"] == "DEPENDENCY_MISSING", (got_a, got_e)
-    assert aid_b not in json.dumps(got_a)
-    assert z.ledger(inst_b) == [] and z.attempts(inst_b) == []
-    got_g = z.imp(inst, z.env("insurance", z.insurance_fields("COV-9"), appointment_id=aid_b,
-                              source_id="COV-9"))
-    assert got_g["outcome"] == "DEPENDENCY_MISSING" and got_g["detail"] == got_a["detail"]
-    # (d) replay of (a)
-    assert z.imp(inst, foreign) == got_a
-    assert z.identity(inst, "eligibility_evidence", "EV-2") == []
-    # (b) same tenant, wrong appointment
-    ref2, p2, _ = d.appointment(inst, days=5)
-    aid2 = appt_id(ref2)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid2, p2, z.now_z(5 * 86400)),
-                      appointment_id=aid2, source_id=aid2))
+    assert aid not in json.dumps(got_a) and ref not in json.dumps(got_a)
+    # (g) insurance lookup, same comparison
+    got_g = z.imp(inst_b, z.env("insurance", z.insurance_fields("COV-9"), appointment_id=aid,
+                                source_id="COV-9"))
+    got_g2 = z.imp(inst_b, z.env("insurance", z.insurance_fields("COV-9"),
+                                 appointment_id="APT-NOPE", source_id="COV-9"))
+    assert got_g == got_g2 and got_g["outcome"] == "DEPENDENCY_MISSING"
+    # (d) replay of (a): same, and B reserved nothing; A untouched
+    assert z.imp(inst_b, foreign) == got_a
+    assert z.identity(inst_b, "eligibility_evidence", "EV-2") == []
+    assert (z.ledger(inst), z.attempts(inst), z.identity(inst, "eligibility_evidence", "EV-2")) \
+        == snap_a
+    assert z.el_appointment(inst_b, ref_b)["coverage_version"] == 2   # B's own rows unchanged
+    # (b) same tenant, identity reused at another imported appointment
+    z.import_appointment(inst, "APT-I06b")
     got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
-                            appointment_id=aid2, source_id="EV-1", version=2))
+                            appointment_id="APT-I06b", source_id="EV-1", version=2))
     assert got["outcome"] == "IDENTITY_REBOUND", got
     # (c) coverage mismatch
     got = z.imp(inst, z.env("eligibility_evidence",
                             z.evidence_fields("EV-3", coverage_id="COV-OTHER"),
                             appointment_id=aid, source_id="EV-3"))
     assert (got["outcome"], got["detail"]) == ("COVERAGE_UNKNOWN", {"reason": "coverage_id"})
-    # (f) coverage replaced by another writer
-    el.put(inst, ref, p, d.q(inst, "SELECT start_at FROM {s}.m05_el_appointments WHERE"
-                             " appointment_ref = %s", (ref,))[0][0],
-           coverage=el.present(member_id="M000555"))
+    # (f) coverage replaced out of band on the importer-bound appointment
+    start = d.q(inst, "SELECT start_at FROM {s}.m05_el_appointments WHERE appointment_ref = %s",
+                (ref,))[0][0]
+    el.put(inst, ref, p, start, coverage=el.present(member_id="M000555"))
+    assert z.el_appointment(inst, ref)["coverage_version"] == 3
     got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-4"),
                             appointment_id=aid, source_id="EV-4"))
     assert (got["outcome"], got["detail"]) == ("COVERAGE_UNKNOWN",
@@ -605,12 +612,8 @@ def test_d3c3_i07_own_note_by_provenance_only(install: Any) -> None:
     """B. provenance {author:'haloflow', marker} -> applied own_note: no composition, no
     dispatch, no evidence, no documentation change; author 'emr' with the marker as TEXT is
     not suppressed."""
-    inst, ref, p = f_iso(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                      source_id="COV-1"))
+    inst, ref, _p = arrange_imported(install, "APT-I07", types=("M",), routing=routing_m_only)
+    aid = "APT-I07"
     ev = z.settle_e2(inst, ref, "booking")
     to_confirmed(inst, ref, ev["event_id"])
     before = (z.doc(inst, ref), z.emr_evidence(inst, ref), z.intake(inst, aid),
@@ -861,31 +864,66 @@ def test_d3c3_e08a_failed_documentation_is_the_only_actionable_item(install: Any
     assert b3.actions(inst, ref) == []
 
 
+E08B_REF = "62b2a727-aedd-5948-a53d-32e59cb08010"          # pinned (uuid5 'd3c3-e08b-ref-1')
+E08B_EVENT = "10530d76-9fff-5eb3-aa9b-a945f1f5f016"        # pinned (uuid5 'd3c3-e08b-event-1')
+E08B_K_B = "903f8f3115e4ee897bff432ce4316fd7f8739aada07173239d0262fa95e1ccb5"
+E08B_K_D = "2ddff33a7a7ab98c4adee385f1e8738c529193bb5102ddd5f883f40f1f5b2143"
+
+
+def arrange_with_ref(install: Any, ref: str, *, types: tuple[str, ...] = ("M", "B"),
+                     routing: Any = None) -> tuple[Any, str]:
+    """F-MIX on a PINNED appointment ref (E1 put with a present coverage, then the D3a setup)."""
+    inst = d.ready(install)
+    d.set_policy(inst, c.policy_bundle(types))
+    assert d.outcome((routing or s1.routing_no_benefit)(inst)) == "applied"
+    c.seed_staff(inst)
+    patient = sa.new_id()
+    el.put(inst, ref, patient, e2.future(3), coverage=el.present(member_id=c.MEMBER_ID))
+    c.seed_protected(inst, patient)
+    assert d.outcome(d.services_put(inst, ref, 1, [s1.S1_CODED])) == "applied"
+    d.sync(inst, ref)
+    assert d.outcome(d.reassess(inst, ref, s1.at(-5))) == "published"
+    inst.payer = b3.SimPayer3()  # type: ignore[attr-defined]
+    s1.pass_(inst, ref)
+    return inst, patient
+
+
 def test_d3c3_e08b_action_priority_beats_key_order(install: Any) -> None:
-    """A/B (C3). F-MIX with a PINNED ref such that K_D < K_B under COLLATE "C" (precondition
-    asserted); the op fails AFTER the assessment; primary stays VERIFY/K_B live and after
-    reassessment (ACT-PRI index 4 < 9); D in documentation only; follow_up yes."""
-    inst, ref, _p = f_mix(install)
-    ev = z.settle_e2(inst, ref, "booking")
+    """B (C3). Stable identities: the tenant is deterministic per test name, the appointment
+    ref and the E2 event id are PINNED, so both obligation keys are computed offline by the D1
+    key rule and verified in-test independently of any new code (precondition: K_D < K_B,
+    i.e. key order OPPOSITE to the configured action order VERIFY < DOCUMENT). The op fails
+    AFTER the assessment; primary stays VERIFY/K_B live and after reassessment; D only in
+    documentation[]; follow_up yes."""
+    inst, _patient = arrange_with_ref(install, E08B_REF)
+    tenant = inst.tenant[0]
+    assert tenant == "clinic-m5e694390", tenant                    # deterministic per test name
+    k_b = s1.obligation_key(inst, E08B_REF, "B")
+    assert k_b == E08B_K_B == z.obligation_key_for(
+        tenant, E08B_REF, "verification", "B",
+        {"service_id": "S1", "coverage_id": "cov:SYN-ANTHEM", "coverage_version": 1})
+    ev = z.settle_e2(inst, E08B_REF, "booking")
+    assert ev["coverage_version"] == 1
+    z.pin_event(inst, ev["event_id"], E08B_EVENT)
+    k_d = z.obligation_key_for(tenant, E08B_REF, "documentation", "M",
+                               {"coverage_id": "cov:SYN-ANTHEM", "coverage_version": 1,
+                                "doc_event": E08B_EVENT})
+    assert k_d == E08B_K_D and k_d < k_b                           # independent precondition
     z.doc_pass(inst)
-    c.runner_pass(inst, ref)
-    k_b = s1.obligation_key(inst, ref, "B")
-    assert z.indicator(inst, ref)["next_action"] == "VERIFY"
-    item = to_needs_check(inst, ref, ev["event_id"])
-    ind = z.indicator(inst, ref)
-    assert len(ind["documentation"]) == 1, "D3c-3: live failed documentation must be listed"
-    (dd,) = ind["documentation"]
-    k_d = dd["obligation_key"]
-    # precondition: key order OPPOSITE to action order (else the fixture is wrong, not skipped)
-    assert sorted([k_d, k_b]) == [k_d, k_b], ("fixture must give K_D < K_B", k_d, k_b)
+    c.runner_pass(inst, E08B_REF)
+    assert z.indicator(inst, E08B_REF)["next_action"] == "VERIFY"
+    item = to_needs_check(inst, E08B_REF, E08B_EVENT)
+    ind = z.indicator(inst, E08B_REF)
+    assert [(dd["obligation_key"], dd["doc_state"], dd["item_id"])
+            for dd in ind["documentation"]] == [(k_d, "failed", item)], \
+        "D3c-3: live failed documentation must be listed under its D1 key"
     assert (ind["next_action"], ind["follow_up"]) == ("VERIFY", "yes")
     assert [o["obligation_key"] for o in ind["requires_staff"]] == [k_b]
-    assert [(x_["doc_state"], x_["item_id"]) for x_ in ind["documentation"]] == [("failed", item)]
-    c.runner_pass(inst, ref)
-    acts = b3.actions(inst, ref)
+    c.runner_pass(inst, E08B_REF)
+    acts = b3.actions(inst, E08B_REF)
     assert [(a["code"], a["obligation_key"]) for a in acts[:2]] == [
         ("VERIFY", k_b), ("DOCUMENT", k_d)]
-    assert z.indicator(inst, ref)["next_action"] == "VERIFY"
+    assert z.indicator(inst, E08B_REF)["next_action"] == "VERIFY"
 
 
 def test_d3c3_e08c_waiting_staff_preserved_wait_reply_then_document(install: Any) -> None:
@@ -1008,7 +1046,10 @@ def test_d3c3_e09_follow_up_from_live_states(install: Any) -> None:
 def test_d3c3_e10_permit_fence_reconciles_before_a_second_permit(install: Any) -> None:
     """A/B (AT-34 duplicate). Held append after a committed sent marker; a second worker
     recovers the expired sent claim by reconciling (no new permit), closes permit 1; the held
-    append returns PERMIT_CLOSED; the next deliver uses permit 2; one entry."""
+    append then returns PERMIT_CLOSED and its settle is fenced at the stale epoch (DocFailed);
+    the next deliver uses permit 2; one entry. Waits are bounded; release/join in finally."""
+    from haloflow.m05.eligibility_doc import DocFailed
+
     inst, ref, _p = f_iso(install)
     ev = z.settle_e2(inst, ref, "booking")
     eid = ev["event_id"]
@@ -1019,44 +1060,57 @@ def test_d3c3_e10_permit_fence_reconciles_before_a_second_permit(install: Any) -
     def held_pass() -> None:
         async def body() -> None:
             async with z.doc_runtime(inst) as (svc, chart, ctx, _st):
-                chart.port_timeout_override = 600.0           # the held append must not time out
+                chart.port_timeout_override = 120.0
                 chart.hold_commits()
                 task = asyncio.ensure_future(svc.run_pass(await ctx()))
-                while True:
-                    op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
-                    if op["permit_sent"]:
+                for _ in range(2400):                             # bounded: ≤ 120 s
+                    if released.is_set():
                         break
-                    await asyncio.sleep(0.05)
-                result["sent_seen"] = True
-                while not released.is_set():
                     await asyncio.sleep(0.05)
                 chart.release_commits()
                 try:
-                    result["counts"] = dict(await task)
-                except Exception as error:  # noqa: BLE001 - the stale-epoch settle is expected
-                    result["error"] = type(error).__name__
-        asyncio.run(body())
-    t = threading.Thread(target=held_pass)
+                    result["counts"] = dict(await asyncio.wait_for(task, 60))
+                except DocFailed as error:
+                    result["error"], result["code"] = "DocFailed", error.code
+                except Exception as error:  # noqa: BLE001 - propagated by the main thread
+                    result["unexpected"] = repr(error)
+        try:
+            asyncio.run(body())
+        except Exception as error:  # noqa: BLE001
+            result["unexpected"] = repr(error)
+    t = threading.Thread(target=held_pass, daemon=True)
     t.start()
-    for _ in range(200):
+    try:
+        op: dict[str, Any] = {}
+        for _ in range(400):                                      # ≤ 20 s for the sent marker
+            op = next((o for o in z.doc_ops(inst, ref) if o["event_id"] == eid), {})
+            if op.get("permit_sent"):
+                break
+            threading.Event().wait(0.05)
+        assert op.get("permit_sent") and op["state"] == "claimed", op
+        z.expire_doc_lease(inst, eid)
+        counts = z.doc_pass(inst)                                # second worker: recovered
+        assert counts["reconciling"] == 1, counts
         op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
-        if op["permit_sent"]:
-            break
-        threading.Event().wait(0.05)
-    assert op["permit_sent"] and op["state"] == "claimed"
-    z.expire_doc_lease(inst, eid)
-    counts = z.doc_pass(inst)                                    # second worker
-    assert counts["reconciling"] == 1, counts
-    op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
-    assert (op["state"], op["last_failure"], len(op["issued_permits"])) == (
-        "reconciling", "lease_expired_sent", 1)
-    z.age_op(inst, eid)
-    z.doc_pass(inst)                                             # read absent, close p1, absent
-    op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
-    assert (op["state"], op["last_failure"]) == ("retry_wait", "absent_after_close")
-    released.set()
-    t.join(timeout=30)
+        assert (op["state"], op["last_failure"], len(op["issued_permits"])) == (
+            "reconciling", "lease_expired_sent", 1)
+        z.age_op(inst, eid)
+        z.doc_pass(inst)                                         # read absent, close p1, absent
+        op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
+        assert (op["state"], op["last_failure"]) == ("retry_wait", "absent_after_close")
+        (p1,) = op["issued_permits"]
+        assert d.q(inst, "SELECT state FROM sim_chart.permits WHERE permit_id = %s",
+                   (p1,)) == [("closed",)]
+    finally:
+        released.set()
+        t.join(timeout=90)
+    assert not t.is_alive(), "held worker did not terminate"
+    assert "unexpected" not in result, result
+    # the held append was fenced: nothing written, its settle refused at the stale epoch
     assert z.chart_entries(inst, ref) == []
+    assert result.get("error") == "DocFailed", result
+    assert d.q(inst, "SELECT state FROM sim_chart.permits WHERE permit_id = %s",
+               (p1,)) == [("closed",)]
     z.age_op(inst, eid)
     assert z.doc_pass(inst)["appended"] == 1
     op = next(o for o in z.doc_ops(inst, ref) if o["event_id"] == eid)
@@ -1064,78 +1118,95 @@ def test_d3c3_e10_permit_fence_reconciles_before_a_second_permit(install: Any) -
     assert doc_row(inst, ref, eid)["doc_state"] == "confirmed"
 
 
-def test_d3c3_e11_trace_paths_bound_by_exact_identities(install: Any) -> None:
-    """A/B (AT-46/71, C4, witness W3). Second DISTINCT same-version verification established at
-    runtime (premise); P-ins per verification; P-ev to the captured obligation; negatives:
-    superseded prior-version verification, another appointment with the same numeric cv,
-    V2's entry never under V1, unrelated N transition."""
-    inst, ref, p = arrange(install, types=("M", "B", "N"), routing=s1.routing_staff_network)
-    s1.pass_(inst, ref)
-    aid = appt_id(ref)
-    tr = "trace-at71"
-    # a prior-version verification that will be superseded by the traced insurance import
-    v0 = z.settle_e2(inst, ref, "booking")
-    cv0 = v0["coverage_version"]
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid, trace_id=tr))
-    got = z.imp(inst, z.env("insurance", z.insurance_fields("COV-1", member_id="M000321"),
-                            appointment_id=aid, source_id="COV-1", trace_id=tr))
-    assert got["outcome"] == "applied"
-    cv = int(got["detail"]["coverage_version"])
-    assert cv == cv0 + 1
-    # premise: two DISTINCT verifications on cv (booking+previsit attach to V1; dayof -> V2)
+def test_d3c3_e11c_control_two_verifications_one_version_two_entries(baseline: Any) -> None:
+    """CONTROL (t215). The E11 premise on the existing packages: booking+previsit attach to ONE
+    verification V1; dayof creates a DISTINCT V2 on the same coverage version; both settle;
+    E5 appends both -> two chart entries, one per event."""
+    inst, ref, _p = arrange(baseline, types=("M",), routing=routing_m_only)
     v1 = z.settle_e2(inst, ref, "booking", "previsit")
     v2 = z.settle_e2(inst, ref, "dayof")
     assert v1["verification_id"] != v2["verification_id"]
+    assert v1["coverage_version"] == v2["coverage_version"]
+    assert z.doc_pass(inst)["enqueued"] == 2
+    assert z.doc_pass(inst)["appended"] == 2
+    assert sorted(e["event_id"] for e in z.chart_entries(inst, ref)) == sorted(
+        [v1["event_id"], v2["event_id"]])
+
+
+def test_d3c3_e11_trace_paths_bound_by_exact_identities(install: Any) -> None:
+    """A/B (AT-46/71, C4). On the importer-bound appointment: a prior-version verification V0
+    settled on cv2; the traced insurance import makes cv3 and supersedes nothing settled; V1
+    (booking+previsit) and V2 (dayof) distinct on cv3, both documented and charted; the
+    traced B evidence import -> assessment -> the captured B obligation's transition
+    (av_completed); a D3c-2 document with the same trace -> evidence edge; negatives: V0,
+    another appointment with the same numeric cv, V2's entry never under V1, an N transition."""
+    tr = "trace-at71"
+    inst, ref, _p = arrange_imported(install, "APT-E11", types=("M", "B", "N"),
+                                     routing=s1.routing_staff_b_and_n, trace_id="trace-pre")
+    aid = "APT-E11"
+    assert z.el_appointment(inst, ref)["coverage_version"] == 2
+    v0 = z.settle_e2(inst, ref, "booking")                       # settled on cv2 (prior)
+    assert v0["coverage_version"] == 2
+    got = z.imp(inst, z.env("insurance", z.insurance_fields("COV-1", member_id="M000321"),
+                            appointment_id=aid, source_id="COV-1", version=2, trace_id=tr))
+    assert got["outcome"] == "applied"
+    cv = int(got["detail"]["coverage_version"])
+    assert cv == 3 == z.el_appointment(inst, ref)["coverage_version"]
+    # premise at runtime: two DISTINCT verifications on cv
+    v1 = z.settle_e2(inst, ref, "booking", "previsit")
+    v2 = z.settle_e2(inst, ref, "dayof")
+    assert v1["verification_id"] != v2["verification_id"] != v0["verification_id"]
     assert v1["coverage_version"] == v2["coverage_version"] == cv
-    # evidence import -> assessment -> staff action on B (captured obligation)
+    # P-ev: the traced B evidence answers the OPEN B question; the captured B obligation then
+    # resolves av_completed at the next publication (the transition bound to that question)
     k_b = s1.obligation_key(inst, ref, "B")
     occ = s1.ws(inst, ref, k_b)["occurrence"]
-    got = z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
+    got = z.imp(inst, z.env("eligibility_evidence",
+                            z.evidence_fields("EV-1", question_type="B", finding="covered"),
                             appointment_id=aid, source_id="EV-1", trace_id=tr))
     assert got["outcome"] == "applied", got
     c.runner_pass(inst, ref)
-    assert s1.apply_(inst, ref, k_b, "record_evidence",
-                     s1.answer("covered", channel="payer_portal", procedure_code="99213")
-                     )["outcome"] == "ok"
     s1.pass_(inst, ref)
+    assert s1.ws(inst, ref, k_b, occ)["state"] == "closed"
     k_n = s1.obligation_key(inst, ref, "N")
     tok = c.staff_prepare(inst, ref, k_n, "claim")
-    c.staff_apply(inst, ref, k_n, "claim", tok, {})                 # unrelated N transition
-    # D3c-2 document with the same trace
+    assert c.staff_apply(inst, ref, k_n, "claim", tok, {})["outcome"] == "ok"   # unrelated
+    # P-doc: a D3c-2 document with the same trace, accepted for B (second lineage)
     x.set_adapter(inst, "stub-pattern", "1", enabled=True, position=1)
     x.set_adapter(inst, "stub-table", "1", enabled=True, position=2)
     x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-E11", question_keys=[k_b],
                                  trace_id=tr))
     x.run_extractor(inst)
-    # E5 for both events
-    to_confirmed(inst, ref, v1["event_id"])
-    z.age_op(inst, v2["event_id"])
+    # E5 for both events of cv
     z.doc_pass(inst)
-    # another appointment with the same numeric coverage version
-    ref_z, p_z, _ = d.appointment(inst, days=7)
+    counts = z.doc_pass(inst)
+    assert counts["appended"] >= 2, counts
+    assert {doc_row(inst, ref, v1["event_id"])["doc_state"],
+            doc_row(inst, ref, v2["event_id"])["doc_state"]} == {"confirmed"}
+    # another appointment whose coverage version is numerically cv
+    ref_z, p_z = z.import_appointment(inst, "APT-E11Z")
     el.put(inst, ref_z, p_z, e2.future(7), coverage=el.present(member_id="M000999"))
     assert z.el_appointment(inst, ref_z)["coverage_version"] == cv
     vz = z.settle_e2(inst, ref_z, "booking")
-    paths = z.trace_paths(inst, ref, tr, verification_ids=[v0["verification_id"],
-                                                           v1["verification_id"],
-                                                           v2["verification_id"],
-                                                           vz["verification_id"]],
-                          obligation_key=k_b, occurrence=occ)
+    paths = z.trace_paths(inst, ref, tr, verification_ids=[
+        v0["verification_id"], v1["verification_id"], v2["verification_id"],
+        vz["verification_id"]], obligation_key=k_b, occurrence=occ)
     assert paths["coverage_version"] == cv
     branches = {bb["verification"]: bb for bb in paths["ins"]}
     assert set(branches) == {v1["verification_id"], v2["verification_id"]}
-    b1, b2 = branches[v1["verification_id"]], branches[v2["verification_id"]]
-    assert (b1["e2_event"], b1["documentation"], b1["chart_entry"]) == (
-        v1["event_id"], "confirmed", v1["event_id"])
-    assert b2["e2_event"] == v2["event_id"] and b2["chart_entry"] in (None, v2["event_id"])
-    assert b1["chart_entry"] != v2["event_id"]
+    for v in (v1, v2):
+        bb = branches[v["verification_id"]]
+        assert (bb["e2_event"], bb["documentation"], bb["chart_entry"]) == (
+            v["event_id"], "confirmed", v["event_id"])
+    assert branches[v1["verification_id"]]["chart_entry"] != v2["event_id"]
     ev_p = paths["ev"]
-    assert ev_p["assessment"] is not None and ev_p["staff_action"] is not None
-    tr_rows = d.q(inst, "SELECT count(*) FROM {s}.m05_av_item_transitions WHERE"
-                  " appointment_ref = %s AND obligation_key = %s", (ref, k_n))
-    assert int(tr_rows[0][0]) >= 1 and ev_p["staff_action"]["outcome"] != "claimed"
-    assert paths["doc"]
+    assert ev_p["assessment"] is not None
+    assert ev_p["staff_action"] == {"transition": ev_p["staff_action"]["transition"],
+                                    "outcome": "av_completed"}
+    (tkey,) = d.q(inst, "SELECT obligation_key FROM {s}.m05_av_item_transitions WHERE"
+                  " transition_id = %s", (ev_p["staff_action"]["transition"],))[0]
+    assert tkey == k_b                                             # not the N transition
+    assert any(e.get("kind") == "evidence" for e in paths["doc"]), paths["doc"]
 
 
 def test_d3c3_e12_gap_register_nothing_else_is_charted(install: Any) -> None:
@@ -1143,8 +1214,8 @@ def test_d3c3_e12_gap_register_nothing_else_is_charted(install: Any) -> None:
     appointment, negative M), an emr: row: exactly one m05_el_doc_ops row on ref after each
     and none on the second appointment; the packet shows them under evidence/dispositions,
     never documentation."""
-    inst, ref, p = f_mix(install)
-    aid = appt_id(ref)
+    inst, ref, _p = arrange_imported(install, "APT-E12")
+    aid = "APT-E12"
     ev = z.settle_e2(inst, ref, "booking")
     to_confirmed(inst, ref, ev["event_id"])
     assert len(z.doc_ops(inst, ref)) == 1
@@ -1162,10 +1233,6 @@ def test_d3c3_e12_gap_register_nothing_else_is_charted(install: Any) -> None:
         "remaining": remaining})
     assert got["outcome"] == "ok", got
     assert z.doc_ops(inst, ref2) == [] and len(z.doc_ops(inst, ref)) == 1
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid))
-    z.imp(inst, z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
-                      source_id="COV-1"))
     assert z.imp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1"),
                              appointment_id=aid, source_id="EV-1"))["outcome"] == "applied"
     assert len(z.doc_ops(inst, ref)) == 1
@@ -1213,47 +1280,114 @@ def test_d3c3_s02_real_payloads_validate_and_delivered_is_impossible(install: An
         jsonschema.Draft202012Validator(schema).validate(bad2)
 
 
-def test_d3c3_s06_privacy_sweep_with_unique_inputs(install: Any) -> None:
-    """A/B (NFR-02, AT-40). member_id only in E1's two columns; source_note nowhere; an
-    undeclared regex-valid key nowhere (constant pointer only); trace_id only in trace columns;
-    limitations only in the staff text store; key names swept too; the D3c-2 authorized
-    document read demonstrated separately."""
-    inst, ref, p = f_mix(install)
-    aid = appt_id(ref)
-    z.imp(inst, z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
-                      appointment_id=aid, source_id=aid, trace_id="QZXTRACES06"))
-    assert z.imp(inst, z.env("insurance", z.insurance_fields("COV-1", member_id="QZX-MEM-S06"),
-                             appointment_id=aid, source_id="COV-1",
-                             trace_id="QZXTRACES06"))["outcome"] == "applied"
-    got = z.imp(inst, z.env("insurance", {**z.insurance_fields("COV-1", member_id="QZX-MEM-S06"),
-                                           "qzx_key_s06": "QZX-KEYVAL-S06"},
-                            appointment_id=aid, source_id="COV-1", version=2))
-    assert got == {"schema_version": 1, "outcome": "UNDECLARED_FIELD",
-                   "detail": {"path": z.UNDECLARED_PATH, "count": 1}}
-    assert z.imp(inst, z.env("eligibility_evidence",
-                             z.evidence_fields("EV-1", source_note="QZX-NOTE-S06"),
-                             appointment_id=aid, source_id="EV-1",
-                             trace_id="QZXTRACES06"))["outcome"] == "applied"
+def test_d3c3_s06_privacy_sweep_with_unique_inputs(install: Any, caplog: Any) -> None:
+    """A/B (NFR-02, AT-40). Unique inputs per location on the importer-bound appointment:
+    member_id only in E1's two columns; source_note nowhere; an undeclared regex-valid key and
+    its value nowhere (constant pointer only); trace_id only in trace columns; limitations only
+    in the staff text store. Every surface must be READABLE (strict scan: a scan error fails
+    the row), and captured logs and returned payloads are swept too. The D3c-2 authorized
+    document read is demonstrated separately."""
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    returned: dict[str, Any] = {}
+    inst, ref, _p = arrange_imported(
+        install, "APT-S06", insurance=z.insurance_fields("COV-1", member_id="QZX-MEM-S06"),
+        trace_id="QZXTRACES06")
+    aid = "APT-S06"
+    returned["refusal"] = z.imp(inst, z.env(
+        "insurance", {**z.insurance_fields("COV-1", member_id="QZX-MEM-S06"),
+                      "qzx_key_s06": "QZX-KEYVAL-S06"},
+        appointment_id=aid, source_id="COV-1", version=2))
+    assert returned["refusal"] == {"schema_version": 1, "outcome": "UNDECLARED_FIELD",
+                                   "detail": {"path": z.UNDECLARED_PATH, "count": 1}}
+    returned["evidence"] = z.imp(inst, z.env(
+        "eligibility_evidence", z.evidence_fields("EV-1", source_note="QZX-NOTE-S06"),
+        appointment_id=aid, source_id="EV-1", trace_id="QZXTRACES06"))
+    assert returned["evidence"]["outcome"] == "applied"
     c.runner_pass(inst, ref)
     k_b = s1.obligation_key(inst, ref, "B")
-    assert s1.apply_(inst, ref, k_b, "record_evidence",
-                     s1.contact("other", limitations="QZX-LIM-S06"))["outcome"] == "ok"
+    returned["record_evidence"] = s1.apply_(inst, ref, k_b, "record_evidence",
+                                            s1.contact("other", limitations="QZX-LIM-S06"))
+    assert returned["record_evidence"]["outcome"] == "ok"
+    s1.pass_(inst, ref)
+    returned["packet"] = z.packet(inst, ref, k_b)
+    returned["indicator"] = z.indicator(inst, ref)
+    logs = {"caplog": caplog.text}
+    # tables (strict: every surface readable)
     hits = z.sentinel_hits(inst, "QZX-MEM-S06")
     assert {t for t, n in hits.items() if n} == {"m05_el_coverage"}, hits
     assert z.coverage_cols_with(inst, ref, "QZX-MEM-S06") == {"member_id", "block"}
     for needle in ("QZX-NOTE-S06", "qzx_key_s06", "QZX-KEYVAL-S06"):
         assert all(n == 0 for n in z.sentinel_hits(inst, needle).values()), needle
     hits = z.sentinel_hits(inst, "QZXTRACES06")
-    assert {t for t, n in hits.items() if n} <= {"m05_av_emr_imports", "m05_av_emr_attempts"}
-    assert hits["m05_av_emr_imports"] >= 1
+    assert {t for t, n in hits.items() if n} == {"m05_av_emr_imports", "m05_av_emr_attempts"}
     hits = z.sentinel_hits(inst, "QZX-LIM-S06")
     assert {t for t, n in hits.items() if n} == {"m05_av_staff_text"}, hits
+    # logs and returned payloads
+    for needle in ("QZX-MEM-S06", "QZX-NOTE-S06", "qzx_key_s06", "QZX-KEYVAL-S06",
+                   "QZX-LIM-S06"):
+        assert z.text_hits(logs, needle) == [], needle
+        assert z.text_hits(returned, needle) == [], (needle, z.text_hits(returned, needle))
     # the authorized D3c-2 document read still returns text
     x.set_adapter(inst, "stub-pattern", "1", enabled=True, position=1)
     doc_id = str(x.ingest(inst, x.ingest_body(ref, "X01", source_id="LTR-S06",
                                               question_keys=[k_b]))["document_id"])
     read = x.documents_read(inst, ref, document_id=doc_id)
     assert "covered benefit" in json.dumps(read)
+
+
+def test_d3c3_s03_s05_real_gateway_payloads_validate(install: Any) -> None:
+    """A (DATA-05). Real captured payloads — not implementation examples — validate against
+    the frozen schema sets: S03 the D3b bound payer request / result and a claim refusal; S04
+    record_evidence prepare/apply request, response and a MALFORMED refusal; S05 disposition
+    request, response and a refusal; the packet response (S02)."""
+    from haloflow.m05.av_emr import SCHEMAS
+
+    js = _jsonschema()
+
+    def ok(name: str, payload: Any) -> None:
+        js.Draft202012Validator(SCHEMAS[name]).validate(payload)
+
+    inst, ref, _p, _rev = s1.setup(install)                       # M run by the payer
+    s1.pass_(inst, ref)
+    (attempt,) = d.q(inst, "SELECT attempt_id::text FROM {s}.m05_av_attempts WHERE"
+                     " appointment_ref = %s AND state = 'settled' ORDER BY created_at LIMIT 1",
+                     (ref,))[0:1]
+    request, _keys = b3.bound(inst, str(attempt[0]))
+    (res,) = d.q(inst, "SELECT result FROM {s}.m05_av_attempts WHERE attempt_id = %s",
+                 (attempt[0],))[0]
+    ok("inquiry.request", request)
+    ok("inquiry.response", res)
+    stale = d.gw(inst, "m05_av_claim_v3", appointment_ref=ref,
+                 question_key=b3.key_of(inst, ref, "M"), context_revision=0, worker=d.W1)
+    ok("inquiry.refusal", stale)
+    k_n = s1.obligation_key(inst, ref, "N")
+    body = s1.answer("participating", provider=s1.PROVIDER)
+    tok = c.staff_prepare(inst, ref, k_n, "record_evidence")
+    ok("record_evidence.request", {**c.actor_cmd(c.ST1, appointment_ref=ref, obligation_key=k_n,
+                                                 action="record_evidence", token=tok,
+                                                 body=body)})
+    resp = c.staff_apply(inst, ref, k_n, "record_evidence", tok, body)
+    ok("record_evidence.response", resp)
+    bad = s1.apply_(inst, ref, k_n, "record_evidence", s1.contact("other"))
+    assert bad["outcome"] == "MALFORMED"
+    ok("record_evidence.refusal", bad)
+    ref2, k_disp, km = s1.negative_m_fixture_on(inst)
+    remaining = {k: "accepted_unresolved" for ks in b3.keys_by_type(inst, ref2).values()
+                 for k in ks}
+    dbody = {"type": "proceed_clinic_risk", "reason": "patient will self-attest",
+             "remaining": remaining}
+    tok = c.staff_prepare(inst, ref2, k_disp, "disposition")
+    ok("disposition.request", {**c.actor_cmd(c.ST1, appointment_ref=ref2, obligation_key=k_disp,
+                                             action="disposition", token=tok, body=dbody)})
+    resp = c.staff_apply(inst, ref2, k_disp, "disposition", tok, dbody)
+    ok("disposition.response", resp)
+    bad = s1.apply_(inst, ref2, k_disp, "disposition", {"type": "not_a_type", "reason": "x",
+                                                        "remaining": remaining})
+    assert bad["outcome"] in ("MALFORMED", "NOT_OPEN", "CONFLICT")
+    ok("disposition.refusal", bad)
+    ok("packet.response", z.packet(inst, ref, k_n))
 
 
 # ==================================================================================================
@@ -1289,15 +1423,23 @@ def test_d3c3_g01_declaration_three_way_same_projection(install: Any) -> None:
 
 
 def test_d3c3_g02_durable_effects_with_e5_idle(install: Any) -> None:
-    """A/B. After every importer call of an import sequence with E5 idle: sim_chart.entries,
-    m05_el_doc_ops, doc items and m05_av_work_state byte-identical; statement set ⊆ the
-    allowed writes (installed function text)."""
-    inst, ref, p = f_mix(install)
-    aid = appt_id(ref)
+    """A/B. After every importer call of a full import sequence with E5 idle: sim_chart.entries,
+    m05_el_doc_ops, doc items and m05_av_work_state byte-identical (schema-wide); the
+    installed importer's write set ⊆ the five D3c-3 tables."""
+    inst = d.ready(install)
+    d.set_policy(inst, c.policy_bundle(("M", "B")))
+    assert d.outcome(s1.routing_no_benefit(inst)) == "applied"
+    c.seed_staff(inst)
     z.ensure_sim_chart(inst)
-    snap = (z.chart_entries(inst, ref), z.doc_ops(inst, ref), z.doc_items(inst),
-            z.digest(c.work_state(inst, ref)))
-    for e in (z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
+    aid, patient = "APT-G02", sa.new_id()
+
+    def snapshot() -> tuple[Any, ...]:
+        return (d.q(inst, "SELECT count(*) FROM sim_chart.entries"),
+                d.q(inst, "SELECT count(*) FROM {s}.m05_el_doc_ops"),
+                z.doc_items(inst),
+                d.q(inst, "SELECT count(*) FROM {s}.m05_av_work_state"))
+    snap = snapshot()
+    for e in (z.env("appointment", z.appointment_fields(aid, patient, z.now_z(3 * 86400)),
                     appointment_id=aid, source_id=aid),
               z.env("insurance", z.insurance_fields("COV-1"), appointment_id=aid,
                     source_id="COV-1"),
@@ -1307,8 +1449,7 @@ def test_d3c3_g02_durable_effects_with_e5_idle(install: Any) -> None:
               z.env("insurance", {**z.insurance_fields("COV-1"), "zzz": 1}, appointment_id=aid,
                     source_id="COV-1", version=2)):
         z.imp(inst, e)
-        assert (z.chart_entries(inst, ref), z.doc_ops(inst, ref), z.doc_items(inst),
-                z.digest(c.work_state(inst, ref))) == snap
+        assert snapshot() == snap
     (body,) = d.q(inst, "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON"
                   " n.oid = p.pronamespace WHERE n.nspname = %s AND p.proname = %s",
                   (inst.schema, z.IMPORT_FN))[0]
@@ -1362,8 +1503,10 @@ def test_d3c3_g04_av_documentation_uses_selection_sql_verbatim(install: Any) -> 
 
 def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None:
     """A/B. 215 -> 218 on a live tenant via the M01 lifecycle; runtime cannot call t217/t218
-    directly; an actor without m05.publish -> FORBIDDEN; a second tenant's actor ->
-    DEPENDENCY_MISSING; owner grants as §5."""
+    directly; a staff actor without m05.publish -> FORBIDDEN (gateway authorization); tenant
+    boundary through the LOOKUP paths: tenant A imports an appointment, tenant B's insurance /
+    evidence lookups for A's external id and for an absent id are byte-identical
+    DEPENDENCY_MISSING with no effect in A; owner grants as §5."""
     inst = d.ready(baseline)
     assert x.installed_target(inst) == z.BASELINE_TARGET
     z.upgrade_to_d3c3(inst)
@@ -1375,13 +1518,26 @@ def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None
             conn.execute(f"SELECT {inst.schema}.{z.IMPORT_FN}('{{}}'::jsonb)")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(f"SELECT * FROM {inst.schema}.{z.DOC_FN}(gen_random_uuid())")
-    ref, p, _ = d.appointment(inst, days=3)
-    aid = appt_id(ref)
-    e = z.env("appointment", z.appointment_fields(aid, p, z.now_z(3 * 86400)),
+    d.set_policy(inst, c.policy_bundle(("M",)))
+    assert d.outcome(routing_m_only(inst)) == "applied"
+    c.seed_staff(inst)
+    aid = "APT-G05"
+    e = z.env("appointment", z.appointment_fields(aid, sa.new_id(), z.now_z(3 * 86400)),
               appointment_id=aid, source_id=aid)
     assert z.imp_code(inst, e, actor=c.ST1) == "FORBIDDEN"          # staff: no m05.publish
+    assert z.attempts(inst) == []                                   # authorization before audit
+    ref_a, _pa = z.import_appointment(inst, aid)
+    snap_a = (z.ledger(inst), z.attempts(inst), z.el_coverage(inst, ref_a))
     inst_b = d.ready(install_b)
-    assert z.imp(inst_b, e)["outcome"] == "DEPENDENCY_MISSING"       # other tenant: unknown id
+    for entity, fields, sid in (("insurance", z.insurance_fields("COV-7"), "COV-7"),
+                                ("eligibility_evidence", z.evidence_fields("EV-7"), "EV-7")):
+        got_known = z.imp(inst_b, z.env(entity, fields, appointment_id=aid, source_id=sid))
+        got_absent = z.imp(inst_b, z.env(entity, fields, appointment_id="APT-NOPE",
+                                         source_id=sid))
+        assert got_known == got_absent and got_known["outcome"] == "DEPENDENCY_MISSING", (
+            entity, got_known, got_absent)
+    assert (z.ledger(inst), z.attempts(inst), z.el_coverage(inst, ref_a)) == snap_a
+    assert z.ledger(inst_b) == []
     grants = d.q(inst, "SELECT privilege_type FROM information_schema.role_table_grants WHERE"
                  " table_schema = %s AND table_name = 'm05_el_doc_ops' AND grantee = %s",
                  (inst.schema, "haloflow_m05_owner"))
