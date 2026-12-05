@@ -1684,8 +1684,11 @@ def test_d3c3_g04_av_documentation_uses_selection_sql_verbatim(install: Any) -> 
 
 
 def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None:
-    """A/B. 215 -> 218 on a live tenant via the M01 lifecycle; runtime cannot call t217/t218
-    directly; a staff actor without m05.publish -> FORBIDDEN (gateway authorization); tenant
+    """A/B. 215 -> 218 on a live tenant via the M01 lifecycle; runtime holds EXECUTE on the t217
+    gateway ONLY and cannot reach the t216 helpers / tables or the t218 helpers directly
+    (technical correction accepted by Codex, GREEN v1 review G05: this REPLACES the original
+    impossible assertion "runtime cannot call t217"); a staff actor without m05.publish ->
+    FORBIDDEN (gateway authorization); tenant
     boundary through the LOOKUP paths: tenant A imports an appointment, tenant B's insurance /
     evidence lookups for A's external id and for an absent id are byte-identical
     DEPENDENCY_MISSING with no effect in A; owner grants as §5."""
@@ -1702,7 +1705,8 @@ def test_d3c3_g05_upgrade_and_permissions(baseline: Any, install_b: Any) -> None
     assert x.installed_target(inst) == z.D3C3_TARGET
     (n,) = d.q(inst, "SELECT count(*) FROM {s}.m05_av_emr_declarations")[0]
     assert int(n) == 1
-    # GREEN HARNESS CORRECTION (proposed): t217 is the runtime GATEWAY - `imp` itself calls it
+    # GREEN HARNESS CORRECTION (accepted, Codex GREEN v1 review): t217 is the runtime
+    # GATEWAY - `imp` itself calls it
     # as haloflow_runtime (`sa.call`), and the test login INHERITS haloflow_runtime, so "runtime
     # cannot call t217" contradicts every import row. The direct paths that must be closed to
     # runtime are the t216 owner helpers and tables (and t218, below); runtime's only t217

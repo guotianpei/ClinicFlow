@@ -358,7 +358,10 @@ def job_file(install: d.D3AInstall, payer: FileSimPayer, ref: str, key: str, wor
     receipt is written, the reply not yet settled) by writing the barrier FILE; a D3c
     install (D3c target) is carried as `composition` so the fresh process composes it."""
     path = path or payer.path.with_name(f"job-{worker[-4:]}-{uuid.uuid4().hex[:8]}.json")
-    composition = "d3c" if int(getattr(install, "runtime_target", 0)) >= 205 else "d3b"
+    target = int(getattr(install, "runtime_target", 0))
+    # D3c-3 GREEN v1r1 (F5, disclosed): a t218 tenant composes the t218 registry in the fresh
+    # process, as its in-process runtimes do; installs below t218 keep their composition
+    composition = "d3c3" if target >= 218 else "d3c" if target >= 205 else "d3b"
     path.write_text(json.dumps({
         "admin": install.ids.admin, "logins": dict(install.ids.logins),
         "tenant": list(install.tenant), "ref": ref, "key": key, "worker": worker,
