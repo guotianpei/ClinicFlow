@@ -1,0 +1,1188 @@
+{
+  "$comment": "SYNTHETIC simulated CGM eMDs declaration v1 (D3c-3). Generated from haloflow.m05.av_emr; do not edit by hand.",
+  "declaration": {
+    "connector": "cgm-emds-simulated",
+    "declaration_version": 1,
+    "entities": {
+      "appointment": {
+        "consumer": "m05_directory_v4 appointment_put",
+        "fields": {
+          "appointment_id": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "confirmation": {
+            "enum": [
+              "confirmed",
+              "not_confirmed",
+              "unknown"
+            ],
+            "kind": "enum",
+            "required": true
+          },
+          "department_ref": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "department_tz": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "patient_first_name": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "patient_ref": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "provider_ref": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "source_status": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "start_at": {
+            "kind": "instant",
+            "required": true
+          },
+          "status": {
+            "enum": [
+              "booked",
+              "cancelled",
+              "replaced"
+            ],
+            "kind": "enum",
+            "required": true
+          }
+        },
+        "reconciliation": "last writer by source_version; an older revision is recorded superseded_on_arrival and changes nothing",
+        "timing": "snapshot at import",
+        "versions": "source_version per appointment"
+      },
+      "eligibility_evidence": {
+        "consumer": "av_append (source_class emr)",
+        "fields": {
+          "coverage_id": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "evidence_id": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "observed_at": {
+            "kind": "instant",
+            "required": true
+          },
+          "question_type": {
+            "enum": [
+              "M",
+              "B",
+              "N",
+              "A"
+            ],
+            "kind": "enum",
+            "required": true
+          },
+          "result": {
+            "kind": "result",
+            "required": true
+          },
+          "source_note": {
+            "kind": "text",
+            "max_length": 1024,
+            "required": false
+          }
+        },
+        "readability": "unconfirmed",
+        "reconciliation": "as appointment; av_append supersedes by highest earlier version",
+        "timing": "observation at import",
+        "versions": "source_version per evidence id"
+      },
+      "insurance": {
+        "consumer": "m05_el_intake put (E1 coverage block)",
+        "fields": {
+          "coverage_id": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "member_id": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "text",
+            "max_length": 64,
+            "required": false,
+            "required_when": {
+              "equals": "present",
+              "field": "state"
+            }
+          },
+          "patient_dob": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "date",
+            "required": false,
+            "required_when": {
+              "equals": "present",
+              "field": "state"
+            }
+          },
+          "patient_name": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "text",
+            "max_length": 64,
+            "required": false,
+            "required_when": {
+              "equals": "present",
+              "field": "state"
+            }
+          },
+          "payer_id": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "text",
+            "max_length": 64,
+            "required": false,
+            "required_when": {
+              "equals": "present",
+              "field": "state"
+            }
+          },
+          "relationship": {
+            "enum": [
+              "self",
+              "dependent"
+            ],
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "enum",
+            "required": false,
+            "required_when": {
+              "equals": "present",
+              "field": "state"
+            }
+          },
+          "state": {
+            "enum": [
+              "present",
+              "none"
+            ],
+            "kind": "enum",
+            "required": true
+          },
+          "subscriber_dob": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "date",
+            "nullable": true,
+            "required": false,
+            "required_when": {
+              "equals": "dependent",
+              "field": "relationship"
+            }
+          },
+          "subscriber_member_id": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "text",
+            "max_length": 64,
+            "nullable": true,
+            "required": false,
+            "required_when": {
+              "equals": "dependent",
+              "field": "relationship"
+            }
+          },
+          "subscriber_name": {
+            "forbidden_when": {
+              "equals": "none",
+              "field": "state"
+            },
+            "kind": "text",
+            "max_length": 64,
+            "nullable": true,
+            "required": false,
+            "required_when": {
+              "equals": "dependent",
+              "field": "relationship"
+            }
+          }
+        },
+        "reconciliation": "as appointment",
+        "timing": "snapshot at import",
+        "versions": "source_version per coverage"
+      },
+      "order": {
+        "consumer": "m05_av_services_put (one services[] element)",
+        "fields": {
+          "category": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          },
+          "confirmed": {
+            "kind": "boolean",
+            "required": true
+          },
+          "order_id": {
+            "kind": "text",
+            "max_length": 128,
+            "required": true
+          },
+          "procedure_code": {
+            "kind": "text",
+            "max_length": 16,
+            "required": false
+          },
+          "service_id": {
+            "kind": "text",
+            "max_length": 64,
+            "required": true
+          }
+        },
+        "reconciliation": "as appointment; every staged order of the appointment is sent",
+        "timing": "snapshot at import",
+        "versions": "source_version per order"
+      }
+    },
+    "environment": "simulated",
+    "gap_register": [
+      "av",
+      "staff",
+      "document",
+      "emr",
+      "disposition"
+    ],
+    "reconciliation": "identity (entity, source_id) per tenant, bound to one appointment_id; a correction is a higher source_version",
+    "result": {
+      "findings": {
+        "A": [
+          "required",
+          "not_required",
+          "conditional"
+        ],
+        "B": [
+          "covered",
+          "excluded"
+        ],
+        "M": [
+          "active",
+          "inactive"
+        ],
+        "N": [
+          "participating",
+          "not_participating"
+        ]
+      },
+      "statuses": [
+        "available",
+        "absent",
+        "inaccessible",
+        "pending",
+        "failed"
+      ]
+    },
+    "write_back": {
+      "contract": [
+        "summary",
+        "source_dates",
+        "unresolved_questions",
+        "disposition",
+        "own_note_marker"
+      ],
+      "executed": false,
+      "own_note_marker": "HALOFLOW-AV"
+    },
+    "writes": "none"
+  },
+  "envelope_schema": {
+    "$defs": {
+      "fields_appointment": {
+        "additionalProperties": false,
+        "properties": {
+          "appointment_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "confirmation": {
+            "enum": [
+              "confirmed",
+              "not_confirmed",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "department_ref": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "department_tz": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "patient_first_name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "patient_ref": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "provider_ref": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_status": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start_at": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "booked",
+              "cancelled",
+              "replaced"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "appointment_id",
+          "patient_ref",
+          "start_at",
+          "status",
+          "confirmation",
+          "department_tz",
+          "source_status",
+          "patient_first_name",
+          "provider_ref",
+          "department_ref"
+        ],
+        "type": "object"
+      },
+      "fields_eligibility_evidence": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "question_type": {
+                  "const": "M"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "result": {
+                  "properties": {
+                    "finding": {
+                      "enum": [
+                        "active",
+                        "inactive"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "question_type": {
+                  "const": "B"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "result": {
+                  "properties": {
+                    "finding": {
+                      "enum": [
+                        "covered",
+                        "excluded"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "question_type": {
+                  "const": "N"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "result": {
+                  "properties": {
+                    "finding": {
+                      "enum": [
+                        "participating",
+                        "not_participating"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "question_type": {
+                  "const": "A"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "result": {
+                  "properties": {
+                    "finding": {
+                      "enum": [
+                        "required",
+                        "not_required",
+                        "conditional"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "coverage_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidence_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "observed_at": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "type": "string"
+          },
+          "question_type": {
+            "enum": [
+              "M",
+              "B",
+              "N",
+              "A"
+            ],
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/$defs/result"
+          },
+          "source_note": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_id",
+          "coverage_id",
+          "question_type",
+          "observed_at",
+          "result"
+        ],
+        "type": "object"
+      },
+      "fields_insurance": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "present"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "required": [
+                "payer_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "payer_id"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "present"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "required": [
+                "member_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "member_id"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "present"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "required": [
+                "relationship"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "relationship"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "present"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "required": [
+                "patient_name"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "patient_name"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "present"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "required": [
+                "patient_dob"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "patient_dob"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "relationship": {
+                  "const": "dependent"
+                }
+              },
+              "required": [
+                "relationship"
+              ]
+            },
+            "then": {
+              "properties": {
+                "subscriber_name": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "subscriber_name"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "subscriber_name"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "relationship": {
+                  "const": "dependent"
+                }
+              },
+              "required": [
+                "relationship"
+              ]
+            },
+            "then": {
+              "properties": {
+                "subscriber_dob": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "subscriber_dob"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "subscriber_dob"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "relationship": {
+                  "const": "dependent"
+                }
+              },
+              "required": [
+                "relationship"
+              ]
+            },
+            "then": {
+              "properties": {
+                "subscriber_member_id": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "subscriber_member_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "none"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "subscriber_member_id"
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "coverage_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "member_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "patient_dob": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
+          "patient_name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "payer_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "relationship": {
+            "enum": [
+              "self",
+              "dependent"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "present",
+              "none"
+            ],
+            "type": "string"
+          },
+          "subscriber_dob": {
+            "anyOf": [
+              {
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subscriber_member_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subscriber_name": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "coverage_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "fields_order": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "order_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "procedure_code": {
+            "maxLength": 16,
+            "minLength": 1,
+            "type": "string"
+          },
+          "service_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "service_id",
+          "category",
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "else": {
+          "not": {
+            "required": [
+              "finding"
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "status": {
+              "const": "available"
+            }
+          }
+        },
+        "properties": {
+          "finding": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "available",
+              "absent",
+              "inaccessible",
+              "pending",
+              "failed"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "then": {
+          "required": [
+            "finding"
+          ]
+        },
+        "type": "object"
+      }
+    },
+    "$id": "urn:haloflow:d3c3:import.request:v1",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "source": {
+              "properties": {
+                "entity": {
+                  "const": "appointment"
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "fields": {
+              "$ref": "#/$defs/fields_appointment"
+            }
+          }
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "source": {
+              "properties": {
+                "entity": {
+                  "const": "insurance"
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "fields": {
+              "$ref": "#/$defs/fields_insurance"
+            }
+          }
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "source": {
+              "properties": {
+                "entity": {
+                  "const": "order"
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "fields": {
+              "$ref": "#/$defs/fields_order"
+            }
+          }
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "source": {
+              "properties": {
+                "entity": {
+                  "const": "eligibility_evidence"
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "fields": {
+              "$ref": "#/$defs/fields_eligibility_evidence"
+            }
+          }
+        }
+      }
+    ],
+    "properties": {
+      "appointment_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "declaration_version": {
+        "const": 1
+      },
+      "fields": {
+        "type": "object"
+      },
+      "observed_at": {
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+        "type": "string"
+      },
+      "provenance": {
+        "additionalProperties": false,
+        "properties": {
+          "author": {
+            "enum": [
+              "emr",
+              "haloflow"
+            ]
+          },
+          "marker": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "author",
+          "marker"
+        ],
+        "type": "object"
+      },
+      "schema": {
+        "const": "d3c3.import.v1"
+      },
+      "source": {
+        "additionalProperties": false,
+        "properties": {
+          "entity": {
+            "enum": [
+              "appointment",
+              "insurance",
+              "order",
+              "eligibility_evidence"
+            ]
+          },
+          "source_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_version": {
+            "maximum": 999999999,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entity",
+          "source_id",
+          "source_version"
+        ],
+        "type": "object"
+      },
+      "trace_id": {
+        "pattern": "^[A-Za-z0-9_-]{1,64}$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema",
+      "declaration_version",
+      "trace_id",
+      "source",
+      "appointment_id",
+      "provenance",
+      "observed_at",
+      "fields"
+    ],
+    "type": "object"
+  }
+}

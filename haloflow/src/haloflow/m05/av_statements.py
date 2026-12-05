@@ -98,3 +98,11 @@ D3C2_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
     DOCUMENT_REVIEW_KEY: (StatementMode.WRITE, STAFF_CAPABILITY,
                           "SELECT m05_av_document_review(%(command)s)"),
 })
+
+# D3c-3 (behind `include_d3c3`): the simulated CGM eMDs import under the publish capability
+# (the D3c-1 / D3c-2 ingest precedent).
+EMR_IMPORT_KEY: Final = "m05.verification.emr_import"
+D3C3_STATEMENTS: Final[StatementDefinitions] = MappingProxyType({
+    EMR_IMPORT_KEY: (StatementMode.WRITE, PUBLISH_CAPABILITY,
+                     "SELECT m05_av_emr_import(%(command)s)"),
+})
