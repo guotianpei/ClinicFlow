@@ -140,6 +140,7 @@ def test_d3c3_pr6_unanswered_m_representation(baseline: Any) -> None:
         "adequacy", "finding", "reason", "accepted", "rejected", "requiredness")}, default=str))
     assert m["adequacy"] == "missing" and not m.get("accepted")
     assert m.get("finding") in (None, "unknown")
+    assert z.m_tuple(inst, ref) == z.UNANSWERED_M                  # the I03 oracle (v1r4)
 
 
 def test_d3c3_pr7_documentation_work_oracle_and_protected_digests(baseline: Any) -> None:
@@ -159,3 +160,44 @@ def test_d3c3_pr7_documentation_work_oracle_and_protected_digests(baseline: Any)
     assert after["m05_el_case_events"] != before["m05_el_case_events"]
     assert after["m05_av_work_state"] == before["m05_av_work_state"]
     assert ev["event_id"]
+
+
+def test_d3c3_pr8_gimp_protection_detects_violations(baseline: Any) -> None:
+    """CONTROL (v1r4). The per-call guard `z.gimp` used by every I case detects (a) a strict
+    surface change (work state) inside a call, (b) a case-event change on a non-dispatch
+    outcome, (c) an in-place change of an EXISTING case event even on a relaxed applied
+    insurance dispatch; and (d) passes a call that changes nothing. Fake calls stand in for
+    the absent t217 on 215; nothing else of gimp is replaced."""
+    inst, ref, _p, _rev = s1.setup(baseline, types=("M", "B"), routing=s1.routing_no_benefit,
+                                   settle_b=False)
+    s1.pass_(inst, ref)
+    z.ensure_sim_chart(inst)
+    z.settle_e2(inst, ref, "booking")
+    assert c.work_state(inst, ref) and z.case_events(inst, ref)
+    env_ev = z.env("eligibility_evidence", z.evidence_fields("EV-P8"), appointment_id="APT-P8",
+                   source_id="EV-P8")
+    env_ins = z.env("insurance", z.insurance_fields("COV-P8"), appointment_id="APT-P8",
+                    source_id="COV-P8")
+
+    def noop(_i: Any, _e: dict[str, Any], **_k: Any) -> dict[str, Any]:
+        return {"outcome": "evidence_absent"}
+
+    def touch_work(i: Any, _e: dict[str, Any], **_k: Any) -> dict[str, Any]:
+        d.q(i, "UPDATE {s}.m05_av_work_state SET scope = scope ||"
+            " jsonb_build_object('probe', 1) WHERE appointment_ref = %s", (ref,))
+        return {"outcome": "evidence_absent"}
+
+    def touch_event(outcome: str) -> Any:
+        def f(i: Any, _e: dict[str, Any], **_k: Any) -> dict[str, Any]:
+            d.q(i, "UPDATE {s}.m05_el_case_events SET created_at = created_at"
+                " + interval '1 microsecond' WHERE appointment_ref = %s", (ref,))
+            return {"outcome": outcome}
+        return f
+
+    assert z.gimp(inst, env_ev, call=noop) == {"outcome": "evidence_absent"}       # (d)
+    with pytest.raises(AssertionError):                                             # (a)
+        z.gimp(inst, env_ev, call=touch_work)
+    with pytest.raises(AssertionError):                                             # (b)
+        z.gimp(inst, env_ev, call=touch_event("evidence_absent"))
+    with pytest.raises(AssertionError, match="case event changed or removed"):     # (c)
+        z.gimp(inst, env_ins, call=touch_event("applied"))

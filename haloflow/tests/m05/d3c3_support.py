@@ -517,6 +517,64 @@ def protected_surface_digests(install: Any) -> dict[str, str]:
     return out
 
 
+#: Case-event kinds E1 itself writes (`eligibility_units.py`: plan-time manual settlement
+#: `open_or_note`; `note_only` for coverage_changed / rescheduled / cancelled).
+E1_CASE_EVENT_KINDS = frozenset({"open_or_note", "note_only"})
+#: Import entities whose `applied` outcome dispatches into E1 (`appointment_put`,
+#: `m05_el_intake('put')`), which may legitimately append E1 case events.
+E1_DISPATCH_ENTITIES = frozenset({"appointment", "insurance"})
+
+
+def _case_event_rows(install: Any) -> dict[str, dict[str, Any]]:
+    rows = d.q(install, "SELECT row_to_json(t)::text, appointment_ref::text, kind FROM"
+               " {s}.m05_el_case_events t", None)
+    return {str(r[0]): {"appointment_ref": str(r[1]), "kind": str(r[2])} for r in rows}
+
+
+def gimp(install: Any, envelope: dict[str, Any], *, watch: tuple[Any, ...] = (),
+         call: Callable[..., dict[str, Any]] | None = None, **kw: Any) -> dict[str, Any]:
+    """`imp` under the G02 full-row protection (Codex red v1r3 review, finding 2): every
+    protected surface of `install` (and of every install in `watch`) is byte-identical after
+    the call. The one relaxation is legitimate E1 behaviour: when an appointment / insurance
+    import returns `applied` (an E1 dispatch), `m05_el_case_events` of `install` may gain rows,
+    but every pre-existing row stays byte-identical, every added row is on THIS import's
+    appointment, and every added kind is one E1 writes. Chart entries/permits, doc ops,
+    follow-up items, work state and dispositions stay strict on every call. `call` replaces
+    `imp` only in the PR-8 premise control that proves the oracle detects violations."""
+    targets = (install, *watch)
+    before = [protected_surface_digests(i) for i in targets]
+    ev_before = _case_event_rows(install)
+    got = (call or imp)(install, envelope, **kw)
+    entity = envelope["source"]["entity"]
+    relax = entity in E1_DISPATCH_ENTITIES and got.get("outcome") == "applied"
+    for n, (i, b) in enumerate(zip(targets, before, strict=True)):
+        after = protected_surface_digests(i)
+        for surface, value in b.items():
+            if n == 0 and relax and surface == "m05_el_case_events":
+                continue
+            assert after[surface] == value, (surface, entity, got)
+    if relax:
+        ev_after = _case_event_rows(install)
+        assert set(ev_before) <= set(ev_after), ("case event changed or removed", got)
+        added = [ev_after[k] for k in set(ev_after) - set(ev_before)]
+        if added:
+            ref = appointment_ref_for(install, envelope["appointment_id"])
+            assert all(a["appointment_ref"] == ref for a in added), (added, ref)
+            assert all(a["kind"] in E1_CASE_EVENT_KINDS for a in added), added
+    return got
+
+
+def m_tuple(install: Any, ref: str) -> tuple[Any, ...]:
+    """(adequacy, finding, reason, accepted) of the single M question on the current
+    assessment — PR-6 pins the unanswered value ('missing', 'unknown', 'answer_absent', [])."""
+    result = x.assessment(install, ref, int(d.current(install, ref)[0]))
+    (m,) = [q for q in x.qmap(result).values() if q["type"] == "M"]
+    return (m.get("adequacy"), m.get("finding"), m.get("reason"), m.get("accepted"))
+
+
+UNANSWERED_M: Final[tuple[Any, ...]] = ("missing", "unknown", "answer_absent", [])
+
+
 def doc_items(install: Any, ref: str | None = None) -> list[dict[str, Any]]:
     return _rows(install, "SELECT i.item_id::text, i.state, i.outcome_code, i.version FROM"
                  " {s}.m05_followup_items i JOIN {s}.m05_el_doc_ops o ON o.item_id = i.item_id"
