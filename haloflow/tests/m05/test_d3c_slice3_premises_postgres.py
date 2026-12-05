@@ -13,6 +13,9 @@ corrected against them. Each control pins ONE existing contract the D3c-3 rows d
   `contacts[].limitations` (and nowhere else in the packet); the indicator never carries it.
 - PR-5 after a successful disposition, a second prepare on the same obligation raises
   NOT_OPEN (the refusal is an exception, not a dict).
+- PR-7 `m05_av_work_state.obligation_type` exists and a direct count of documentation rows is
+  0 on an F-MIX fixture (the E01/E02 oracle; `d3c_support.work_state` does not project it);
+  `protected_surface_digests` reads every protected surface on the baseline (G02 oracle).
 - PR-6 the published assessment's representation of an UNANSWERED M question (the shape I03's
   non-answer assertions use): adequacy `missing`, no accepted lineage, reason `answer_absent`.
 """
@@ -137,3 +140,22 @@ def test_d3c3_pr6_unanswered_m_representation(baseline: Any) -> None:
         "adequacy", "finding", "reason", "accepted", "rejected", "requiredness")}, default=str))
     assert m["adequacy"] == "missing" and not m.get("accepted")
     assert m.get("finding") in (None, "unknown")
+
+
+def test_d3c3_pr7_documentation_work_oracle_and_protected_digests(baseline: Any) -> None:
+    inst, ref, _p, _rev = s1.setup(baseline, types=("M", "B"), routing=s1.routing_no_benefit,
+                                   settle_b=False)
+    s1.pass_(inst, ref)
+    assert c.work_state(inst, ref)                                  # the B work row exists
+    assert z.documentation_work_rows(inst, ref) == 0
+    z.ensure_sim_chart(inst)
+    before = z.protected_surface_digests(inst)
+    assert set(before) == {"sim_chart.entries", "sim_chart.permits", "m05_el_doc_ops",
+                           "m05_followup_items", "m05_av_work_state", "m05_av_dispositions",
+                           "m05_el_case_events"}
+    assert z.protected_surface_digests(inst) == before             # stable across reads
+    ev = z.settle_e2(inst, ref, "booking")                          # a real change is seen
+    after = z.protected_surface_digests(inst)
+    assert after["m05_el_case_events"] != before["m05_el_case_events"]
+    assert after["m05_av_work_state"] == before["m05_av_work_state"]
+    assert ev["event_id"]

@@ -482,6 +482,41 @@ def case_events(install: Any, ref: str) -> list[dict[str, Any]]:
                  " ORDER BY seq", (ref,))
 
 
+def documentation_work_rows(install: Any, ref: str) -> int:
+    """Direct count of `m05_av_work_state` rows of type documentation (the column exists on
+    the baseline, `av_staff_units.py:208`; `d3c_support.work_state` does not project it)."""
+    return int(d.q(install, "SELECT count(*) FROM {s}.m05_av_work_state WHERE appointment_ref"
+                   " = %s AND obligation_type = 'documentation'", (ref,))[0][0])
+
+
+def protected_surface_digests(install: Any) -> dict[str, str]:
+    """Canonical FULL-row digests (every column, ordered by primary key) of the tenant's
+    protected surfaces — the shared chart filtered to this tenant: the G02 unchanged-state
+    oracle. Any in-place change, delete or insert on any appointment changes a digest."""
+    tenant = install.tenant[0]
+    specs = {
+        "sim_chart.entries": ("SELECT row_to_json(t) FROM sim_chart.entries t WHERE tenant = %s"
+                              " ORDER BY event_id", (tenant,)),
+        "sim_chart.permits": ("SELECT row_to_json(t) FROM sim_chart.permits t WHERE tenant = %s"
+                              " ORDER BY permit_id", (tenant,)),
+        "m05_el_doc_ops": ("SELECT row_to_json(t) FROM {s}.m05_el_doc_ops t ORDER BY event_id",
+                           None),
+        "m05_followup_items": ("SELECT row_to_json(t) FROM {s}.m05_followup_items t"
+                               " ORDER BY item_id", None),
+        "m05_av_work_state": ("SELECT row_to_json(t) FROM {s}.m05_av_work_state t"
+                              " ORDER BY appointment_ref, obligation_key, occurrence", None),
+        "m05_av_dispositions": ("SELECT row_to_json(t) FROM {s}.m05_av_dispositions t"
+                                " ORDER BY appointment_ref, obligation_key, occurrence", None),
+        "m05_el_case_events": ("SELECT row_to_json(t) FROM {s}.m05_el_case_events t"
+                               " ORDER BY event_id", None),
+    }
+    out: dict[str, str] = {}
+    for name, (sql, params) in specs.items():
+        rows = d.q(install, sql, params)
+        out[name] = digest([r[0] for r in rows])
+    return out
+
+
 def doc_items(install: Any, ref: str | None = None) -> list[dict[str, Any]]:
     return _rows(install, "SELECT i.item_id::text, i.state, i.outcome_code, i.version FROM"
                  " {s}.m05_followup_items i JOIN {s}.m05_el_doc_ops o ON o.item_id = i.item_id"
