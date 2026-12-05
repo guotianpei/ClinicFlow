@@ -631,12 +631,18 @@ BEGIN""" + _TENANT + r"""
     -- m05_directory_v4, whose order is contact_state rows (sorted) -> m05_appointments row ->
     -- E1 row (m05_el_intake put). Locking E1 first would invert that order against an ordinary
     -- directory put on the same appointment (deadlock; GREEN v1r1 R1). The appointment path
-    -- reads E1 only for v_exists (step 2, unlocked; E1 rows are never deleted) and its later
     -- t171 release takes E1 through _LOCK_KEY after the directory already holds it.
     IF v_entity <> 'appointment' THEN
         PERFORM 1 FROM {schema}.m05_el_appointments AS a WHERE a.appointment_ref = v_ref
            FOR UPDATE;
         v_exists := FOUND;
+    ELSE
+        -- re-read existence AFTER importer serialization (identity and appointment advisory
+        -- waits): an importer enrolment (+ insurance) committed while this call waited must be
+        -- seen, or the first-put pending coverage would replace it (GREEN v1r2 review R1). The
+        -- read takes no lock; a concurrent non-importer enrolment is caught after dispatch.
+        v_exists := EXISTS (SELECT 1 FROM {schema}.m05_el_appointments AS a
+                             WHERE a.appointment_ref = v_ref);
     END IF;
     -- 4. version
     SELECT l.import_id, l.material_digest INTO v_led FROM {schema}.m05_av_emr_imports AS l
@@ -707,10 +713,26 @@ BEGIN""" + _TENANT + r"""
             v_cmd := v_cmd || jsonb_build_object('coverage',
                                                  jsonb_build_object('state', 'pending'));
         END IF;
+        -- Protected initialization (GREEN v1r2 review R1): the unlocked existence read can be
+        -- stale against an enrolment committed by any writer (an ordinary directory put) before
+        -- the directory takes its own locks. Inside the directory's lock order (contact_state ->
+        -- m05_appointments -> E1), E1 decides fresh-vs-existing under its row lock: a fresh
+        -- enrolment is coverage version 1, while a pending block over an existing row is a new
+        -- version >= 2 (or leaves a version >= 2 unchanged). Seeing that, the attempt raises,
+        -- its subtransaction rolls back every directory/E1/release write, and the put is redone
+        -- once without coverage, so pending never replaces coverage installed by another writer
+        -- and no E1-before-directory lock is taken. An existing row stays existing (E1 rows are
+        -- never deleted), so the second attempt cannot need a third.
+        FOR v_try IN 1..2 LOOP
         BEGIN
             v_got := {schema}.m05_directory_v4(v_cmd);
             IF v_got ->> 'outcome' IS DISTINCT FROM 'applied' THEN
                 RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DISPATCH_REFUSED';
+            END IF;
+            IF NOT v_exists AND COALESCE((SELECT a.coverage_version
+                                            FROM {schema}.m05_el_appointments AS a
+                                           WHERE a.appointment_ref = v_ref), 1) <> 1 THEN
+                RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'ENROLLED_CONCURRENTLY';
             END IF;
             INSERT INTO {schema}.m05_av_emr_intake (appointment_id, appointment_ref, updated_at)
             VALUES (v_aid, v_ref, v_now)
@@ -743,9 +765,18 @@ BEGIN""" + _TENANT + r"""
                 UPDATE {schema}.m05_av_emr_imports SET appointment_ref = v_ref
                  WHERE appointment_id = v_aid AND outcome = 'held' AND appointment_ref IS NULL;
             END IF;
+            EXIT;
         EXCEPTION WHEN OTHERS THEN
-            v_refused := 'directory_refused';
+            IF SQLERRM = 'ENROLLED_CONCURRENTLY' AND v_try = 1 THEN
+                v_exists := true;
+                v_cmd := v_cmd - 'coverage';
+                v_released := '[]'::jsonb;
+            ELSE
+                v_refused := 'directory_refused';
+                EXIT;
+            END IF;
         END;
+        END LOOP;
         IF v_refused IS NOT NULL THEN
             """ + _refuse("'DISPATCH_REFUSED'", "jsonb_build_object('reason', v_refused)") + r"""
         END IF;
