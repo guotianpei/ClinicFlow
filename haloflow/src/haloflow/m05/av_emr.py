@@ -565,6 +565,16 @@ _TEXT: Final = {"type": "string", "minLength": 1, "maxLength": 500}
 _OTHER_NEEDS_LIMITATIONS: Final = {"if": {"properties": {"channel": {"const": "other"}},
                                           "required": ["channel"]},
                                    "then": {"required": ["limitations"]}}
+#: R6 / OD-D3C2 (t196 `v_dim IN ('category', 'procedure_code') AND v_channel <> 'emr_record'`):
+#: a clinical value from any channel but the EMR record needs `clinic_confirmed: true` in the
+#: BODY. Whether the actor may confirm is a runtime authority check (FORBIDDEN), not a schema
+#: condition; site / provider clarifications carry no confirmation condition.
+_CLINICAL_NEEDS_CONFIRMATION: Final = {
+    "if": {"properties": {"dim": {"enum": ["category", "procedure_code"]},
+                          "channel": {"not": {"const": "emr_record"}}},
+           "required": ["dim", "channel"]},
+    "then": {"properties": {"clinic_confirmed": {"const": True}},
+             "required": ["clinic_confirmed"]}}
 
 #: record_evidence bodies: one CLOSED variant per kind the gateway accepts (t196 lines
 #: `v_kind IN ('answer', 'contact', 'clarification_answer')`); a channel is required for every
@@ -572,6 +582,9 @@ _OTHER_NEEDS_LIMITATIONS: Final = {"if": {"properties": {"channel": {"const": "o
 _RECORD_EVIDENCE_DEFS: Final[dict[str, Any]] = {
     "instant": _STAFF_INSTANT,
     "limitations": _LIMITATIONS,
+    # WRK-02: a nullable source / representative reference; the gateway records an explicit
+    # null (or omission) as 'unavailable' (t196 `COALESCE(body ->> 'reference', 'unavailable')`)
+    "reference": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
     "channel": {"enum": list(CHANNELS)},
     "answer": {
         "type": "object", "additionalProperties": False,
@@ -588,7 +601,7 @@ _RECORD_EVIDENCE_DEFS: Final[dict[str, Any]] = {
             "valid_to": {"$ref": "#/$defs/instant"},
             "conditions": {"type": "array", "minItems": 1, "maxItems": 16,
                            "items": {"type": "string", "minLength": 1, "maxLength": 200}},
-            "reference": {"type": "string", "minLength": 1, "maxLength": 128},
+            "reference": {"$ref": "#/$defs/reference"},
             "limitations": {"$ref": "#/$defs/limitations"}},
         **_OTHER_NEEDS_LIMITATIONS},
     "contact": {
@@ -617,9 +630,9 @@ _RECORD_EVIDENCE_DEFS: Final[dict[str, Any]] = {
             "observed_at": {"$ref": "#/$defs/instant"},
             "clinic_confirmed": {"type": "boolean"},
             "service_id": {"type": "string", "minLength": 1, "maxLength": 64},
-            "reference": {"type": "string", "minLength": 1, "maxLength": 128},
+            "reference": {"$ref": "#/$defs/reference"},
             "limitations": {"$ref": "#/$defs/limitations"}},
-        **_OTHER_NEEDS_LIMITATIONS},
+        "allOf": [_OTHER_NEEDS_LIMITATIONS, _CLINICAL_NEEDS_CONFIRMATION]},
     "body": {"oneOf": [{"$ref": "#/$defs/answer"}, {"$ref": "#/$defs/contact"},
                        {"$ref": "#/$defs/clarification_answer"}]},
 }
@@ -670,45 +683,62 @@ _PACKET_DEFS: Final[dict[str, Any]] = {
         "class": _S, "reason": _S, "coverage_version": _INT_NULL,
         "verification_id": _UUID_OR_NULL,
         "doc_state": {"$ref": "#/$defs/doc_state_history"},
-        "item_id": _UUID_OR_NULL, "outcome_code": _S_NULL, "created_at": _S},
-        ["event_id", "class", "reason", "coverage_version", "doc_state", "outcome_code",
-         "created_at"]),
-    "question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "scope": {"type": "object"},
-                      "finding": _S_NULL, "adequacy": _S_NULL, "reason": _S_NULL}, []),
+        "item_id": _UUID_OR_NULL, "outcome_code": _S_NULL, "created_at": _S}),
+    # D1 question / obligation scope (evaluator `_scopes`): {} (policy and non-coverage types),
+    # or the coverage pair, plus service_id for service types (B, A, ...), plus provider and
+    # site (both, nullable) for N, which is NOT a service type. t196 emits
+    # `COALESCE(question.scope, '{}')`, never null.
+    "scope": {"type": "object", "additionalProperties": False,
+              "properties": {"coverage_id": {"type": "string", "minLength": 1},
+                             "coverage_version": {"type": "integer", "minimum": 1},
+                             "service_id": {"type": "string", "minLength": 1},
+                             "provider": _S_NULL, "site": _S_NULL},
+              "dependentRequired": {"coverage_id": ["coverage_version"],
+                                    "coverage_version": ["coverage_id"],
+                                    "service_id": ["coverage_id"],
+                                    "provider": ["coverage_id", "site"],
+                                    "site": ["coverage_id", "provider"]}},
+    # every key below is ALWAYS emitted by the t196 builder (jsonb_build_object); a value may
+    # be null where the source can be absent, so each key is required and nullable explicitly
+    "question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "scope": {"$ref": "#/$defs/scope"},
+                      "finding": _S_NULL, "adequacy": _S_NULL, "reason": _S_NULL}),
+    # one services[] code (the D3c-1 R6 shape, av_emr_service): {code, confirmed}
+    "code": _obj({"code": {"type": "string", "minLength": 1},
+                  "confirmed": {"type": "boolean"}}),
     "service": _obj({"service_id": _S_NULL, "category": _S_NULL,
                      "confirmed": {"type": ["boolean", "null"]},
-                     "codes": {"type": "array", "items": {"type": "object"}},
-                     "service_date": _S_NULL, "provider": _S_NULL, "site": _S_NULL}, []),
+                     "codes": {"type": "array", "items": {"$ref": "#/$defs/code"}},
+                     "service_date": {"anyOf": [{"type": "string",
+                                                 "pattern": r"^\d{4}-\d{2}-\d{2}$"},
+                                                {"type": "null"}]},
+                     "provider": _S_NULL, "site": _S_NULL}),
     "insurance": _obj({"payer_id": _S_NULL, "product": {"type": "null"},
-                       "member_last4": {"type": ["string", "null"], "maxLength": 4}}, []),
+                       "member_last4": {"type": ["string", "null"], "maxLength": 4}}),
     "known_evidence": _obj({"question_type": _S, "finding": _S_NULL,
                             "status": {"enum": ["accepted", "rejected"]},
-                            "reason": _S_NULL, "environment": _S_NULL},
-                           ["question_type", "finding", "status"]),
+                            "reason": _S_NULL, "environment": _S_NULL}),
     "prior_attempt": _obj({"attempt_id": {"type": "string", "format": "uuid"}, "state": _S,
-                           "operation_ref": _S_NULL, "reason": _S_NULL, "created_at": _S},
-                          ["attempt_id", "state", "created_at"]),
-    "channel": _obj({"route": _S, "approved_destination": {"enum": ["PORTAL", None]}},
-                    ["route"]),
-    "residual_question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "label": _S_NULL}, []),
+                           "operation_ref": _S, "reason": _S_NULL, "created_at": _S}),
+    "channel": _obj({"route": _S, "approved_destination": {"enum": ["PORTAL", None]}}),
+    "residual_question": _obj({"type": _S_NULL, "key": _KEY64_NULL, "label": _S_NULL}),
     "capture": _obj({"required": {"type": "array", "items": _S},
                      "optional": {"type": "array", "items": _S},
                      "fields": {"type": "array", "items": _obj({"name": _S,
-                                                                "label": _S_NULL}, ["name"])}}),
-    "waiting": _obj({"reason": _S, "review_at": _S_NULL}, ["reason"]),
+                                                                "label": _S_NULL})}}),
+    # work-state waiting columns: reason NOT NULL (default 'none'), review_at nullable
+    "waiting": _obj({"reason": {"enum": ["none", *WAITING_REASONS]}, "review_at": _S_NULL}),
     "contact": _obj({"channel": {"enum": list(CHANNELS)},
                      "claim_level": {"enum": [*CLAIM_LEVELS, "independently_confirmed"]},
                      "awaiting_reply": {"type": "boolean"}, "actor": _S,
                      "idempotency_key": _S, "created_at": _S,
-                     "limitations": {"type": ["string", "null"], "maxLength": 500}},
-                    ["channel", "claim_level", "awaiting_reply", "created_at"]),
+                     "limitations": {"type": ["string", "null"], "maxLength": 500}}),
     "document": _obj({"document_id": {"type": "string", "format": "uuid"},
                       "source_version": {"type": "integer", "minimum": 1},
                       "source_class": _S, "observed_at": _S_NULL, "state": _S,
                       "outcome": _S_NULL, "reason": _S_NULL,
                       "untrusted_content_noted": {"type": "boolean"},
                       "advisory": {"type": "array",
-                                   "items": _obj({"kind": _S, "label": _S_NULL}, ["kind"])},
+                                   "items": _obj({"kind": _S, "label": _S_NULL})},
                       "reference_hint": {"type": "string",
                                          "pattern": "^doc:[0-9a-f-]{36}:[0-9]+$"}}),
     "evidence": _obj({"seq": {"type": "integer", "minimum": 1}, "question_type": _S,
@@ -736,7 +766,7 @@ _PACKET_PROPS: Final[dict[str, Any]] = {
     "capture": {"$ref": "#/$defs/capture"},
     "authorized_actions": {"type": "array", "items": {"type": "string",
                                                        "pattern": "^[A-Z_]{1,32}$"}},
-    "owner": _S_NULL, "queue": _S_NULL, "due": _S_NULL,
+    "owner": _S_NULL, "queue": _S, "due": _S_NULL,
     "waiting": {"$ref": "#/$defs/waiting"},
     "contacts": {"type": "array", "items": {"$ref": "#/$defs/contact"}},
     "labels": {"type": "object", "additionalProperties": _S_NULL},
@@ -810,31 +840,71 @@ _ACTION_EVENT: Final = {
                                     "obligation_key": _KEY64, "occurrence": _INT,
                                     "reason_digest": {"anyOf": [_KEY64, {"type": "null"}]},
                                     "request_digest": _KEY64,
-                                    "result_code": {"type": "string"},
-                                    "versions": {"type": "object"}}}}}
+                                    "result_code": {"const": "ok"},
+                                    "versions": {
+                                        "type": "object", "additionalProperties": False,
+                                        "required": ["assessment_revision", "context_revision",
+                                                     "obligation_version"],
+                                        "properties": {"assessment_revision": _INT_NULL,
+                                                       "context_revision": _INT_NULL,
+                                                       "obligation_version": _INT}}}}}}
 
 
 def _staff_response(sid: str, action: str) -> dict[str, Any]:
-    """S04 / S05 the staff apply success response (the D3b action result + its event)."""
+    """S04 / S05 the staff apply success response (the t196 action result + its event). The
+    state is the occurrence's work state AFTER the action: record_evidence leaves it open, or
+    `waiting` for an accepted contact with awaiting_reply=true (t196 contact branch), and covers
+    nothing; a disposition closes it and covers at least the target occurrence."""
+    covered_item = {"type": "object", "additionalProperties": False,
+                    "required": ["obligation_key", "occurrence"],
+                    "properties": {"obligation_key": _KEY64, "occurrence": _INT}}
+    if action == "disposition":
+        covered = {"type": "array", "minItems": 1, "items": covered_item}
+        state: dict[str, Any] = {"const": "closed"}
+    else:
+        covered = {"type": "array", "maxItems": 0}
+        state = {"enum": ["open", "waiting"]}
     return _closed(
         ["schema_version", "outcome", "action", "covered", "event", "obligation_key",
          "occurrence", "state", "version"],
         {"schema_version": {"const": 1}, "outcome": {"const": "ok"},
-         "action": {"const": action},
-         "covered": {"type": "array", "items": {
-             "type": "object", "additionalProperties": False,
-             "required": ["obligation_key", "occurrence"],
-             "properties": {"obligation_key": _KEY64, "occurrence": _INT}}},
+         "action": {"const": action}, "covered": covered,
          "event": _ACTION_EVENT, "obligation_key": _KEY64, "occurrence": _INT,
-         "state": {"enum": ["open", "closed"]}, "version": _INT},
+         "state": state, "version": _INT},
         sid)
 
 
-def _staff_refusal(sid: str) -> dict[str, Any]:
-    return _closed(["schema_version", "outcome"],
-                   {"schema_version": {"const": 1}, "outcome": _REFUSAL_CODE,
-                    "fields": {"type": "array", "items": {"type": "string"}},
-                    "reason": {"type": "string"}}, sid)
+_TOKEN_FIELDS: Final = ["assessment_revision", "case_version", "context_revision",
+                        "evidence_high_water", "generation", "input_fingerprint",
+                        "obligation_version", "occurrence"]           # == _TOKEN required
+#: t196 `_STRUCTURED_KEYS`: the body keys a CONFLICT echoes back (restated; the unit row pins
+#: equality). Free text (reason, limitations, reference, conditions) is never echoed.
+STRUCTURED_KEYS: Final = ("kind", "finding", "scope", "channel", "claim_level", "awaiting_reply",
+                          "waiting_reason", "review_at", "queue", "type", "dim", "value",
+                          "observed_at", "clinic_confirmed", "supersedes", "remaining",
+                          "service_id", "owner")
+
+
+def _staff_refusal(sid: str, *, conflict: bool = False) -> dict[str, Any]:
+    """A staff refusal: {schema_version, outcome, fields?} (t196 `_refuse`; MALFORMED names
+    the fields). With `conflict`, also the t196 freshness CONFLICT: the changed token fields,
+    the fresh packet and token, and the submitted STRUCTURED body keys (never free text)."""
+    plain = _obj({"schema_version": {"const": 1},
+                  "outcome": {"allOf": [_REFUSAL_CODE, {"not": {"const": "CONFLICT"}}]},
+                  "fields": {"type": "array", "items": {"type": "string"}},
+                  "reason": {"type": "string"}}, ["schema_version", "outcome"])
+    if not conflict:
+        return {"$schema": _DRAFT, "$id": f"urn:haloflow:d3c3:{sid}:v1", **plain}
+    recovery = _obj({
+        "schema_version": {"const": 1}, "outcome": {"const": "CONFLICT"},
+        "conflict_fields": {"type": "array", "minItems": 1, "uniqueItems": True,
+                            "items": {"enum": _TOKEN_FIELDS}},
+        "packet": PACKET_OBJECT, "token": _TOKEN,
+        "submitted_structured": {"type": "object", "required": ["action"],
+                                 "propertyNames": {"enum": ["action", *STRUCTURED_KEYS]},
+                                 "properties": {"action": {"type": "string"}}}})
+    return {"$schema": _DRAFT, "$id": f"urn:haloflow:d3c3:{sid}:v1",
+            "oneOf": [plain, recovery], "$defs": _PACKET_DEFS}
 
 
 SCHEMAS: Final[dict[str, dict[str, Any]]] = {
@@ -848,11 +918,11 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
     "record_evidence.request": _closed(_COMMAND_KEYS, _staff_command(
         "record_evidence", "#/$defs/body"), "record_evidence.request", _RECORD_EVIDENCE_DEFS),
     "record_evidence.response": _staff_response("record_evidence.response", "record_evidence"),
-    "record_evidence.refusal": _staff_refusal("record_evidence.refusal"),
+    "record_evidence.refusal": _staff_refusal("record_evidence.refusal", conflict=True),
     "disposition.request": _closed(_COMMAND_KEYS, _staff_command(
         "disposition", "#/$defs/body"), "disposition.request", _DISPOSITION_DEFS),
     "disposition.response": _staff_response("disposition.response", "disposition"),
-    "disposition.refusal": _staff_refusal("disposition.refusal"),
+    "disposition.refusal": _staff_refusal("disposition.refusal", conflict=True),
     "packet.response": PACKET_RESPONSE_SCHEMA,
 }
 
@@ -878,8 +948,8 @@ def _staff_cmd(action: str, body: dict[str, Any]) -> dict[str, Any]:
 
 def _staff_resp(action: str, state: str) -> dict[str, Any]:
     return {"schema_version": 1, "outcome": "ok", "action": action,
-            "covered": [{"obligation_key": _KEY_EXAMPLE, "occurrence": 1}] if state == "closed"
-            else [],
+            "covered": [{"obligation_key": _KEY_EXAMPLE, "occurrence": 1}]
+            if action == "disposition" else [],
             "event": {"dedupe_key": "avact:example",
                       "event_id": "00000000-0000-4000-8000-0000000000e1",
                       "event_type": "m05_av_staff_action",
@@ -996,10 +1066,20 @@ EXAMPLES: Final[dict[str, list[dict[str, Any]]]] = {
         _staff_cmd("record_evidence", {"kind": "clarification_answer", "dim": "category",
                                        "value": "consult", "channel": "emr_record",
                                        "observed_at": _INSTANT_EXAMPLE}),
+        _staff_cmd("record_evidence", {"kind": "clarification_answer",
+                                       "dim": "procedure_code", "value": "99213",
+                                       "channel": "patient_provided", "clinic_confirmed": True,
+                                       "observed_at": _INSTANT_EXAMPLE, "reference": None}),
     ],
-    "record_evidence.response": [_staff_resp("record_evidence", "open")],
-    "record_evidence.refusal": [{"schema_version": 1, "outcome": "MALFORMED",
-                                 "fields": ["limitations"]}],
+    "record_evidence.response": [_staff_resp("record_evidence", "open"),
+                                 _staff_resp("record_evidence", "waiting")],
+    "record_evidence.refusal": [
+        {"schema_version": 1, "outcome": "MALFORMED", "fields": ["limitations"]},
+        {"schema_version": 1, "outcome": "CONFLICT", "conflict_fields": ["evidence_high_water"],
+         "packet": dict(_PACKET_EXAMPLE), "token": dict(_TOKEN_EXAMPLE),
+         "submitted_structured": {"action": "record_evidence", "kind": "answer",
+                                  "finding": "participating", "channel": "payer_phone",
+                                  "observed_at": _INSTANT_EXAMPLE}}],
     "disposition.request": [_staff_cmd("disposition", {
         "type": "proceed_clinic_risk", "reason": "synthetic reason",
         "remaining": {"1" * 64: "accepted_unresolved",
