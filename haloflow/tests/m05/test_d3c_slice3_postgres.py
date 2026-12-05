@@ -113,15 +113,20 @@ def f_mix(install: Any) -> tuple[Any, str, str]:
 def arrange_imported(install: Any, aid: str, *, types: tuple[str, ...] = ("M", "B"),
                      routing: Any = None, policy: dict[str, Any] | None = None,
                      insurance: dict[str, Any] | None = None, days: float = 3,
-                     trace_id: str = "trace-at71") -> tuple[Any, str, str]:
+                     trace_id: str = "trace-at71", protect: bool = False
+                     ) -> tuple[Any, str, str]:
     """The appointment under test is CREATED through the importer (A2 creation path, then the
     insurance lookup path), so every later import, assertion and out-of-band E1 update uses
     the importer-bound `appointment_ref` (Codex red review). AV state is then set up on it
-    (services, sync, publish, first publisher pass). Red until t217 exists."""
+    (services, sync, publish, first publisher pass). `protect` (the I cases, v1r5) first seeds
+    the G02 protected rows on a separate appointment (`z.seed_protected_surfaces`), before any
+    import. Red until t217 exists."""
     inst = d.ready(install)
     d.set_policy(inst, policy or c.policy_bundle(types))
     assert d.outcome((routing or s1.routing_no_benefit)(inst)) == "applied"
     c.seed_staff(inst)
+    if protect:
+        inst.protected = z.seed_protected_surfaces(inst)  # type: ignore[attr-defined]
     inst.import_responses = {}  # type: ignore[attr-defined]
     ref, patient = z.import_appointment(inst, aid, days=days, insurance=insurance,
                                         trace_id=trace_id,
@@ -228,7 +233,8 @@ def test_d3c3_w_e5_3_manual_with_empty_chart_is_manual_documentation(baseline: A
 
 
 def test_d3c3_i01_exact_first_import(install: Any) -> None:
-    """B. Clean witness (no seeded appointment): appointment -> pending v1 (never omitted);
+    """B. Clean witness (the appointment under test is clean; a SEPARATE protected appointment
+    carries the G02 rows, v1r5): appointment -> pending v1 (never omitted);
     insurance -> v2 present; orders compose (sibling preserved, correction); appointment v2 with
     coverage omitted preserves v2 and moves start_at; evidence -> one emr: row -> M active.
     No D3c-3 table holds member_id / patient_name / patient_dob / patient_first_name."""
@@ -236,6 +242,7 @@ def test_d3c3_i01_exact_first_import(install: Any) -> None:
     d.set_policy(inst, c.policy_bundle(("M", "B")))
     assert d.outcome(s1.routing_no_benefit(inst)) == "applied"
     c.seed_staff(inst)
+    z.seed_protected_surfaces(inst)          # v1r5: separate protected appointment, chart init
     aid, patient = "APT-9", sa.new_id()
     start = z.now_z(4 * 86400)
     before_digest = z.doc_ops_digest(inst, "00000000-0000-0000-0000-000000000000")
@@ -325,6 +332,7 @@ def test_d3c3_i01b_early_arrival_dependency_missing_and_held_orders(install: Any
     inst = d.ready(install)
     d.set_policy(inst, c.policy_bundle(("M", "B")))
     assert d.outcome(s1.routing_no_benefit(inst)) == "applied"
+    z.seed_protected_surfaces(inst)          # v1r5: separate protected appointment, chart init
     aid, patient = "APT-8", sa.new_id()
     ins = z.env("insurance", z.insurance_fields("COV-8", member_id="QZX-MEM-I01B"),
                 appointment_id=aid, source_id="COV-8")
@@ -368,6 +376,7 @@ def test_d3c3_i01c_concurrency_and_cross_appointment_binding(install: Any) -> No
     inst = d.ready(install)
     d.set_policy(inst, c.policy_bundle(("M", "B")))
     assert d.outcome(s1.routing_no_benefit(inst)) == "applied"
+    z.seed_protected_surfaces(inst)          # v1r5: separate protected appointment, chart init
     refs: dict[str, str] = {}
     for aid in ("APT-1", "APT-2", "APT-7"):
         assert z.gimp(inst, z.env("appointment", z.appointment_fields(aid, sa.new_id(),
@@ -434,7 +443,7 @@ def test_d3c3_i02_refusals_are_fixed_shape_and_do_not_poison(install: Any) -> No
     MALFORMED pointers only from the declared set; DECLARATION_VERSION; a trace_id outside its
     pattern; an entity id disagreeing with the envelope; refusals reserve no identity; then the
     same (insurance, COV-2, 1) corrected applies."""
-    inst, ref, p = arrange_imported(install, "APT-I02")
+    inst, ref, p = arrange_imported(install, "APT-I02", protect=True)
     aid = "APT-I02"
     base = z.insurance_fields("COV-2", member_id="M000222")
     cases = [
@@ -479,7 +488,8 @@ def test_d3c3_i03_typed_evidence_conditions(install: Any) -> None:
     at the PR-6 unanswered tuple ('missing', 'unknown', 'answer_absent', []). Every import runs
     under the G02 full-row protection. available without finding / pending with finding ->
     MALFORMED at the typed location."""
-    inst, ref, _p = arrange_imported(install, "APT-I03", types=("M",), routing=routing_m_only)
+    inst, ref, _p = arrange_imported(install, "APT-I03", types=("M",), routing=routing_m_only,
+                                     protect=True)
     aid = "APT-I03"
     for n, status in enumerate(("absent", "inaccessible", "pending", "failed"), start=1):
         rev_before = d.current(inst, ref)
@@ -516,7 +526,8 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
     """B. exact replay -> replayed; v2 -> applied with supersedes; same v1 MATERIAL under a new
     request digest -> replayed (no ledger write); never-seen EV-9 v1 after its v2 ->
     superseded_on_arrival; watermark = 2."""
-    inst, ref, _p = arrange_imported(install, "APT-I04", types=("M",), routing=routing_m_only)
+    inst, ref, _p = arrange_imported(install, "APT-I04", types=("M",), routing=routing_m_only,
+                                     protect=True)
     aid = "APT-I04"
     v1 = z.env("eligibility_evidence", z.evidence_fields("EV-1", coverage_id=f"COV-{aid}"),
                appointment_id=aid, source_id="EV-1", observed_at=z.now_z(-100))
@@ -549,7 +560,8 @@ def test_d3c3_i04_replay_versus_older_versus_material(install: Any) -> None:
 def test_d3c3_i05_version_conflict(install: Any) -> None:
     """B. Same identity and version, different material -> VERSION_CONFLICT + alert; rows
     byte-identical."""
-    inst, ref, _p = arrange_imported(install, "APT-I05", types=("M",), routing=routing_m_only)
+    inst, ref, _p = arrange_imported(install, "APT-I05", types=("M",), routing=routing_m_only,
+                                     protect=True)
     aid = "APT-I05"
     assert z.gimp(inst, z.env("eligibility_evidence", z.evidence_fields("EV-1",
                                                                        coverage_id=f"COV-{aid}"),
@@ -570,11 +582,14 @@ def test_d3c3_i06_ownership_binding_and_uniform_refusals(install: Any, install_b
     reserves nothing; (f) coverage replaced out of band on the importer-bound ref ->
     COVERAGE_UNKNOWN{coverage_replaced}, re-import rebinds; (g) insurance lookup for the
     foreign id -> DEPENDENCY_MISSING byte-identical to nonexistent; no effects in A."""
-    inst, ref, p = arrange_imported(install, "APT-I06", types=("M",), routing=routing_m_only)
+    inst, ref, p = arrange_imported(install, "APT-I06", types=("M",), routing=routing_m_only,
+                                    protect=True)
     aid = "APT-I06"
     inst_b = d.ready(install_b)
     d.set_policy(inst_b, c.policy_bundle(("M",)))
     assert d.outcome(routing_m_only(inst_b)) == "applied"
+    z.seed_protected_surfaces(inst_b)        # v1r5: B's protected rows exist (watched/target)
+    assert all(n > 0 for n in z.protected_surface_counts(inst).values())
     ref_b, _pb = z.import_appointment(inst_b, "APT-B1")            # B's own appointment
     ev1 = z.env("eligibility_evidence", z.evidence_fields("EV-1", coverage_id=f"COV-{aid}"),
                 appointment_id=aid, source_id="EV-1")
@@ -638,7 +653,8 @@ def test_d3c3_i07_own_note_by_provenance_only(install: Any) -> None:
     precondition states: (a) clean (reassessed after the E2 settlement, stale false) and
     (b) stale (a second settlement left stale true) — stale/current revision/evidence are
     compared before and after; author 'emr' with the marker as TEXT is not suppressed."""
-    inst, ref, _p = arrange_imported(install, "APT-I07", types=("M",), routing=routing_m_only)
+    inst, ref, _p = arrange_imported(install, "APT-I07", types=("M",), routing=routing_m_only,
+                                     protect=True)
     aid = "APT-I07"
     ev = z.settle_e2(inst, ref, "booking")                          # av_project -> stale
     to_confirmed(inst, ref, ev["event_id"])
@@ -1523,7 +1539,18 @@ def test_d3c3_g02_durable_effects_with_e5_idle(install: Any) -> None:
     updates and insurance unchanged (I01); replay / older / superseded (I04); VERSION_CONFLICT
     (I05); foreign / missing / rebound / coverage mismatch / coverage_replaced and re-bind
     (I06); own-note in clean and stale states (I07). Only E1's own case events may be appended
-    by an applied appointment/insurance dispatch, on that appointment, with E1 kinds."""
+    by an applied appointment/insurance dispatch, on that appointment, with E1 kinds.
+
+    Populated rows for every guarded I call (v1r5, Codex red v1r4 review, finding 1): before its
+    first import, every I case seeds `z.seed_protected_surfaces` in its tenant — a SEPARATE
+    protected appointment with chart entries and permits, E5 doc ops (appended and needs_check)
+    and the E5 item, an AV work-state row, a disposition and E2 case events; the helper asserts
+    each surface non-empty (I01, I01b, I01c directly; I02-I07 through
+    `arrange_imported(protect=True)`; I06 seeds BOTH tenants, so the foreign-tenant calls run
+    with rows present in the target tenant B and the watched tenant A). The same helper
+    initializes the shared chart before the first snapshot (finding 2). PR-9 proves, on the
+    actual fixture, that an in-place update of an existing row of any one surface performed for
+    one non-answer status only is caught for each of the four statuses."""
     inst, ref, _p = f_mix(install)                                 # seeded protected rows
     z.ensure_sim_chart(inst)
     ev1 = z.settle_e2(inst, ref, "booking")

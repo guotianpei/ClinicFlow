@@ -542,6 +542,8 @@ def gimp(install: Any, envelope: dict[str, Any], *, watch: tuple[Any, ...] = (),
     follow-up items, work state and dispositions stay strict on every call. `call` replaces
     `imp` only in the PR-8 premise control that proves the oracle detects violations."""
     targets = (install, *watch)
+    for i in targets:     # v1r5 (Codex red v1r4 finding 2): the FIXTURE initializes the chart;
+        assert sim_chart_present(i), "sim_chart not initialized before the G02 snapshot"
     before = [protected_surface_digests(i) for i in targets]
     ev_before = _case_event_rows(install)
     got = (call or imp)(install, envelope, **kw)
@@ -573,6 +575,119 @@ def m_tuple(install: Any, ref: str) -> tuple[Any, ...]:
 
 
 UNANSWERED_M: Final[tuple[Any, ...]] = ("missing", "unknown", "answer_absent", [])
+
+
+# --- G02 protected-row fixture (v1r5; Codex red v1r4 review, findings 1 and 2) ------------------
+
+#: The surfaces `protected_surface_digests` reads (same filters in `protected_surface_counts`).
+PROTECTED_SURFACES: Final = ("sim_chart.entries", "sim_chart.permits", "m05_el_doc_ops",
+                             "m05_followup_items", "m05_av_work_state", "m05_av_dispositions",
+                             "m05_el_case_events")
+
+
+def sim_chart_present(install: Any) -> bool:
+    (n,) = d.q(install, "SELECT count(*) FROM pg_namespace WHERE nspname = 'sim_chart'")[0]
+    return int(n) == 1
+
+
+def protected_surface_counts(install: Any) -> dict[str, int]:
+    """Row counts of the tenant's protected surfaces (the shared chart filtered to the tenant)."""
+    out: dict[str, int] = {}
+    for name in PROTECTED_SURFACES:
+        if name.startswith("sim_chart."):
+            rows = d.q(install, f"SELECT count(*) FROM {name} WHERE tenant = %s",
+                       (install.tenant[0],))
+        else:
+            rows = d.q(install, f"SELECT count(*) FROM {{s}}.{name}", None)
+        out[name] = int(rows[0][0])
+    return out
+
+
+def seed_protected_surfaces(install: Any, *, days: float = 6) -> dict[str, Any]:
+    """FIXTURE (v1r5; Codex red v1r4 review, finding 1). Representative rows on EVERY protected
+    surface of the tenant, on a SEPARATE protected appointment — never the appointment under
+    test, so I01's clean target and I03's unanswered M are preserved — seeded BEFORE the
+    test's first import, so every `gimp` call executes with existing rows present:
+
+    - the shared chart is initialized first, outside any protected operation (finding 2);
+    - E5 through its real path: an E2 settlement documented by E5 (case event, doc op
+      `appended`, chart permit and chart entry), then a second settlement driven to
+      `needs_check` (a second doc op, its E5 follow-up item, further permits);
+    - one AV work-state row (`waiting`, review 30 days out so no sweep wakes it) and one
+      disposition as FIXTURE rows on that appointment: an M-only tenant has no staff
+      occurrence of its own, and the importer must leave either untouched.
+
+    Precondition: `d.ready`, a policy and a routing are installed. Asserts every surface is
+    non-empty; returns {ref, events, counts}."""
+    import test_d3c_slice1_postgres as s1
+
+    ensure_sim_chart(install)
+    ref, _patient, _rev = d.appointment(install, days=days, member_id=c.MEMBER_ID)
+    assert d.outcome(d.reassess(install, ref, s1.at(-5))) == "published"
+    ev1 = settle_e2(install, ref, "booking")
+    doc_pass(install)
+    doc_pass(install)
+    ops = {o["event_id"]: o for o in doc_ops(install, ref)}
+    assert ops[ev1["event_id"]]["state"] == "appended", ops
+    ev2 = settle_e2(install, ref, "dayof")
+    op: dict[str, Any] | None = None
+    for _ in range(6):
+        doc_pass(install, chart_setup=lambda ch: ch.fail_next(1))
+        op = next((o for o in doc_ops(install, ref) if o["event_id"] == ev2["event_id"]), None)
+        if op is not None and op["state"] == "needs_check":
+            break
+        if op is not None:
+            age_op(install, ev2["event_id"])
+    assert op is not None and (op["state"], op["last_failure"]) == (
+        "needs_check", "attempts_exhausted") and op["item_id"], op
+    revision = int(d.current(install, ref)[0])
+    waiting_key = digest({"fixture": "g02-protected-work", "ref": ref})
+    closed_key = digest({"fixture": "g02-protected-disposition", "ref": ref})
+    d.q(install, "INSERT INTO {s}.m05_av_work_state (appointment_ref, obligation_key, occurrence,"
+        " source_event_id, obligation_type, question_type, scope, state, waiting_reason,"
+        " review_at, queue, version, created_at, updated_at) VALUES (%s, %s, 1, %s,"
+        " 'verification', 'M', jsonb_build_object(), 'waiting', 'clinic', clock_timestamp()"
+        " + interval '30 days', 'verification', 1, clock_timestamp(), clock_timestamp())",
+        (ref, waiting_key, sa.new_id()))
+    d.q(install, "INSERT INTO {s}.m05_av_dispositions (appointment_ref, context_revision,"
+        " obligation_key, occurrence, type, actor, reason_digest, closes, remaining, created_at)"
+        " VALUES (%s, %s, %s, 1, 'proceed_clinic_risk', %s, %s,"
+        " jsonb_build_array(jsonb_build_object()), jsonb_build_object(), clock_timestamp())",
+        (ref, revision, closed_key, c.ST1, digest("g02 protected fixture reason")))
+    counts = protected_surface_counts(install)
+    assert all(n > 0 for n in counts.values()), counts
+    return {"ref": ref, "events": (ev1, ev2), "counts": counts}
+
+
+#: In-place single-surface mutations of EXISTING seeded rows (row counts unchanged) for the
+#: PR-9 control; each statement RETURNs one row per touched row and changes every touched row
+#: on EVERY application (counters / timestamps advance). The flag = shared chart (admin).
+EXISTING_ROW_MUTATIONS: Final[dict[str, tuple[str, bool]]] = {
+    "sim_chart.entries": ("UPDATE sim_chart.entries SET body = body || jsonb_build_object("
+                          "'probe', COALESCE((body ->> 'probe')::int, 0) + 1)"
+                          " WHERE tenant = %s RETURNING 1", True),
+    "sim_chart.permits": ("UPDATE sim_chart.permits SET issued_at = issued_at + interval"
+                          " '1 microsecond' WHERE tenant = %s RETURNING 1", True),
+    "m05_el_doc_ops": ("UPDATE {s}.m05_el_doc_ops SET next_at = COALESCE(next_at,"
+                       " clock_timestamp()) + interval '1 microsecond' RETURNING 1", False),
+    "m05_followup_items": ("UPDATE {s}.m05_followup_items SET version = version + 1"
+                           " RETURNING 1", False),
+    "m05_av_work_state": ("UPDATE {s}.m05_av_work_state SET scope = scope ||"
+                          " jsonb_build_object('probe', COALESCE((scope ->> 'probe')::int, 0)"
+                          " + 1) WHERE state <> 'closed' RETURNING 1", False),
+    "m05_av_dispositions": ("UPDATE {s}.m05_av_dispositions SET created_at = created_at"
+                            " + interval '1 microsecond' RETURNING 1", False),
+    "m05_el_case_events": ("UPDATE {s}.m05_el_case_events SET created_at = created_at"
+                           " + interval '1 microsecond' RETURNING 1", False),
+}
+
+
+def mutate_existing(install: Any, surface: str) -> int:
+    """Apply `EXISTING_ROW_MUTATIONS[surface]`; returns the number of rows touched."""
+    statement, shared = EXISTING_ROW_MUTATIONS[surface]
+    if shared:
+        return len(sa.admin(install, statement, (install.tenant[0],)))
+    return len(d.q(install, statement, None))
 
 
 def doc_items(install: Any, ref: str | None = None) -> list[dict[str, Any]]:

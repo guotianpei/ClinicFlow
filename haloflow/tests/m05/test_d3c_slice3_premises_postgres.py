@@ -18,6 +18,9 @@ corrected against them. Each control pins ONE existing contract the D3c-3 rows d
   `protected_surface_digests` reads every protected surface on the baseline (G02 oracle).
 - PR-6 the published assessment's representation of an UNANSWERED M question (the shape I03's
   non-answer assertions use): adequacy `missing`, no accepted lineage, reason `answer_absent`.
+- PR-8 the per-call guard `z.gimp` detects strict-surface and case-event violations (v1r4).
+- PR-9 on the actual I fixture (`z.seed_protected_surfaces`), a status-specific in-place update
+  of existing rows of any one protected surface is caught for each non-answer status (v1r5).
 """
 
 from __future__ import annotations
@@ -201,3 +204,55 @@ def test_d3c3_pr8_gimp_protection_detects_violations(baseline: Any) -> None:
         z.gimp(inst, env_ev, call=touch_event("evidence_absent"))
     with pytest.raises(AssertionError, match="case event changed or removed"):     # (c)
         z.gimp(inst, env_ins, call=touch_event("applied"))
+
+
+NON_ANSWER_STATUSES = ("absent", "inaccessible", "pending", "failed")
+
+
+def test_d3c3_pr9_seeded_fixture_status_specific_existing_row_updates(baseline: Any) -> None:
+    """CONTROL (v1r5; Codex red v1r4 review, finding 1). On the ACTUAL I fixture
+    (`z.seed_protected_surfaces` in an I03-shaped M-only tenant, chart initialized by it), an
+    import double that updates EXISTING rows of one protected surface in place (row counts
+    unchanged) and ONLY for one non-answer status is caught by `z.gimp` for every (status,
+    surface) pair; the double records the rows it touched, so a pass on an empty surface cannot
+    hide behind it. The same double called with a different status writes nothing and passes.
+    Fake calls stand in for the absent t217 on 215; nothing else of gimp is replaced."""
+    inst = d.ready(baseline)
+    d.set_policy(inst, c.policy_bundle(("M",)))
+    assert d.outcome(b3.routing_put(
+        inst, [{"capability_key": "membership", "operation_ref": s1.M_OP}],
+        permissions=b3.ALL_PERMISSIONS, readiness=b3.readiness_for())) == "applied"
+    seeded = z.seed_protected_surfaces(inst)
+    assert set(seeded["counts"]) == set(z.PROTECTED_SURFACES)
+    assert all(n > 0 for n in seeded["counts"].values()), seeded["counts"]
+
+    def envelope(status: str) -> dict[str, Any]:
+        return z.env("eligibility_evidence",
+                     z.evidence_fields(f"EV-P9-{status}", status=status, finding=None),
+                     appointment_id="APT-P9", source_id=f"EV-P9-{status}")
+
+    def double(target: str, surface: str, touched: list[int]) -> Any:
+        def f(i: Any, e: dict[str, Any], **_k: Any) -> dict[str, Any]:
+            status = e["fields"]["result"]["status"]
+            if status == target:
+                touched.append(z.mutate_existing(i, surface))
+            return {"outcome": f"evidence_{status}"}
+        return f
+
+    for n, target in enumerate(NON_ANSWER_STATUSES):
+        other = NON_ANSWER_STATUSES[(n + 1) % len(NON_ANSWER_STATUSES)]
+        for surface in z.PROTECTED_SURFACES:
+            touched: list[int] = []
+            call = double(target, surface, touched)
+            assert z.gimp(inst, envelope(other), call=call) == {
+                "outcome": f"evidence_{other}"}, (target, surface)
+            assert touched == [], (target, surface)
+            try:
+                z.gimp(inst, envelope(target), call=call)
+            except AssertionError as error:
+                assert surface in str(error), (target, surface, str(error)[:300])
+            else:
+                pytest.fail(f"gimp missed an in-place update of {surface} on {target}"
+                            f" (rows touched: {touched})")
+            assert touched and touched[0] >= 1, (target, surface, touched)
+    assert z.protected_surface_counts(inst) == seeded["counts"]     # in place: counts unchanged
