@@ -338,7 +338,7 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_d3b2: bool | None = None,
                              include_d3b3: bool | None = None,
                              include_d3c: bool = False, include_d3c2: bool = False,
-                             include_d3c3: bool = False) -> Any:
+                             include_d3c3: bool = False, include_hx1: bool = False) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -375,6 +375,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         raise ValueError("appointment verification D3c-2 composes on D3c-1")
     if include_d3c3 and not include_d3c2:
         raise ValueError("appointment verification D3c-3 composes on D3c-2")
+    if include_hx1 and not include_d3c3:
+        raise ValueError("HX1 helper EXECUTE closure composes on D3c-3")
     from haloflow.m05.eligibility_doc_units import (
         EL5_INSTALLED_STATE_PROFILES,
         EL5_TENANT_MIGRATIONS,
@@ -482,6 +484,14 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
 
         fx1_units = (*fx1_units, D3C3_TENANT_MIGRATIONS)
         fx1_profiles.update(D3C3_INSTALLED_STATE_PROFILES)
+    if include_hx1:  # HX1: t219 (D3c-2 helper EXECUTE closure; target 219)
+        from haloflow.m05.av_acl_units import (
+            HX1_INSTALLED_STATE_PROFILES,
+            HX1_TENANT_MIGRATIONS,
+        )
+
+        fx1_units = (*fx1_units, HX1_TENANT_MIGRATIONS)
+        fx1_profiles.update(HX1_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()
