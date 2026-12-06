@@ -9,7 +9,7 @@ Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor impo
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -145,6 +145,24 @@ def canonical_digest(elements: tuple[str, ...]) -> str:
     raise NotImplementedError(SKELETON)
 
 
+# --- outcome metric (R12, T29) ------------------------------------------------------------------
+
+TERMINAL_OUTCOMES: Final = ("BOOKED_VERIFIED", "PENDING_STAFF", "DECLINED", "REFUSED", "ABANDONED")
+
+
+@dataclass(frozen=True)
+class OutcomeMetric:
+    """R12: computed over TERMINAL sessions only (every terminal outcome present, zero if none);
+    non-terminal sessions (OPEN, VERIFIED, BOOKING) are counted separately as `open`."""
+
+    terminal: dict[str, int]
+    open: int
+
+
+def outcome_metric(statuses: Iterable[str]) -> OutcomeMetric:
+    raise NotImplementedError(SKELETON)
+
+
 # --- orchestrator (v1r5 sections 5.2 to 5.5; v1r6 A1/A2) --------------------------------------
 
 
@@ -174,6 +192,23 @@ class GatewayPort(Protocol):
 
 Clock = Callable[[], datetime]
 Pause = Callable[[str], Awaitable[None]]  # test seam: named pause points (C1..C4, L, R)
+
+#: The named pause points the orchestrator / workers await (test seam; a pause may block on an
+#: event, or raise to simulate the worker dying there). Part of the frozen CP0 contract.
+PAUSE_POINTS: Final = (
+    "after_intent",            # C1: B1 committed, nothing else (0 book calls if killed here)
+    "before_lease_check",      # X14: before L
+    "after_lease_check",       # X21: L passed, adapter call not yet made
+    "after_book_return",       # C2 / X23: adapter returned, B2 not yet called
+    "after_written",           # C3: B2 committed WRITTEN, read-back not yet done
+    "after_finalize",          # C4: F-ok committed, response not yet returned
+    "before_b2_retry",         # X19b variant k: B2 rolled back once, retry not yet made
+    "recovery_after_attribution",  # X25: R classified, finalization not yet called
+    "late_between_claim_and_finish",  # T59 restart: LP-claim committed, LP-finish not yet
+    "h1_committed",            # T50: H1 committed, H2 not yet called
+)
+#: Leases are taken from the command's `now` (the service clock), 30 s (v1r5 5.2).
+LEASE_SECONDS: Final = 30
 
 
 class VoiceBookingService:

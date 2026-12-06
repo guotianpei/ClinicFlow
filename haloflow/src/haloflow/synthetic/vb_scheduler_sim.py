@@ -60,6 +60,7 @@ PROFILES: Final[dict[str, Capabilities]] = {
 FAULTS: Final = frozenset({
     "timeout_after_write", "ack_lost_after_commit", "delay_commit", "readback_fail",
     "readback_inactive", "readback_wrong_practice", "error_before_write", "validation_error",
+    "attribution_read_fail",  # read_slot and list_patient_appointments answer UNKNOWN (T20)
     *(f"readback_mismatch:{f}" for f in ("patient", "practice", "department", "provider",
                                           "location", "visit_type", "start", "end")),
 })
@@ -170,6 +171,8 @@ class VbSchedulerSim:
     async def read_slot(self, b: ClinicBinding, slot_ref: str) -> SlotState:
         self.calls["read_slot"] += 1
         clinic = self._clinic(b)
+        if self._fire("attribution_read_fail"):
+            return SlotState(SlotStateKind.UNKNOWN)
         if not self._caps.slot_ref_becomes_appointment_ref:
             return SlotState(SlotStateKind.UNKNOWN)  # not applicable on this profile
         if slot_ref not in clinic.slots:
@@ -227,6 +230,8 @@ class VbSchedulerSim:
                                         window: Window) -> list[Appointment] | Unknown:
         self.calls["list_patient_appointments"] += 1
         clinic = self._clinic(b)
+        if self._fire("attribution_read_fail"):
+            return Unknown("attribution_read_fail")
         return [self._visible(a) for a in clinic.appointments.values()
                 if a.patient_ref == patient_ref
                 and a.start_utc < window.end_utc and window.start_utc < a.end_utc]

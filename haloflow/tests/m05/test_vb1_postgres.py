@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -233,8 +234,8 @@ def test_vb1_t24_decline_is_declined_with_no_item(install: v.VB1Install, svc: An
 def test_vb1_t25_callback_time_in_the_text_only_when_configured(
         install: v.VB1Install, svc: Any, configured: bool) -> None:
     if not configured:
-        v.as_role(install, "postgres", "UPDATE {schema}.m05_vb_clinic_bindings SET callback_text"
-                  " = NULL WHERE clinic_id = %s", (v.CLINIC_A,))
+        v.admin(install, "UPDATE {schema}.m05_vb_clinic_bindings SET callback_text = NULL"
+                f" WHERE clinic_id = '{v.CLINIC_A}'")
 
     async def go() -> Any:
         sid = await opened(svc)
@@ -313,8 +314,8 @@ def test_vb1_t13_rule_changed_after_the_offer_is_refused(install: v.VB1Install, 
     async def go() -> Any:
         sid = await verified(svc)
         o = await offer(svc, sid)
-        v.as_role(install, "postgres", f"UPDATE {{schema}}.m05_vb_clinic_bindings SET rules ="
-                  f" {patch} WHERE clinic_id = %s", (v.CLINIC_A,))
+        v.admin(install, f"UPDATE {{schema}}.m05_vb_clinic_bindings SET rules = {patch}"
+                f" WHERE clinic_id = '{v.CLINIC_A}'")
         return await book(svc, sid, o)
 
     assert body(run(go()))["kind"] == "RULE_FAILED"
@@ -472,9 +473,9 @@ def test_vb1_t17c_t17d_replay_after_expiry_or_rule_change(install: v.VB1Install,
         if change == "expiry":
             clock.advance(hours=2)
         else:
-            v.as_role(install, "postgres", "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
-                      " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
-                      " WHERE clinic_id = %s", (v.CLINIC_A,))
+            v.admin(install, "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
+                    " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
+                    f" WHERE clinic_id = '{v.CLINIC_A}'")
         return first, await book(svc, sid, o)
 
     first, again = run(go())
@@ -684,10 +685,7 @@ def test_vb1_t52a_t68_item_fault_retried_in_place_persists_once(
         if branch == "i":
             v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_call_sessions SET"
                       " handoff_reasons = ARRAY['staff_request'] WHERE session_id = %s", (sid,))
-        v.as_role(install, v.OWNER, "INSERT INTO {schema}.m05_vb_test_hooks (gateway,"
-                  " item_insert_fail_remaining) VALUES ('m05_vb_book_record', %s)"
-                  " ON CONFLICT (gateway) DO UPDATE SET item_insert_fail_remaining ="
-                  " EXCLUDED.item_insert_fail_remaining", (item_fault_attempts,))
+        v.set_hook(install, "m05_vb_book_record", item_fault_attempts)
         o = await offer(svc, sid)
         sim.arm("validation_error")
         return sid, before, await book(svc, sid, o, cop="op-final")
@@ -726,9 +724,9 @@ def test_vb1_t66_iv_failure_replay_survives_later_booking_expiry_and_rule_change
         replays.append(await book(svc, sid, o))
         clock.advance(hours=3)                                       # (c) handle expired
         replays.append(await book(svc, sid, o))
-        v.as_role(install, "postgres", "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
-                  " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
-                  " WHERE clinic_id = %s", (v.CLINIC_A,))           # (d) rule changed
+        v.admin(install, "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
+                " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
+                f" WHERE clinic_id = '{v.CLINIC_A}'")               # (d) rule changed
         replays.append(await book(svc, sid, o))
         return sid, first, replays, counters
 
@@ -816,3 +814,71 @@ def test_vb1_t33_no_hold_or_release_calls(install: v.VB1Install, svc: Any, sim: 
     run(go())
     assert (sim.calls["hold"], sim.calls["release"]) == (0, 0)
     assert sim.calls["book"] == 1
+
+
+# --- CP7: T26 logs carry none of the R13 forbidden values ---------------------------------------
+
+#: distinctive synthetic sentinel patient (added to clinic A's simulator data for T26 only)
+SENTINEL = {"patient_ref": "PREF-SENTINEL-7Q2", "phone": "+15550100777",
+            "name": "Synthetic Sentinel Zqx", "dob": "1966-06-06"}
+
+
+def _record_text(records: list[logging.LogRecord]) -> str:
+    """Everything a handler could emit: message, args, and every extra attribute."""
+    return "\n".join(f"{r.getMessage()} {r.args!r} {r.__dict__!r}" for r in records)
+
+
+def _assert_absent(text: str, forbidden: dict[str, str]) -> None:
+    leaked = sorted(name for name, value in forbidden.items() if value and value in text)
+    assert not leaked, f"forbidden values in logs: {leaked}"
+
+
+def test_vb1_t26_control() -> None:
+    """(c) mutation control: the scanner catches each kind of sentinel when it IS logged."""
+    forbidden = {"phone": SENTINEL["phone"], "op_ref": "f" * 32, "body": '{"kind":"OP_BOOKED"}'}
+    record = logging.LogRecord("haloflow.m05.vb_booking", logging.INFO, __file__, 1,
+                               "booked %s", (SENTINEL["phone"],), None)
+    with pytest.raises(AssertionError, match="phone"):
+        _assert_absent(_record_text([record]), forbidden)
+    extra = logging.LogRecord("x", logging.INFO, __file__, 1, "ok", (), None)
+    extra.__dict__["op"] = "f" * 32
+    with pytest.raises(AssertionError, match="op_ref"):
+        _assert_absent(_record_text([extra]), forbidden)
+    _assert_absent(_record_text([logging.LogRecord("x", logging.INFO, __file__, 1,
+                                                   "session %s", (str(uuid.uuid4()),),
+                                                   None)]), forbidden)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_vb1_t26_logs_carry_no_forbidden_values(install: v.VB1Install, sim: Any,
+                                                clock: v.FakeClock, profile: str,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    from haloflow.synthetic.vb_scheduler_sim import SimPatient
+
+    sim.clinics[v.CLINIC_A].patients[SENTINEL["patient_ref"]] = SimPatient(
+        SENTINEL["patient_ref"], SENTINEL["phone"], SENTINEL["name"], SENTINEL["dob"])
+    caplog.set_level(logging.DEBUG)
+    service = v.service(install, sim, clock)
+
+    async def go() -> tuple[str, dict[str, Any], Any]:
+        sid = await opened(service)
+        await service.identify(v.auth(), sid, SENTINEL["phone"])
+        assert body(await service.verify(v.auth(), sid, {"dob": SENTINEL["dob"]}))["kind"] == \
+            "VERIFIED"
+        o = await offer(service, sid)
+        reply = await book(service, sid, o)
+        await service.handoff(v.auth(), sid, "staff_request")
+        await service.end(v.auth(), sid, "done")
+        await v.sweepers(install, sim, clock).sweep_handoff()
+        return sid, o, reply
+
+    sid, o, reply = run(go())
+    op = v.ops_of(install, sid)[0]
+    ref = str(v.q(install, "SELECT op_ref FROM {schema}.m05_vb_operations WHERE op_id = %s",
+                  (op["op_id"],))[0][0])
+    forbidden = {**SENTINEL, "handle": o["handle"], "handle_sha256": v.sha(o["handle"]),
+                 "op_ref": ref, "credential": v.TOKENS["CRED-A"],
+                 "credential_sha256": v.sha(v.TOKENS["CRED-A"]),
+                 "appointment_ref": str(op["appointment_ref"] or ""), "body": reply.body}
+    assert caplog.records, "the full run logged nothing (T26 needs real log output)"
+    _assert_absent(_record_text(caplog.records), forbidden)  # permitted UUIDs/codes may appear

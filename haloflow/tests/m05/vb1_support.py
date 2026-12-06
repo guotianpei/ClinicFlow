@@ -20,6 +20,7 @@ import sa_support as sa
 from psycopg import sql
 
 from haloflow.m05.vb_contract import ClinicBinding, DepartmentBinding, Slot, VisitBinding
+from haloflow.m05.vb_units import GATEWAY_NAMES
 from haloflow.synthetic.vb_scheduler_sim import SimClinic, SimPatient, VbSchedulerSim
 
 VB1_TARGET: Final = 238
@@ -138,8 +139,23 @@ def seed_sql(profile: str = "athena-sim") -> str:
         f" '2026-12-01T00:00:00Z', NULL, '{CRED_IDS['CRED-A-OLD']}', '{now}'),"
         f" ('{CRED_IDS['CRED-B']}', '{sha(TOKENS['CRED-B'])}', ARRAY['LINE-B1'],"
         f" '2026-12-01T00:00:00Z', NULL, NULL, '{now}');",
+        # one zero row per gateway: the owner may only UPDATE the seam (t220 grants)
+        "INSERT INTO {schema}.m05_vb_test_hooks (gateway) SELECT g FROM unnest(ARRAY["
+        + ", ".join(f"'{name}'" for name, _t in GATEWAY_NAMES) + "]) AS g;",
     ]
     return "\n".join(rows) + "\n"
+
+
+def admin(inst: Any, statement: str) -> None:
+    """Admin-applied configuration change (the same seam as the seed), `{schema}` replaced."""
+    sa.admin(inst, statement.replace("{schema}", inst.schema))
+
+
+def set_hook(inst: Any, gateway: str, attempts: int) -> None:
+    """Arm the item-insert fault seam of one gateway (owner UPDATE of its seeded row)."""
+    out = as_role(inst, OWNER, "UPDATE {schema}.m05_vb_test_hooks SET"
+                  " item_insert_fail_remaining = %s WHERE gateway = %s", (attempts, gateway))
+    assert out["outcome"] == "success", out
 
 
 # --- composition and installs ------------------------------------------------------------------
@@ -337,6 +353,56 @@ def sweepers(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "s1
     return Sweepers(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
 
 
+class WorkerKilled(BaseException):
+    """Raised at a pause point to simulate the worker dying there (not caught as Exception)."""
+
+
+class Pauses:
+    """Test seam for `PAUSE_POINTS`: `kill(name)` dies there; `hold(name)` blocks there until
+    `release(name)`; `on(name, fn)` runs a callback there. `seen` records every point reached."""
+
+    def __init__(self) -> None:
+        import asyncio
+
+        self._asyncio = asyncio
+        self.seen: list[str] = []
+        self._kill: set[str] = set()
+        self._hold: dict[str, Any] = {}
+        self._reached: dict[str, Any] = {}
+        self._on: dict[str, Any] = {}
+
+    def kill(self, name: str) -> None:
+        self._kill.add(name)
+
+    def hold(self, name: str) -> None:
+        self._hold[name] = self._asyncio.Event()
+        self._reached[name] = self._asyncio.Event()
+
+    def on(self, name: str, fn: Any) -> None:
+        self._on[name] = fn
+
+    async def reached(self, name: str) -> None:
+        await self._reached[name].wait()
+
+    def release(self, name: str) -> None:
+        self._hold.pop(name).set()
+
+    async def __call__(self, name: str) -> None:
+        from haloflow.m05.vb_booking import PAUSE_POINTS
+
+        assert name in PAUSE_POINTS, name
+        self.seen.append(name)
+        if name in self._on:
+            result = self._on[name]()
+            if hasattr(result, "__await__"):
+                await result
+        if name in self._kill:
+            raise WorkerKilled(name)
+        if name in self._hold:
+            self._reached[name].set()
+            await self._hold[name].wait()
+
+
 # --- deciding checkers (each one has a live control in test_vb1_checkers_postgres.py) ----------
 
 SESSION_COLS: Final = ("status", "active_op_id", "last_op_id", "failures", "end_requested",
@@ -463,5 +529,6 @@ def owner_insert_item(inst: Any, session_id: str, reason: str, discriminator: st
 
 
 __all__ = ["CLINIC_A", "CLINIC_B", "CRED_IDS", "LINES", "OWNER", "TOKENS", "VB1_TARGET",
-           "VB1Install", "as_role", "binding", "gw", "is_skeleton", "q", "seed_sql", "sha",
-           "sim_clinics", "simulator", "t238_install", "vb1_catalog", "vb1_registry"]
+           "Pauses", "VB1Install", "WorkerKilled", "as_role", "binding", "gw", "is_skeleton",
+           "q", "seed_sql", "set_hook", "sha", "sim_clinics", "simulator", "t238_install",
+           "vb1_catalog", "vb1_registry"]

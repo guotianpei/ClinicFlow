@@ -291,6 +291,42 @@ def test_vb1_normalise_control() -> None:
         _check_normalise(generic_conflict)
 
 
+# --- T29: the outcome metric (R12): terminal sessions only, open counted separately ---------
+
+_T29_INPUT = ("OPEN", "VERIFIED", "BOOKING", "BOOKED_VERIFIED", "BOOKED_VERIFIED",
+              "PENDING_STAFF", "DECLINED", "ABANDONED", "VERIFIED")
+_T29_WANT = ({"BOOKED_VERIFIED": 2, "PENDING_STAFF": 1, "DECLINED": 1, "REFUSED": 0,
+              "ABANDONED": 1}, 4)
+Metric = Callable[[tuple[str, ...]], vb.OutcomeMetric]
+
+
+def _check_metric(metric: Metric) -> None:
+    got = metric(_T29_INPUT)
+    assert (got.terminal, got.open) == _T29_WANT, \
+        f"expected terminal/open {_T29_WANT}, got {(got.terminal, got.open)}"
+    empty = metric(())
+    assert (empty.terminal, empty.open) == (dict.fromkeys(vb.TERMINAL_OUTCOMES, 0), 0)
+
+
+def test_vb1_t29_outcome_metric() -> None:
+    _check_metric(vb.outcome_metric)
+
+
+def test_vb1_t29_control() -> None:
+    def ref(statuses: tuple[str, ...]) -> vb.OutcomeMetric:
+        terminal = {k: sum(1 for s in statuses if s == k) for k in vb.TERMINAL_OUTCOMES}
+        return vb.OutcomeMetric(terminal, sum(1 for s in statuses if s not in terminal))
+
+    _check_metric(ref)
+
+    def counts_open_as_outcomes(statuses: tuple[str, ...]) -> vb.OutcomeMetric:
+        base = ref(statuses)
+        return vb.OutcomeMetric({**base.terminal, "OPEN": base.open}, base.open)
+
+    with pytest.raises(AssertionError, match="expected terminal/open"):
+        _check_metric(counts_open_as_outcomes)
+
+
 # --- T31: booking logic imports no simulator or vendor module (R16) --------------------------
 
 _FORBIDDEN_PREFIXES = ("haloflow.synthetic", "haloflow.ehr", "haloflow.modules", "httpx",
