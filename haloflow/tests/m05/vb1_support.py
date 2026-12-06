@@ -271,6 +271,197 @@ def is_skeleton(outcome: dict[str, Any]) -> bool:
             and outcome.get("message") == SKELETON)
 
 
+# --- orchestrator wiring for the behaviour tests -------------------------------------------------
+
+
+class GatewayError(Exception):
+    def __init__(self, sqlstate: str | None, message: str | None) -> None:
+        super().__init__(f"{sqlstate}: {message}")
+        self.sqlstate = sqlstate
+        self.message = message
+
+
+class DbGateways:
+    """`GatewayPort` over real committed runtime-role calls (one transaction per call)."""
+
+    def __init__(self, inst: Any) -> None:
+        self.inst = inst
+        self.calls: list[str] = []
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        import asyncio
+
+        self.calls.append(gateway)
+        out = await asyncio.to_thread(gw, self.inst, gateway.removeprefix("m05_vb_"), command)
+        if out["outcome"] != "success":
+            raise GatewayError(out.get("sqlstate"), out.get("message"))
+        value = out["value"]
+        return value if isinstance(value, dict) else {"value": value}
+
+
+class FakeClock:
+    def __init__(self, start: datetime = datetime(2027, 3, 15, 13, 0, tzinfo=UTC)) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kw: float) -> None:
+        self.now = self.now + timedelta(**kw)
+
+
+def auth(cred: str = "CRED-A", line: str = "LINE-A1") -> Any:
+    from haloflow.m05.vb_booking import Auth
+
+    return Auth(sha(TOKENS[cred]), line)
+
+
+def service(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "w1",
+            pause: Any = None) -> Any:
+    from haloflow.m05.vb_booking import VoiceBookingService
+
+    return VoiceBookingService(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
+
+
+def recovery(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "r1",
+             pause: Any = None) -> Any:
+    from haloflow.m05.vb_booking import RecoveryWorker
+
+    return RecoveryWorker(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
+
+
+def sweepers(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "s1",
+             pause: Any = None) -> Any:
+    from haloflow.m05.vb_booking import Sweepers
+
+    return Sweepers(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
+
+
+# --- deciding checkers (each one has a live control in test_vb1_checkers_postgres.py) ----------
+
+SESSION_COLS: Final = ("status", "active_op_id", "last_op_id", "failures", "end_requested",
+                       "handoff_reasons", "handoff_done", "clinic_id")
+
+
+def session_row(inst: Any, session_id: str) -> dict[str, Any]:
+    rows = q(inst, "SELECT status, active_op_id::text, last_op_id::text, failures, end_requested,"
+             " handoff_reasons, handoff_done, clinic_id FROM {schema}.m05_vb_call_sessions"
+             " WHERE session_id = %s", (session_id,))
+    assert len(rows) == 1, f"session {session_id} not found"
+    return dict(zip(SESSION_COLS, rows[0], strict=True))
+
+
+def assert_session(inst: Any, session_id: str, *, status: str, last_op: str | None = None,
+                   failures: int | None = None, pending: frozenset[str] = frozenset()) -> None:
+    row = session_row(inst, session_id)
+    assert row["status"] == status, f"expected session status {status}, got {row['status']}"
+    assert (row["active_op_id"] is None) == (status != "BOOKING"), \
+        f"I7 violated: status {row['status']} with pointer {row['active_op_id']}"
+    if last_op is not None:
+        assert row["last_op_id"] == last_op, \
+            f"expected last_op_id {last_op}, got {row['last_op_id']}"
+    if failures is not None:
+        assert row["failures"] == failures, f"expected failures {failures}, got {row['failures']}"
+    got_pending = frozenset(row["handoff_reasons"]) - frozenset(row["handoff_done"])
+    assert got_pending == pending, f"expected pending {sorted(pending)}, got {sorted(got_pending)}"
+
+
+def items(inst: Any, session_id: str) -> set[tuple[str, str]]:
+    return {(str(r[0]), str(r[1])) for r in q(
+        inst, "SELECT reason, discriminator FROM {schema}.m05_vb_items WHERE session_id = %s",
+        (session_id,))}
+
+
+def assert_items(inst: Any, session_id: str, expected: set[tuple[str, str]]) -> None:
+    got = items(inst, session_id)
+    assert got == expected, f"expected items {sorted(expected)}, got {sorted(got)}"
+
+
+def assert_i7_everywhere(inst: Any, *, no_pending: bool = False) -> None:
+    """I7 on every session; each non-null pointer names a NON-terminal op of the same
+    session (v1r6 A5.3); optionally no pending reasons anywhere (T48)."""
+    rows = q(inst, "SELECT s.session_id::text, s.status, s.active_op_id::text, o.state,"
+             " o.session_id::text, cardinality(ARRAY(SELECT unnest(s.handoff_reasons) EXCEPT"
+             " SELECT unnest(s.handoff_done))) FROM {schema}.m05_vb_call_sessions s"
+             " LEFT JOIN {schema}.m05_vb_operations o ON o.op_id = s.active_op_id")
+    for sid, status, ptr, op_state, op_session, n_pending in rows:
+        assert (ptr is None) == (status != "BOOKING"), f"I7 violated on {sid}: {status}/{ptr}"
+        if ptr is not None:
+            assert op_session == sid and op_state in ("INTENT", "WRITTEN", "UNKNOWN"), \
+                f"pointer of {sid} names {op_state} op of {op_session}"
+        if no_pending:
+            assert n_pending == 0, f"session {sid} has {n_pending} pending reason(s)"
+
+
+def op_row(inst: Any, op_id: str) -> dict[str, Any]:
+    rows = q(inst, "SELECT state, appointment_ref, response_json, terminal_at, client_op_id"
+             " FROM {schema}.m05_vb_operations WHERE op_id = %s", (op_id,))
+    assert len(rows) == 1, f"operation {op_id} not found"
+    return dict(zip(("state", "appointment_ref", "response_json", "terminal_at",
+                     "client_op_id"), rows[0], strict=True))
+
+
+def ops_of(inst: Any, session_id: str) -> list[dict[str, Any]]:
+    rows = q(inst, "SELECT op_id::text FROM {schema}.m05_vb_operations WHERE session_id = %s"
+             " ORDER BY created_at", (session_id,))
+    return [{"op_id": r[0], **op_row(inst, r[0])} for r in rows]
+
+
+RESPONSE_KEYS: Final = ("v", "kind", "op_id", "client_op_id", "retryable", "session_after",
+                        "callback", "text")
+
+
+def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: str,
+                       callback: bool) -> dict[str, Any]:
+    """v1r6 A2 shape: fixed key order, canonical encoding, branch-dependent fields."""
+    data = json.loads(body)
+    keys = tuple(data)
+    want_keys = RESPONSE_KEYS + (("confirmation",) if kind == "OP_BOOKED" else ())
+    assert keys == want_keys, f"expected keys {want_keys}, got {keys}"
+    assert body == json.dumps(data, ensure_ascii=True, separators=(",", ":")), \
+        "response is not canonically encoded"
+    assert (data["v"], data["kind"], data["retryable"], data["session_after"]) == (
+        "vb1-r1", kind, retryable, session_after), \
+        f"expected {(kind, retryable, session_after)}, got " \
+        f"{(data['kind'], data['retryable'], data['session_after'])}"
+    assert (data["callback"] is not None) == callback, f"callback {data['callback']!r}"
+    for banned in ("offers", "alternatives", "handle"):
+        assert banned not in body, f"stored response carries {banned}"
+    return data
+
+
+def owner_insert_session(inst: Any, status: str = "VERIFIED", clinic: str = CLINIC_A,
+                         line: str = "LINE-A1", reasons: tuple[str, ...] = (),
+                         done: tuple[str, ...] = ()) -> str:
+    """Hand-built state for checker controls and storage rows (privileged setup only)."""
+    import uuid
+
+    sid = str(uuid.uuid4())
+    terminal = status in ("BOOKED_VERIFIED", "PENDING_STAFF", "DECLINED", "REFUSED", "ABANDONED")
+    out = as_role(inst, OWNER,
+                  "INSERT INTO {schema}.m05_vb_call_sessions (session_id, clinic_id,"
+                  " provider_call_id, line_id, status, patient_ref, handoff_reasons,"
+                  " handoff_done, outcome_mode, opened_at, last_activity_at, finalized_at)"
+                  " VALUES (%s, %s, %s, %s, %s, 'P1', %s, %s, %s, now(), now(), %s)",
+                  (sid, clinic, f"call-{sid[:8]}", line, status, list(reasons), list(done),
+                   "SIMULATED" if terminal else None, datetime.now(UTC) if terminal else None))
+    assert out["outcome"] == "success", out
+    return sid
+
+
+def owner_insert_item(inst: Any, session_id: str, reason: str, discriminator: str = "",
+                      appointment_ref: str | None = None, op_id: str | None = None) -> None:
+    import uuid
+
+    out = as_role(inst, OWNER,
+                  "INSERT INTO {schema}.m05_vb_items (item_id, clinic_id, session_id, reason,"
+                  " discriminator, appointment_ref, op_id, created_at) VALUES"
+                  " (%s, %s, %s, %s, %s, %s, %s, now())",
+                  (str(uuid.uuid4()), CLINIC_A, session_id, reason, discriminator,
+                   appointment_ref, op_id))
+    assert out["outcome"] == "success", out
+
+
 __all__ = ["CLINIC_A", "CLINIC_B", "CRED_IDS", "LINES", "OWNER", "TOKENS", "VB1_TARGET",
            "VB1Install", "as_role", "binding", "gw", "is_skeleton", "q", "seed_sql", "sha",
            "sim_clinics", "simulator", "t238_install", "vb1_catalog", "vb1_registry"]
