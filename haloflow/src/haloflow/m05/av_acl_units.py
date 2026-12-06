@@ -9,7 +9,7 @@ by `haloflow_runtime` only through their PUBLIC EXECUTE entry. Every legitimate 
 SECURITY DEFINER gateway running as the M05 owner, so t219 revokes PUBLIC and re-asserts the
 owner's EXECUTE. No earlier unit is edited; bodies are unchanged; no explicit grant is removed.
 
-CP0 (RED): the unit is registered with a no-op step so the tests can request the target.
+CP0 (RED, accepted at 9f3e960) registered a no-op step; CP1 (GREEN) applies the closure.
 """
 
 from __future__ import annotations
@@ -44,12 +44,15 @@ CLOSED_HELPERS: Final[tuple[str, ...]] = (
     "m05_av_test_extract_fault(text)",
 )
 
-T219_SQL: Final = r"""
--- t219:step:grants
--- CP0 (RED): deliberately no ACL change; the statement only names the tenant schema, as every
--- tenant unit must.
-SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = '{schema}';
-"""
+_SIGNATURES: Final = ", ".join("{schema}." + sig for sig in CLOSED_HELPERS)
+
+# CP1 (GREEN): the fifteen exact signatures lose PUBLIC; the M05 owner's EXECUTE is re-asserted
+# (idempotent). The migrator, as function owner, keeps its implicit and explicit EXECUTE; no
+# runtime grant is added and no other function's ACL is touched.
+T219_SQL: Final = (
+    "-- t219:step:grants\n"
+    f"REVOKE ALL ON FUNCTION {_SIGNATURES} FROM PUBLIC;\n"
+    f"GRANT EXECUTE ON FUNCTION {_SIGNATURES} TO haloflow_m05_owner;\n")
 
 assert not re.search(r"__[A-Z_]+__", T219_SQL)
 
