@@ -21,6 +21,14 @@
 #   all        every group above, in this order (the default; local use)
 # Command resolution (2A-C10) and the clean-tree checks (2A-C11) run in every group.
 #
+# --part a|b (only with --rows test-ci or test-make; default full) splits that C09 row
+# across two jobs so that no job runs the full gate test command more than twice
+# (amended 2026-12-06, P1; run 47611158934 hit the hosted 6 h limit with four runs):
+#   a     the clean baseline, then the m02 specimen run
+#   b     the m01 specimen run, then the clean post-run
+#   full  all four, in this order (the default)
+# Every run is still the resolved, unchanged gate command; C10 and C11 run in both parts.
+#
 # Command resolution fails closed (2A-C10). Each gate `run:` line in the
 # workflow must be preceded by exactly one marker comment:
 #     # gate-reachability: lint | type | test
@@ -44,6 +52,7 @@ EVIDENCE=""
 MODE="run"
 RESOLVE_ONLY=0
 ROWS="all"
+PART="full"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -53,6 +62,7 @@ while [ $# -gt 0 ]; do
         --selftest) MODE="selftest"; shift ;;
         --resolve-only) RESOLVE_ONLY=1; shift ;;
         --rows) ROWS="$2"; shift 2 ;;
+        --part) PART="$2"; shift 2 ;;
         *) echo "gate-reachability: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -61,8 +71,16 @@ case "$ROWS" in
     all|lint-type|test-ci|test-make|test-unit) ;;
     *) echo "gate-reachability: unknown --rows $ROWS" >&2; exit 2 ;;
 esac
-if [ "$MODE" = "selftest" ] && [ "$ROWS" != "all" ]; then
-    echo "gate-reachability: --selftest takes no --rows" >&2
+case "$PART" in
+    full|a|b) ;;
+    *) echo "gate-reachability: unknown --part $PART" >&2; exit 2 ;;
+esac
+if [ "$PART" != "full" ] && [ "$ROWS" != "test-ci" ] && [ "$ROWS" != "test-make" ]; then
+    echo "gate-reachability: --part $PART needs --rows test-ci or test-make" >&2
+    exit 2
+fi
+if [ "$MODE" = "selftest" ] && { [ "$ROWS" != "all" ] || [ "$PART" != "full" ]; }; then
+    echo "gate-reachability: --selftest takes no --rows or --part" >&2
     exit 2
 fi
 want() { [ "$ROWS" = "all" ] || [ "$ROWS" = "$1" ]; }
@@ -155,6 +173,38 @@ if [ "$MODE" = "selftest" ]; then
         [ ! -e "$leftover" ] || die "selftest C11: $leftover remains"
     done
     log "selftest C11: injected failure exited $rc; trap removed specimens; tree clean"
+
+    # P1 part argument. Positive control: each C09 part is accepted and recorded
+    # (--resolve-only runs no gate). Negative controls: an unknown part, or a part with a
+    # non-C09 row, is refused (exit 2) with its own message before anything runs; a
+    # generic "unknown argument" refusal does not count.
+    for args in "--rows test-ci --part a" "--rows test-ci --part b" \
+        "--rows test-make --part a" "--rows test-make --part b"; do
+        rm -rf "$tmp/part-ok"
+        # shellcheck disable=SC2086
+        "$0" $args --resolve-only --venv "$VENV_DIR" --workflow "$WORKFLOW" \
+            --evidence "$tmp/part-ok" >>"$LOG" 2>&1
+        rc=$?
+        [ "$rc" = "0" ] || die "selftest P1 '$args': not accepted (exit $rc)"
+        grep -qx "part: ${args##* }" "$tmp/part-ok/gate-reachability.log" \
+            || die "selftest P1 '$args': part not recorded"
+        log "selftest P1 '$args': accepted and recorded (positive control)"
+    done
+    for case in "--rows test-ci --part c|unknown --part c" \
+        "--rows test-unit --part a|--part a needs --rows test-ci or test-make" \
+        "--rows lint-type --part b|--part b needs --rows test-ci or test-make" \
+        "--rows all --part a|--part a needs --rows test-ci or test-make"; do
+        args="${case%%|*}"; want_msg="${case#*|}"
+        # shellcheck disable=SC2086
+        msg=$("$0" $args --venv "$VENV_DIR" --workflow "$WORKFLOW" \
+            --evidence "$tmp/part" 2>&1)
+        rc=$?
+        printf '%s\n' "$msg" >> "$LOG"
+        [ "$rc" = "2" ] || die "selftest P1 '$args': expected exit 2, got $rc"
+        printf '%s' "$msg" | grep -qF -- "$want_msg" \
+            || die "selftest P1 '$args': refused without the part message"
+        log "selftest P1 '$args': refused (exit 2, '$want_msg')"
+    done
     log "SELFTEST PASS"
     exit 0
 fi
@@ -164,6 +214,7 @@ fi
 : > "$LOG"
 log "evidence label: separate harness invocation in a dedicated reachability job of the same workflow run, same commit, same verified install and PostgreSQL 17 service, executing the resolved gate commands"
 log "rows: $ROWS"
+log "part: $PART"
 resolve_all "$WORKFLOW" 2>>"$LOG" || die "C10: gate command resolution failed closed"
 log "commit: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
 log "resolved lint: $LINT_CMD"
@@ -284,13 +335,18 @@ for path in ci:"$TEST_CMD" mk:test mu:test-unit; do
     esac
     runner=( ci "$target" ); [ "$kind" != "ci" ] && runner=( mk "$target" )
     row="2A-C09${kind}"
-    expect_clean "$row baseline" "${runner[@]}"
-    for spec in tests/m02/test_c09_specimen.py tests/m01/test_c09_twin.py; do
+    case "$PART" in
+        a) specs=( tests/m02/test_c09_specimen.py ) ;;
+        b) specs=( tests/m01/test_c09_twin.py ) ;;
+        *) specs=( tests/m02/test_c09_specimen.py tests/m01/test_c09_twin.py ) ;;
+    esac
+    [ "$PART" = "b" ] || expect_clean "$row baseline" "${runner[@]}"
+    for spec in "${specs[@]}"; do
         write_specimen "$spec" "$TEST_SPECIMEN"
         expect_test_failure "$row $spec" "$spec::test_specimen" "${runner[@]}"
         remove_specimen "$spec"
     done
-    expect_clean "$row post-run" "${runner[@]}"
+    [ "$PART" = "a" ] || expect_clean "$row post-run" "${runner[@]}"
 done
 
 # --- 2A-F03 (via the C07 path lists): tests/conftest.py is in both lint scopes
@@ -305,4 +361,4 @@ fi
 status=$(git status --porcelain)
 [ -z "$status" ] || die "C11: working tree not clean after the run: $status"
 log "C11: working tree clean before and after"
-log "PASS ($ROWS)"
+log "PASS ($ROWS, part $PART)"

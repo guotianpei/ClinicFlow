@@ -162,13 +162,22 @@ jobs:
   # harness invocation in a dedicated job of this workflow run, at the same commit, with
   # the same verified install and PostgreSQL 17 service as verify-m01, executing the gate
   # commands it resolves from verify-m01's markers. One --rows group per job, each with
-  # its own 6h budget; all four are required by verify-m01-all. Nothing is committed;
-  # each job uploads its own log as separately named evidence.
+  # its own 6h budget; every matrix entry is required by verify-m01-all. Nothing is
+  # committed; each job uploads its own log as separately named evidence.
+  # Amended 2026-12-06 (P1): the test-ci and test-make C09 rows ran four full gate test
+  # runs each and passed the 6h limit (run 47611158934). Each is split into --part a
+  # (baseline + m02 specimen) and --part b (m01 specimen + post-run), two runs per job.
   verify-m01-reach:
     strategy:
       fail-fast: false
       matrix:
-        rows: [lint-type, test-ci, test-make, test-unit]
+        include:
+          - {rows: lint-type, part: full}
+          - {rows: test-ci, part: a}
+          - {rows: test-ci, part: b}
+          - {rows: test-make, part: a}
+          - {rows: test-make, part: b}
+          - {rows: test-unit, part: full}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -237,13 +246,14 @@ jobs:
       - run: >-
           scripts/gate-reachability.sh
           --rows "${{ matrix.rows }}"
+          --part "${{ matrix.part }}"
           --venv "$VENV"
           --workflow ../.github/workflows/m01.yml
-          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}"
+          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}-${{ matrix.part }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: verify-evidence-reach-${{ matrix.rows }}-${{ github.run_id }}
+          name: verify-evidence-reach-${{ matrix.rows }}-${{ matrix.part }}-${{ github.run_id }}
           path: ${{ runner.temp }}/verify-evidence
 
   verify-m01-mutation:
