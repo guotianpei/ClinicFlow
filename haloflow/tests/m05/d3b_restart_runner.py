@@ -42,7 +42,13 @@ def main(argv: list[str]) -> int:
         install.runtime_target = c.D3C_TARGET  # type: ignore[attr-defined]
         install.runtime_registry = c.d3c_registry  # type: ignore[attr-defined]
         install.runtime_catalog = c.d3c_catalog  # type: ignore[attr-defined]
-    payer = b3.FileSimPayer(job["payer"], create=False, transport_ref=job["transport_ref"],
+    elif job.get("composition") == "d3c3":        # D3c-3 GREEN v1r1 F5: a tenant at t218
+        import d3c3_support as z  # noqa: PLC0415
+
+        install.runtime_target = z.D3C3_TARGET  # type: ignore[attr-defined]
+        install.runtime_registry = z.d3c3_registry  # type: ignore[attr-defined]
+        install.runtime_catalog = z.d3c3_catalog  # type: ignore[attr-defined]
+    payer =b3.FileSimPayer(job["payer"], create=False, transport_ref=job["transport_ref"],
                             guarantees=tuple(job["guarantees"]))
     barrier = Path(job["barrier"]) if job.get("barrier") else None
     barrier_kind = str(job.get("barrier_kind") or "dispatched")

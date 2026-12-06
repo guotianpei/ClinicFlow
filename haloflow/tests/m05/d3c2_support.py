@@ -535,6 +535,15 @@ async def extractor_runtime(install: Any) -> AsyncIterator[tuple[Any, Any]]:
     worker_module = importlib.import_module("haloflow.m05.av_extract_worker")
     extractor_cls = worker_module.AppointmentVerificationExtractor
     capabilities = frozenset({WORKER_CAPABILITY, c.PUBLISH_CAPABILITY, c.APPEND_CAPABILITY})
+    # GREEN HARNESS CORRECTION (proposed, D3c-3 green v1): an install composed ABOVE the D3c-2
+    # target (the D3c-3 install, t218) runs the extractor on its own registry, as the D3c-1 /
+    # D3c-3 runtimes do (`install.runtime_registry()`); pinned to D3c-2 it is TENANT_INACTIVE
+    # there. Every install at or below t215 keeps the D3c-2 registry unchanged.
+    if int(getattr(install, "runtime_target", 0)) > int(d3c2_registry().target_version):
+        registry, catalog = install.runtime_registry(), install.runtime_catalog()
+        supported = frozenset({int(install.runtime_target)})
+    else:
+        registry, catalog, supported = d3c2_registry(), d3c2_catalog(), d3c2_supported()
     pool = TenantPool(install.ids.logins[sa.RUNTIME], min_size=1, max_size=3)
     await pool.open()
     try:
@@ -543,8 +552,8 @@ async def extractor_runtime(install: Any) -> AsyncIterator[tuple[Any, Any]]:
                 pool=pool, control_store=PsycopgControlStore(pool),
                 migrator_connect=sv._factory(install.ids.logins[sa.MIGRATOR]),
                 provisioner_connect=sv._factory(install.ids.logins["haloflow_provisioner"])),
-            registry=d3c2_registry(), catalog=d3c2_catalog(),
-            supported_schema_versions=d3c2_supported(),
+            registry=registry, catalog=catalog,
+            supported_schema_versions=supported,
             activation_policy=ActivationPolicy.ENFORCE)
 
         async def context() -> Any:

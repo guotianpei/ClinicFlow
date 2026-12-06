@@ -54,6 +54,8 @@ dev = [
     "pytest-httpx>=0.30.0",
     "ruff>=0.4.0",
     "mypy>=1.10.0",
+    # D3c-3 DATA-05: the simulated-connector JSON Schemas are validated in tests only.
+    "jsonschema==4.25.1",
 ]
 
 [tool.hatch.build.targets.wheel]
