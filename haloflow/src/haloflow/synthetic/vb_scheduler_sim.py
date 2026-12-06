@@ -107,6 +107,13 @@ class VbSchedulerSim:
     def arm(self, fault: str, times: int = 1) -> None:
         if fault not in FAULTS:
             raise ValueError(f"unknown simulator fault {fault!r}")
+        if fault == "attribution_read_fail":
+            # one arming fails BOTH attribution reads (read_slot and list_patient_appointments)
+            # `times` times each; each read consumes its own count (Codex CP0 section 6 item 4).
+            # Consumed on both profiles (on generic-sim read_slot is NA/UNKNOWN anyway).
+            self._armed["attribution_read_fail:slot"] = times
+            self._armed["attribution_read_fail:list"] = times
+            return
         self._armed[fault] = times
         if fault == "delay_commit":
             self.delay_gate = asyncio.Event()
@@ -171,7 +178,7 @@ class VbSchedulerSim:
     async def read_slot(self, b: ClinicBinding, slot_ref: str) -> SlotState:
         self.calls["read_slot"] += 1
         clinic = self._clinic(b)
-        if self._fire("attribution_read_fail"):
+        if self._fire("attribution_read_fail:slot"):
             return SlotState(SlotStateKind.UNKNOWN)
         if not self._caps.slot_ref_becomes_appointment_ref:
             return SlotState(SlotStateKind.UNKNOWN)  # not applicable on this profile
@@ -230,7 +237,7 @@ class VbSchedulerSim:
                                         window: Window) -> list[Appointment] | Unknown:
         self.calls["list_patient_appointments"] += 1
         clinic = self._clinic(b)
-        if self._fire("attribution_read_fail"):
+        if self._fire("attribution_read_fail:list"):
             return Unknown("attribution_read_fail")
         return [self._visible(a) for a in clinic.appointments.values()
                 if a.patient_ref == patient_ref

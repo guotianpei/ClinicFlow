@@ -17,7 +17,6 @@ CP0 classification: every row is SKELETON-BLOCKED; deciding assertions are `asse
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import Any
 
 import pytest
@@ -54,10 +53,11 @@ async def _killed(coro: Any) -> None:
 
 
 def _lr(install: v.VB1Install, sid: str, op_id: str, kind: str, ref: str | None = None,
-        worker: str = "w1") -> dict[str, Any]:
+        worker: str = "w1", now: str = "2027-03-15T13:05:00Z") -> dict[str, Any]:
+    """LR with exactly the frozen keys (vb_commands: the six aligned keys plus now)."""
     return v.gw(install, "late_receive", {"clinic_id": v.CLINIC_A, "session_id": sid,
                                           "op_id": op_id, "worker_id": worker, "kind": kind,
-                                          "appointment_ref": ref})
+                                          "appointment_ref": ref, "now": now})
 
 
 # --- live control for `_obs` (classification (c): one-field-wrong state must fail) --------------
@@ -109,7 +109,7 @@ def test_vb1_t20_undetermined_attribution_no_resend(install: v.VB1Install, sim: 
         o = await offer(w1, sid)
         sim.arm("error_before_write")
         await _killed(book(w1, sid, o))
-        sim.arm("attribution_read_fail", times=2)  # S and L both UNKNOWN: UNDETERMINED
+        sim.arm("attribution_read_fail")  # S and L both UNKNOWN once: UNDETERMINED
         _expire(clock)
         await v.recovery(install, sim, clock).recover_once()
         return sid
@@ -194,38 +194,60 @@ def test_vb1_t54_t55_late_write_after_f_unres_is_lo3(install: v.VB1Install, sim:
     assert sim.calls["book"] == 1
 
 
-# --- T58 (X23): the documented L-limit ------------------------------------------------------------
+# --- T58 (X23): the documented L-limit, amended per Codex CP0 section 6 item 6 -------------------
 
 
 @pytest.mark.parametrize("variant", ["killed_after_return", "ack_lost_after_commit"])
-def test_vb1_t58_documented_boundary_no_observation(install: v.VB1Install, sim: Any,
-                                                    clock: v.FakeClock, variant: str) -> None:
+def test_vb1_t58_documented_boundary(install: v.VB1Install, sim: Any, clock: v.FakeClock,
+                                     variant: str) -> None:
+    """The worker is held after L while R (lease expired, nothing written yet) resolves the op
+    to F-unres ABSENT with may_land_late. Then the worker's book commits in the EMR.
+    - killed_after_return: the worker dies; no LR, so ZERO observations and no late item.
+    - ack_lost_after_commit: the SURVIVING worker sees UNKNOWN, its stale B2 is refused, and
+      it calls LR(UNKNOWN) (v1r5 5.4 worker rule): exactly one UNKNOWN observation, processed
+      by SW late as NO_INFO, still no late item.
+    Both: the may_land_late follow-up stays, and no automatic discovery of the unknown
+    appointment ref (the L-limit)."""
     pauses = v.Pauses()
     pauses.hold("after_lease_check")
     if variant == "killed_after_return":
         pauses.kill("after_book_return")
     w1 = v.service(install, sim, clock, "w1", pauses)
 
-    async def go() -> str:
+    async def go() -> tuple[str, Any]:
         sid = await verified(w1)
         o = await offer(w1, sid)
         if variant == "ack_lost_after_commit":
             sim.arm("ack_lost_after_commit")
         task = asyncio.create_task(book(w1, sid, o))
-        await pauses.reached("after_lease_check")
-        _expire(clock)
-        await v.recovery(install, sim, clock).recover_once()  # nothing written yet: ABSENT
-        pauses.release("after_lease_check")
-        with contextlib.suppress(v.WorkerKilled):
-            await task
+        reply: Any = None
+        try:
+            await asyncio.wait_for(pauses.reached("after_lease_check"), 20)
+            _expire(clock)
+            assert await v.recovery(install, sim, clock).recover_once() == 1
+            v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
+            pauses.release("after_lease_check")
+            if variant == "killed_after_return":
+                await _killed(asyncio.wait_for(task, 20))
+            else:
+                reply = await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
         await v.sweepers(install, sim, clock).sweep_late()
-        return sid
+        return sid, reply
 
-    sid = run(go())
+    sid, reply = run(go())
     assert n_appointments(sim) == 1  # the appointment exists in the simulator
-    assert _obs(install) == []  # LIMIT: no observation, no late item (v1r5 T58, literal)
+    op = v.op_id_of(install, sid, "op-1")
+    if variant == "killed_after_return":
+        assert _obs(install) == []
+    else:
+        assert [(o["kind"], o["appointment_ref"], o["status"], o["disposition"])
+                for o in _obs(install, op)] == [("UNKNOWN", None, "PROCESSED", "NO_INFO")]
+        assert reply.body == v.stored_response(install, op)  # LR returned the stored response
     assert v.q(install, "SELECT reason, may_land_late FROM {schema}.m05_vb_items WHERE"
                " session_id = %s", (sid,)) == [("write_unconfirmed_none_found", True)]
+    assert v.op_row(install, op)["appointment_ref"] is None  # never discovered automatically
     v.assert_session(install, sid, status="PENDING_STAFF")
     assert sim.calls["book"] == 1
 
@@ -233,35 +255,172 @@ def test_vb1_t58_documented_boundary_no_observation(install: v.VB1Install, sim: 
 # --- T59 (X24): LP-finish item fault; restart between claim and finish ----------------------------
 
 
+async def _failed_op_with_booked_obs(install: v.VB1Install, sim: Any,
+                                     clock: v.FakeClock) -> tuple[str, str]:
+    w1 = v.service(install, sim, clock, "w1")
+    sid = await verified(w1)
+    o = await offer(w1, sid)
+    sim.arm("validation_error")
+    await book(w1, sid, o)  # F-fail (iv): op FAILED, no stored ref
+    op = v.op_id_of(install, sid, "op-1")
+    out = _lr(install, sid, op, "BOOKED", "APPT-LATE-1")
+    assert out["outcome"] == "success", out
+    return sid, op
+
+
+def _obs_lease(install: v.VB1Install, op: str) -> list[tuple[Any, ...]]:
+    return v.q(install, "SELECT status, attempts, lease_owner, lease_until IS NOT NULL FROM"
+               " {schema}.m05_vb_late_observations WHERE op_id = %s", (op,))
+
+
 @pytest.mark.parametrize("variant", ["fault", "restart"])
 def test_vb1_t59_lp_finish_fault_or_restart_then_processed_once(
         install: v.VB1Install, sim: Any, clock: v.FakeClock, variant: str) -> None:
+    """Codex CP0 F2: after the faulted LP-finish rolls back, the observation is PENDING and
+    still leased to s1 (pinned); the fault is cleared and the lease expires before the new
+    consumer s2 runs and completes it exactly once."""
     async def go() -> tuple[str, str]:
-        w1 = v.service(install, sim, clock, "w1")
-        sid = await verified(w1)
-        o = await offer(w1, sid)
-        sim.arm("validation_error")
-        await book(w1, sid, o)  # F-fail (iv): op FAILED, st null
-        op = v.ops_of(install, sid)[0]["op_id"]
-        out = _lr(install, sid, op, "BOOKED", "APPT-LATE-1")
-        assert out["outcome"] == "success", out
+        sid, op = await _failed_op_with_booked_obs(install, sim, clock)
         if variant == "fault":
             v.set_hook(install, "m05_vb_late_finish", 1)
-            await v.sweepers(install, sim, clock).sweep_late()
-            assert [(o["status"], o["attempts"]) for o in _obs(install, op)] == [("PENDING", 1)]
+            await v.sweepers(install, sim, clock, "s1").sweep_late()
+            assert _obs_lease(install, op) == [("PENDING", 1, "s1", True)]
             assert ("late_write_after_resolution", "APPT-LATE-1") not in v.items(install, sid)
+            v.set_hook(install, "m05_vb_late_finish", 0)
+            await v.sweepers(install, sim, clock, "s2").sweep_late()  # lease still held
+            assert _obs_lease(install, op) == [("PENDING", 1, "s1", True)]
         else:
             dying = v.Pauses()
             dying.kill("late_between_claim_and_finish")
             await _killed(v.sweepers(install, sim, clock, "s1", dying).sweep_late())
-            assert [o["status"] for o in _obs(install, op)] == ["PENDING"]
-            _expire(clock)
+            assert _obs_lease(install, op) == [("PENDING", 1, "s1", True)]
+        _expire(clock)
         await v.sweepers(install, sim, clock, "s2").sweep_late()
         return sid, op
 
     sid, op = run(go())
-    assert [(o["status"], o["disposition"]) for o in _obs(install, op)] == [
-        ("PROCESSED", "LATE_WRITE")]
+    assert [(o["status"], o["attempts"], o["disposition"]) for o in _obs(install, op)] == [
+        ("PROCESSED", 2, "LATE_WRITE")]
+    assert sorted(v.items(install, sid)).count(("late_write_after_resolution", "APPT-LATE-1")) == 1
+
+
+# --- SW late lifecycle (v1r5 5.2 SW late; Codex CP0 F7) ------------------------------------------
+
+
+def test_vb1_sw_late_backoff_after_three_attempts_and_never_dropped(install: v.VB1Install,
+                                                                     sim: Any,
+                                                                     clock: v.FakeClock) -> None:
+    """With LP-finish failing on every sweep: attempts 1-3 retry as soon as the lease expires;
+    attempt 4 waits for the 60 s backoff (eligible at lease_until + 60 s) and attempt 5 for
+    120 s; the observation is never dropped (still PENDING after many attempts, capped
+    backoff); after the fault clears it is processed exactly once."""
+    from haloflow.m05.vb_booking import LATE_BACKOFF_CAP_SECONDS
+
+    sweeper = v.sweepers(install, sim, clock, "s1")
+
+    async def go() -> tuple[str, str, list[int]]:
+        sid, op = await _failed_op_with_booked_obs(install, sim, clock)
+        v.set_hook(install, "m05_vb_late_finish", 1)
+        seen: list[int] = []
+        for _ in range(3):
+            await sweeper.sweep_late()
+            seen.append(_obs_lease(install, op)[0][1])
+            _expire(clock)
+        await sweeper.sweep_late()          # +31 s after attempt 3: inside the 60 s backoff
+        seen.append(_obs_lease(install, op)[0][1])
+        clock.advance(seconds=30)           # lease_until + 61 s: attempt 4
+        await sweeper.sweep_late()
+        seen.append(_obs_lease(install, op)[0][1])
+        clock.advance(seconds=31 + 60)      # lease_until + 91 s < + 120 s: still backed off
+        await sweeper.sweep_late()
+        seen.append(_obs_lease(install, op)[0][1])
+        clock.advance(seconds=30)           # lease_until + 121 s: attempt 5
+        await sweeper.sweep_late()
+        seen.append(_obs_lease(install, op)[0][1])
+        for _ in range(6):                  # many more attempts at the cap: never dropped
+            clock.advance(seconds=31 + LATE_BACKOFF_CAP_SECONDS)
+            await sweeper.sweep_late()
+        assert _obs_lease(install, op)[0][:2] == ("PENDING", 11)
+        v.set_hook(install, "m05_vb_late_finish", 0)
+        clock.advance(seconds=31 + LATE_BACKOFF_CAP_SECONDS)
+        await sweeper.sweep_late()
+        return sid, op, seen
+
+    sid, op, seen = run(go())
+    assert seen == [1, 2, 3, 3, 4, 4, 5], seen
+    assert [(o["status"], o["attempts"], o["disposition"]) for o in _obs(install, op)] == [
+        ("PROCESSED", 12, "LATE_WRITE")]
+    assert sorted(v.items(install, sid)).count(("late_write_after_resolution", "APPT-LATE-1")) == 1
+
+
+def test_vb1_sw_late_aged_pending_health_metric(install: v.VB1Install, sim: Any,
+                                                clock: v.FakeClock) -> None:
+    """vb_late_pending_aged: PENDING observations received more than 15 min before now. A
+    PENDING observation 14 min old is not aged, 16 min old is; once PROCESSED it is not
+    counted."""
+    from haloflow.m05.vb_booking import LATE_PENDING_AGED_METRIC
+
+    sweeper = v.sweepers(install, sim, clock, "s1")
+
+    async def go() -> list[int]:
+        sid, op = await _failed_op_with_booked_obs(install, sim, clock)  # received 13:05Z
+        clock.now = clock.now.replace(hour=13, minute=19)
+        v.set_hook(install, "m05_vb_late_finish", 1)
+        got = []
+        await sweeper.sweep_late()
+        got.append((await sweeper.health_metrics())[LATE_PENDING_AGED_METRIC])
+        clock.now = clock.now.replace(minute=21, second=30)
+        await sweeper.sweep_late()
+        got.append((await sweeper.health_metrics())[LATE_PENDING_AGED_METRIC])
+        v.set_hook(install, "m05_vb_late_finish", 0)
+        clock.advance(minutes=1)
+        await sweeper.sweep_late()
+        assert [o["status"] for o in _obs(install, op)] == ["PROCESSED"]
+        clock.advance(minutes=1)
+        await sweeper.sweep_late()
+        got.append((await sweeper.health_metrics())[LATE_PENDING_AGED_METRIC])
+        return got
+
+    assert run(go()) == [0, 1, 0]
+
+
+@pytest.mark.parametrize("point", ["late_between_claim_and_finish", "late_before_finish"])
+def test_vb1_sw_late_stale_observation_lease_is_rejected(install: v.VB1Install, sim: Any,
+                                                         clock: v.FakeClock, point: str) -> None:
+    """Codex CP0 F7: s1 claims and is held (before its evidence read, or after the read and
+    its lease re-check but before LP-finish); its lease expires; s2 claims and processes. On
+    release s1's next gateway call is refused for its stale lease: before the read it makes
+    NO evidence read; before finish its LP-finish changes nothing. Processed once, one item."""
+    held = v.Pauses()
+    held.hold(point)
+    s1 = v.sweepers(install, sim, clock, "s1", held)
+    s2 = v.sweepers(install, sim, clock, "s2")
+
+    async def go() -> tuple[str, str, int, int]:
+        sid, op = await _failed_op_with_booked_obs(install, sim, clock)
+        task = asyncio.create_task(s1.sweep_late())
+        try:
+            await asyncio.wait_for(held.reached(point), 20)
+            reads_held = sim.calls["get_appointment"]
+            _expire(clock)
+            await s2.sweep_late()
+            assert [o["status"] for o in _obs(install, op)] == ["PROCESSED"]
+            snapshot = (_obs(install, op), v.items(install, sid))
+            reads_s2 = sim.calls["get_appointment"]
+            held.release(point)
+            await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
+        assert (_obs(install, op), v.items(install, sid)) == snapshot
+        return sid, op, reads_held, reads_s2
+
+    sid, op, reads_held, reads_s2 = run(go())
+    s2_reads = reads_s2 - reads_held
+    assert s2_reads == 1
+    assert sim.calls["get_appointment"] == reads_s2  # s1 made no read after release
+    if point == "late_between_claim_and_finish":
+        assert reads_held == 0  # s1 was held before any evidence read
+    assert [(o["attempts"], o["disposition"]) for o in _obs(install, op)] == [(2, "LATE_WRITE")]
     assert sorted(v.items(install, sid)).count(("late_write_after_resolution", "APPT-LATE-1")) == 1
 
 

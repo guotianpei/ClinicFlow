@@ -2,9 +2,10 @@
 (CP5 and CP6 rows) on a REAL t238 tenant.
 
 Governing: v1r5 sections 5.2, 5.3, 6 (X7, X8, X9, X11, X14, X18, X19b, X26) and 7 (T19-T21,
-T25b'-T25d, T35, T38, T39b, T41-T43, T45, T48, T50-T52b, T56, T57); v1r6 A3/A4 (X30, T66
-F-unres / F-ok, T68 F-unres) with Codex corrections 2 (F-unres never increments failures) and
-3 (CP6-dependent variants are not claimed GREEN at CP5).
+T25b'-T25d, T35, T38, T39b, T41-T43, T45, T48, T50-T52b, T56, T57); v1r6 A3/A4 (X30) with
+Codex corrections 2 and 3, and Codex CP0 review F2 (reachable T52b setup), F5 (T43 / T57 are
+real competing transactions through RowLockBarrier). The F-ok replay and T68 F-unres rows moved
+to test_vb1_replay_postgres / test_vb1_postgres.
 
 CP0 classification: every row is SKELETON-BLOCKED; deciding assertions are the shared checkers
 (live in test_vb1_checkers_postgres.py) plus inline counters (book calls, appointments).
@@ -175,6 +176,7 @@ def test_vb1_t25b_prime_h2_fault_then_sweeper(install: v.VB1Install, svc: Any, s
         reply = await svc.handoff(v.auth(), sid, "staff_request")
         v.assert_items(install, sid, set())
         v.assert_session(install, sid, status="VERIFIED", pending=frozenset({"staff_request"}))
+        _hook(install, "m05_vb_handoff_process", 0)  # the sweeper's H2 is attempt 1 again
         await v.sweepers(install, sim, clock).sweep_handoff()
         return sid, reply
 
@@ -336,24 +338,43 @@ def test_vb1_t42_duplicate_end_same_outcome(install: v.VB1Install, svc: Any) -> 
 @pytest.mark.parametrize("order", ["end_first", "book_first"])
 def test_vb1_t43_end_book_race(install: v.VB1Install, sim: Any, clock: v.FakeClock,
                                order: str) -> None:
+    """Codex CP0 F5: E and B1 are COMPETING open transactions. A RowLockBarrier holds the
+    session row; the first contender's gateway blocks on it, then the second's (both proven
+    blocked in pg_blocking_pids); the barrier is released and the row lock is granted in
+    queue order, forcing each commit order."""
     s1, s2 = v.service(install, sim, clock, "w1"), v.service(install, sim, clock, "w2")
 
-    async def go() -> tuple[str, Any]:
+    async def go() -> tuple[str, Any, Any]:
         sid = await verified(s1)
         o = await offer(s1, sid)
-        if order == "end_first":
-            await s2.end(v.auth(), sid, "done")
-            return sid, await book(s1, sid, o)
-        reply = await book(s1, sid, o)
-        await s2.end(v.auth(), sid, "done")
-        return sid, reply
+        barrier = v.RowLockBarrier(install, sid)
+        tasks: list[Any] = []
+        try:
+            starts = [lambda: book(s1, sid, o), lambda: s2.end(v.auth(), sid, "done")]
+            for n, start in enumerate(starts if order == "book_first" else starts[::-1]):
+                tasks.append(asyncio.create_task(start()))
+                await barrier.wait_for(n + 1)
+            assert v.session_row(install, sid)["status"] == "VERIFIED"  # nothing committed
+            barrier.release()
+            done = await v.settle(*tasks)
+        finally:
+            barrier.close()
+            await v.settle(*tasks)
+        booked, ended = done if order == "book_first" else done[::-1]
+        return sid, booked, ended
 
-    sid, reply = run(go())
+    sid, reply, ended = run(go())
+    assert not isinstance(reply, BaseException) and not isinstance(ended, BaseException)
     if order == "end_first":
-        v.assert_session(install, sid, status="DECLINED")
+        v.assert_session(install, sid, status="DECLINED", failures=0)
         assert body(reply)["kind"] == "SESSION_CLOSED" and sim.calls["book"] == 0
-    else:
-        v.assert_session(install, sid, status="BOOKED_VERIFIED")
+        assert v.ops_of(install, sid) == []
+    else:  # B1 first: E only records the end request; the booking completes (F-ok)
+        v.assert_session(install, sid, status="BOOKED_VERIFIED", failures=0)
+        assert v.session_row(install, sid)["end_requested"] == "done"
+        assert body(reply)["kind"] == "OP_BOOKED" and sim.calls["book"] == 1
+        assert n_appointments(sim) == 1
+    v.assert_items(install, sid, set())
     v.assert_i7_everywhere(install, no_pending=True)
 
 
@@ -385,9 +406,11 @@ def test_vb1_t48_two_concurrent_sweepers_one_item_per_key(install: v.VB1Install,
                                                           sim: Any, clock: v.FakeClock) -> None:
     async def go() -> list[str]:
         sids = [await verified(svc) for _ in range(3)]
-        for sid in sids:
-            v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_call_sessions SET"
-                      " handoff_reasons = ARRAY['staff_request'] WHERE session_id = %s", (sid,))
+        for sid in sids:  # H1 committed only (owner setup; H2 not run): pending reasons
+            out = v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_call_sessions SET"
+                            " handoff_reasons = ARRAY['staff_request'] WHERE session_id = %s"
+                            " AND status = 'VERIFIED' RETURNING 1", (sid,))
+            assert out == {"outcome": "success", "rows": [(1,)]}, out
         a, b = v.sweepers(install, sim, clock, "s1"), v.sweepers(install, sim, clock, "s2")
         await asyncio.gather(a.sweep_handoff(), b.sweep_handoff())
         return sids
@@ -457,38 +480,61 @@ def test_vb1_t51_handoff_and_end_then_definitive_failure(
 def test_vb1_t52b_retries_exhausted_or_killed_then_recovery(
         install: v.VB1Install, sim: Any, clock: v.FakeClock, variant: str, profile: str,
         result: str) -> None:
+    """X19 / X19b (Codex CP0 F2): B1 is claimed FIRST and held after L; H1 then commits
+    through the service (B1 would refuse a pending reason). B2's item insert is faulted on
+    attempts 1-3 (stateless seam). Variant e: three rollbacks, the worker records LR with its
+    definitive result and returns TEMPORARILY_UNAVAILABLE (not stored). Variant k: the worker
+    dies at before_b2_retry (no LR). The hook is cleared, the lease expires, R resolves by
+    attribution (never a resend) and SW late processes the observation."""
     pauses = v.Pauses()
-    if variant == "k":
-        pauses.kill("before_b2_retry")
     w1 = v.service(install, sim, clock, "w1", pauses)
+    w2 = v.service(install, sim, clock, "w2")
 
-    async def go() -> str:
+    async def go() -> tuple[str, Any]:
         sid = await verified(w1)
         o = await offer(w1, sid)
-        v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_call_sessions SET handoff_reasons ="
-                  " ARRAY['staff_request'] WHERE session_id = %s", (sid,))
-        if result == "conflict":
-            sim.external_book(v.CLINIC_A, "SLOT-NY-0001", "P2")
-        else:
-            sim.arm("validation_error")
-        _hook(install, "m05_vb_book_record", 3)
+        pauses.hold("after_lease_check")
         if variant == "k":
-            await _killed(book(w1, sid, o))
-        else:
-            assert body(await book(w1, sid, o))["kind"] == "TEMPORARILY_UNAVAILABLE"
+            pauses.kill("before_b2_retry")
+        task = asyncio.create_task(book(w1, sid, o))
+        reply: Any = None
+        try:
+            await asyncio.wait_for(pauses.reached("after_lease_check"), 20)
+            assert (await w2.handoff(v.auth(), sid, "staff_request")).status == 200
+            v.assert_session(install, sid, status="BOOKING",
+                             pending=frozenset({"staff_request"}))
+            if result == "conflict":
+                sim.external_book(v.CLINIC_A, "SLOT-NY-0001", "P2")
+            else:
+                sim.arm("validation_error")
+            _hook(install, "m05_vb_book_record", 3)
+            pauses.release("after_lease_check")
+            if variant == "k":
+                await _killed(asyncio.wait_for(task, 20))
+            else:
+                reply = await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
+        op = v.op_id_of(install, sid, "op-1")
+        mid = v.op_row(install, op)
+        assert (mid["state"], mid["response_json"], mid["terminal_at"]) == ("INTENT", None, None)
+        v.assert_session(install, sid, status="BOOKING", failures=0,
+                         pending=frozenset({"staff_request"}))
         _hook(install, "m05_vb_book_record", 0)
         _expire(clock)
         await v.recovery(install, sim, clock).recover_once()
         await v.sweepers(install, sim, clock).sweep_late()
-        return sid
+        return sid, reply
 
-    sid = run(go())
+    sid, reply = run(go())
+    if variant == "e":
+        assert body(reply)["kind"] == "TEMPORARILY_UNAVAILABLE", reply
+        assert reply.body != v.stored_response(install, v.op_id_of(install, sid, "op-1"))
     v.assert_session(install, sid, status="PENDING_STAFF", failures=0)  # F-fail never committed
     v.assert_items(install, sid, {("staff_request", ""), ("write_unconfirmed_none_found", "")})
     assert sim.calls["book"] == 1 and n_appointments(sim) == (1 if result == "conflict" else 0)
-    obs = v.q(install, "SELECT kind, disposition FROM {schema}.m05_vb_late_observations")
-    assert obs == ([] if variant == "k" else [(result.upper(), "NO_EFFECT")]), obs
-
+    obs = v.q(install, "SELECT kind, status, disposition FROM {schema}.m05_vb_late_observations")
+    assert obs == ([] if variant == "k" else [(result.upper(), "PROCESSED", "NO_EFFECT")]), obs
 
 # --- T56 / T57: pointer after every terminal branch; H1 against finalization ---------------------
 
@@ -565,102 +611,140 @@ def test_vb1_t56_terminal_then_h1_crash_then_sweeper(install: v.VB1Install, sim:
     v.assert_i7_everywhere(install, no_pending=True)
 
 
+#: finalizer -> (pause point right before the finalizing gateway, simulator fault)
+T57_POINT = {"f_ok": ("before_finalize", None), "f_unres": ("before_finalize", "readback_fail"),
+             "f_fail_iv": ("after_book_return", "validation_error")}
+
+
 @pytest.mark.parametrize("order", ["h1_first", "finalize_first"])
 @pytest.mark.parametrize("finalizer", ["f_ok", "f_fail_iv", "f_unres"])
 def test_vb1_t57_h1_against_finalization_one_item(install: v.VB1Install, sim: Any,
                                                   clock: v.FakeClock, order: str,
                                                   finalizer: str) -> None:
+    """Codex CP0 F5: H1 and the finalizing transaction are COMPETING open transactions. The
+    worker is held right before its finalizing gateway; a RowLockBarrier holds the session
+    row; both contenders are released into it and proven blocked (pg_blocking_pids), then the
+    barrier is released and queue order forces the commit order. No sweeper runs: the
+    orchestrator's own H2 must settle the finalize-first order. Exactly one staff_request
+    item either way; full result, items, pointer and pending reasons checked. H1 first turns
+    a definitive failure into branch (i)."""
+    point, fault = T57_POINT[finalizer]
     pauses = v.Pauses()
-    point = "after_written" if finalizer != "f_fail_iv" else "after_lease_check"
-    pauses.hold(point)
     w1, w2 = v.service(install, sim, clock, "w1", pauses), v.service(install, sim, clock, "w2")
 
-    async def go() -> str:
+    async def go() -> tuple[str, Any, Any]:
         sid = await verified(w1)
         o = await offer(w1, sid)
-        if finalizer == "f_fail_iv":
-            sim.arm("validation_error")
-        elif finalizer == "f_unres":
-            sim.arm("readback_fail")
-        task = asyncio.create_task(book(w1, sid, o))
-        await pauses.reached(point)
-        if order == "h1_first":
-            await w2.handoff(v.auth(), sid, "staff_request")
-            pauses.release(point)
-            await task
-        else:
-            pauses.release(point)
-            await task
-            await w2.handoff(v.auth(), sid, "staff_request")
-        await v.sweepers(install, sim, clock).sweep_handoff()
-        return sid
+        if fault:
+            sim.arm(fault)
+        pauses.hold(point)
+        fin = asyncio.create_task(book(w1, sid, o))
+        tasks: list[Any] = [fin]
+        barrier: v.RowLockBarrier | None = None
+        try:
+            await asyncio.wait_for(pauses.reached(point), 20)
+            barrier = v.RowLockBarrier(install, sid)
+            if order == "h1_first":
+                tasks.append(asyncio.create_task(w2.handoff(v.auth(), sid, "staff_request")))
+                await barrier.wait_for(1)
+                pauses.release(point)
+                await barrier.wait_for(2)
+            else:
+                pauses.release(point)
+                await barrier.wait_for(1)
+                tasks.append(asyncio.create_task(w2.handoff(v.auth(), sid, "staff_request")))
+                await barrier.wait_for(2)
+            assert v.items(install, sid) == set()
+            barrier.release()
+            reply, h1 = await v.settle(fin, tasks[1])
+        finally:
+            if barrier is not None:
+                barrier.close()
+            await v.settle(*tasks)
+        return sid, reply, h1
 
-    sid = run(go())
-    assert sorted(r for r, _d in v.items(install, sid)).count("staff_request") == 1
+    sid, reply, h1 = run(go())
+    assert not isinstance(reply, BaseException) and not isinstance(h1, BaseException)
+    op = v.op_id_of(install, sid, "op-1")
+    h1_first = order == "h1_first"
+    if finalizer == "f_ok":
+        (appt,) = sim.active_appointments(v.CLINIC_A)
+        v.assert_op_response(reply.body, kind="OP_BOOKED", retryable=False,
+                             session_after="BOOKED_VERIFIED",
+                             callback=v.CALLBACK if h1_first else None, op_id=op,
+                             client_op_id="op-1",
+                             confirmation={"appointment_ref": appt.appointment_ref,
+                                           "start_local": "2027-03-15T10:30:00-04:00",
+                                           "time_zone": v.NY,
+                                           "provider_display": v.PROVIDER_DISPLAY,
+                                           "location_display": v.LOCATION_DISPLAY})
+        v.assert_session(install, sid, status="BOOKED_VERIFIED", failures=0, last_op=op)
+        v.assert_items(install, sid, {("staff_request", "")})
+    elif finalizer == "f_fail_iv":
+        if h1_first:  # the pending reason outranks: branch (i)
+            v.assert_op_response(reply.body, kind="OP_REJECTED", retryable=False,
+                                 session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
+                                 client_op_id="op-1")
+        else:  # (iv) committed first; H1 then H2 finalize the VERIFIED session
+            v.assert_op_response(reply.body, kind="OP_REJECTED", retryable=True,
+                                 session_after="VERIFIED", callback=None, op_id=op,
+                                 client_op_id="op-1")
+        v.assert_session(install, sid, status="PENDING_STAFF", failures=1, last_op=op)
+        v.assert_items(install, sid, {("staff_request", "")})
+    else:
+        v.assert_op_response(reply.body, kind="OP_UNRESOLVED", retryable=False,
+                             session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
+                             client_op_id="op-1")
+        v.assert_session(install, sid, status="PENDING_STAFF", failures=0, last_op=op)
+        v.assert_items(install, sid, {("staff_request", ""), ("write_unconfirmed_readback", "")})
+    assert h1.status == 200, h1
+    assert sim.calls["book"] == 1
     v.assert_i7_everywhere(install, no_pending=True)
 
 
-# --- T66 F-unres (X30) and F-ok replay; T68 F-unres (Codex corrections 2 and 3) ----------------
+# --- T66 F-unres X30 (v1r6 A3; CP6-dependent per Codex correction 3) ---------------------------
 
 
 def test_vb1_t66_f_unres_replay_after_recovery_x30(install: v.VB1Install, sim: Any,
                                                    clock: v.FakeClock) -> None:
-    """CP6-dependent (R): not claimed GREEN at CP5 (Codex correction 3)."""
+    """X30 exactly (Codex CP0 F4): the T52b path. B2's item insert rolls back three times, the
+    worker returns its transient TEMPORARILY_UNAVAILABLE (never stored); R resolves the op to
+    F-unres; then one sequential and two concurrent replays of the original client_op_id
+    return the stored OP_UNRESOLVED bytes with the counters unchanged."""
     pauses = v.Pauses()
-    pauses.kill("after_book_return")
     w1 = v.service(install, sim, clock, "w1", pauses)
+    w2 = v.service(install, sim, clock, "w2")
 
-    async def go() -> tuple[str, list[Any]]:
+    async def go() -> tuple[str, Any, list[str], Any]:
         sid = await verified(w1)
         o = await offer(w1, sid)
-        sim.arm("error_before_write")
-        await _killed(book(w1, sid, o))
+        pauses.hold("after_lease_check")
+        task = asyncio.create_task(book(w1, sid, o))
+        try:
+            await asyncio.wait_for(pauses.reached("after_lease_check"), 20)
+            assert (await w2.handoff(v.auth(), sid, "staff_request")).status == 200
+            sim.arm("validation_error")
+            _hook(install, "m05_vb_book_record", 3)
+            pauses.release("after_lease_check")
+            transient = await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
+        _hook(install, "m05_vb_book_record", 0)
         _expire(clock)
         await v.recovery(install, sim, clock).recover_once()
-        w2 = v.service(install, sim, clock, "w2")
-        calls = dict(sim.calls)
-        replays = [await book(w2, sid, o)]
-        replays += list(await asyncio.gather(book(w2, sid, o), book(w2, sid, o)))
-        assert dict(sim.calls) == calls
-        return sid, replays
+        before = v.counters(install, sid, sim)
+        seq = await book(w2, sid, o)
+        conc = await asyncio.gather(book(w1, sid, o), book(w2, sid, o))
+        assert v.counters(install, sid, sim) == before, "a replay changed state"
+        return sid, transient, [seq.body, *(r.body for r in conc)], o
 
-    sid, replays = run(go())
-    stored = v.ops_of(install, sid)[0]["response_json"]
+    sid, transient, replays, _o = run(go())
+    op = v.op_id_of(install, sid, "op-1")
+    stored = v.stored_response(install, op)
+    assert body(transient)["kind"] == "TEMPORARILY_UNAVAILABLE"
+    assert transient.body != stored and "TEMPORARILY_UNAVAILABLE" not in stored
     v.assert_op_response(stored, kind="OP_UNRESOLVED", retryable=False,
-                         session_after="PENDING_STAFF", callback=True)
-    assert all(r.body == stored for r in replays)
-
-
-@pytest.mark.parametrize("profile", PROFILES)
-def test_vb1_t66_f_ok_replay_after_handoff_and_expiry(install: v.VB1Install, svc: Any, sim: Any,
-                                                      clock: v.FakeClock, profile: str) -> None:
-    async def go() -> tuple[Any, list[Any]]:
-        sid = await verified(svc)
-        o = await offer(svc, sid)
-        first = await book(svc, sid, o)
-        await svc.handoff(v.auth(), sid, "staff_request")
-        clock.advance(hours=3)
-        return first, [await book(svc, sid, o)]
-
-    first, replays = run(go())
-    v.assert_op_response(first.body, kind="OP_BOOKED", retryable=False,
-                         session_after="BOOKED_VERIFIED", callback=False)
-    assert all(r.body == first.body for r in replays)
-
-
-def test_vb1_t68_f_unres_fault_rolls_back_then_single_persistence(
-        install: v.VB1Install, svc: Any, sim: Any, clock: v.FakeClock) -> None:
-    """Codex correction 2: F-unres never increments failures (retained on both attempts)."""
-    async def go() -> str:
-        sid = await verified(svc)
-        o = await offer(svc, sid)
-        sim.arm("readback_fail")
-        _hook(install, "m05_vb_book_finalize_unresolved", 1)
-        await book(svc, sid, o)
-        return sid
-
-    sid = run(go())
-    ops = v.ops_of(install, sid)
-    assert len(ops) == 1 and ops[0]["state"] == "UNRESOLVED" and ops[0]["terminal_at"]
+                         session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
+                         client_op_id="op-1")
+    assert replays == [stored] * 3
     v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
-    v.assert_items(install, sid, {("write_unconfirmed_readback", "")})

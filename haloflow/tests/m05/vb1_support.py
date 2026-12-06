@@ -151,11 +151,17 @@ def admin(inst: Any, statement: str) -> None:
     sa.admin(inst, statement.replace("{schema}", inst.schema))
 
 
-def set_hook(inst: Any, gateway: str, attempts: int) -> None:
-    """Arm the item-insert fault seam of one gateway (owner UPDATE of its seeded row)."""
+def set_hook(inst: Any, gateway: str, through_attempt: int) -> None:
+    """Arm the STATELESS item-insert fault seam of one gateway (owner UPDATE of its seeded
+    row, committed outside any business transaction): the gateway's item insert fails for
+    every command whose `attempt` <= `through_attempt`; 0 disarms (Codex CP0 F3)."""
     out = as_role(inst, OWNER, "UPDATE {schema}.m05_vb_test_hooks SET"
-                  " item_insert_fail_remaining = %s WHERE gateway = %s", (attempts, gateway))
-    assert out["outcome"] == "success", out
+                  " item_insert_fail_through_attempt = %s WHERE gateway = %s",
+                  (through_attempt, gateway))
+    assert out["outcome"] == "success" and out["rows"] == [], out
+    got = q(inst, "SELECT item_insert_fail_through_attempt FROM {schema}.m05_vb_test_hooks"
+            " WHERE gateway = %s", (gateway,))
+    assert got == [(through_attempt,)], got
 
 
 # --- composition and installs ------------------------------------------------------------------
@@ -340,17 +346,19 @@ def service(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "w1"
 
 
 def recovery(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "r1",
-             pause: Any = None) -> Any:
+             pause: Any = None, clinic: str = CLINIC_A) -> Any:
     from haloflow.m05.vb_booking import RecoveryWorker
 
-    return RecoveryWorker(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
+    return RecoveryWorker(DbGateways(inst), sim, worker_id=worker, clinic_id=clinic, clock=clock,
+                          pause=pause)
 
 
 def sweepers(inst: Any, sim: VbSchedulerSim, clock: FakeClock, worker: str = "s1",
-             pause: Any = None) -> Any:
+             pause: Any = None, clinic: str = CLINIC_A) -> Any:
     from haloflow.m05.vb_booking import Sweepers
 
-    return Sweepers(DbGateways(inst), sim, worker_id=worker, clock=clock, pause=pause)
+    return Sweepers(DbGateways(inst), sim, worker_id=worker, clinic_id=clinic, clock=clock,
+                    pause=pause)
 
 
 class WorkerKilled(BaseException):
@@ -477,9 +485,23 @@ RESPONSE_KEYS: Final = ("v", "kind", "op_id", "client_op_id", "retryable", "sess
                         "callback", "text")
 
 
+CALLBACK: Final = "within one business day"  # clinic A's configured callback_text (seed)
+
+
 def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: str,
-                       callback: bool) -> dict[str, Any]:
-    """v1r6 A2 shape: fixed key order, canonical encoding, branch-dependent fields."""
+                       callback: str | None, op_id: str, client_op_id: str,
+                       text: str | None = None,
+                       confirmation: dict[str, str] | None = None) -> dict[str, Any]:
+    """v1r6 A2, exact values (Codex CP0 F4): fixed key order, canonical encoding, the actual
+    op_id / client_op_id, the exact callback (the configured text or null), the exact text
+    when the contract fixes it (always for retryable F-fail (iv)), and for OP_BOOKED the
+    exact read-back confirmation object."""
+    from haloflow.m05.vb_text import (
+        CONFIRMATION_KEYS,
+        CONFLICT_RETRY_TEXT,
+        REJECTED_RETRY_TEXT,
+    )
+
     data = json.loads(body)
     keys = tuple(data)
     want_keys = RESPONSE_KEYS + (("confirmation",) if kind == "OP_BOOKED" else ())
@@ -490,10 +512,122 @@ def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: 
         "vb1-r1", kind, retryable, session_after), \
         f"expected {(kind, retryable, session_after)}, got " \
         f"{(data['kind'], data['retryable'], data['session_after'])}"
-    assert (data["callback"] is not None) == callback, f"callback {data['callback']!r}"
+    assert (data["op_id"], data["client_op_id"]) == (op_id, client_op_id), \
+        f"expected ids {(op_id, client_op_id)}, got {(data['op_id'], data['client_op_id'])}"
+    assert data["callback"] == callback, f"expected callback {callback!r}, got " \
+        f"{data['callback']!r}"
+    if retryable:
+        text = {"OP_CONFLICT": CONFLICT_RETRY_TEXT, "OP_REJECTED": REJECTED_RETRY_TEXT}[kind]
+    if text is not None:
+        assert data["text"] == text, f"expected text {text!r}, got {data['text']!r}"
+    assert isinstance(data["text"], str) and data["text"], "empty text"
+    if kind == "OP_BOOKED":
+        assert confirmation is not None, "OP_BOOKED needs the expected confirmation"
+        assert tuple(confirmation) == CONFIRMATION_KEYS
+        assert data["confirmation"] == confirmation, \
+            f"expected confirmation {confirmation}, got {data['confirmation']}"
+        assert tuple(data["confirmation"]) == CONFIRMATION_KEYS, "confirmation key order"
     for banned in ("offers", "alternatives", "handle"):
         assert banned not in body, f"stored response carries {banned}"
     return data
+
+
+def op_id_of(inst: Any, session_id: str, client_op_id: str) -> str:
+    rows = q(inst, "SELECT op_id::text FROM {schema}.m05_vb_operations WHERE session_id = %s"
+             " AND client_op_id = %s", (session_id, client_op_id))
+    assert len(rows) == 1, f"no single operation {client_op_id} in {session_id}: {rows}"
+    return str(rows[0][0])
+
+
+def stored_response(inst: Any, op_id: str) -> str:
+    rows = q(inst, "SELECT response_json FROM {schema}.m05_vb_operations WHERE op_id = %s",
+             (op_id,))
+    assert rows and rows[0][0] is not None, f"operation {op_id} has no stored response"
+    return str(rows[0][0])
+
+
+def counters(inst: Any, session_id: str, sim: Any) -> dict[str, Any]:
+    """Everything a replay must not change (Codex CP0 F4): session row, every op row of the
+    session, item set, observation count, adapter call counts and appointments."""
+    return {"session": session_row(inst, session_id), "ops": ops_of(inst, session_id),
+            "items": sorted(items(inst, session_id)),
+            "obs": q(inst, "SELECT count(*) FROM {schema}.m05_vb_late_observations"
+                     " WHERE session_id = %s", (session_id,))[0][0],
+            "adapter": dict(sim.calls),
+            "appointments": sorted(a.appointment_ref for c in sim.clinics
+                                   for a in sim.active_appointments(c))}
+
+
+# --- real database contention (Codex CP0 F5) -----------------------------------------------------
+
+
+class RowLockBarrier:
+    """An observable contention seam. The admin connection holds `SELECT ... FOR UPDATE` on one
+    session row, so every gateway that locks that row first (v1r5 5.1: all session gateways)
+    BLOCKS inside its own open transaction. `wait_for(n)` polls `pg_blocking_pids` until
+    exactly n backends are blocked by the holder (bounded), which proves every contender
+    reached the contested boundary. `release()` commits; PostgreSQL grants the row lock in
+    queue order, so the contender that queued first commits first. Always use in try/finally
+    (`close()` is idempotent)."""
+
+    def __init__(self, inst: Any, session_id: str) -> None:
+        self.conn = psycopg.connect(inst.ids.admin)
+        self.pid = int(self.conn.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
+        row = self.conn.execute(sql.SQL("SELECT 1 FROM {}.m05_vb_call_sessions WHERE session_id"
+                                        " = %s FOR UPDATE").format(sql.Identifier(inst.schema)),
+                                (session_id,)).fetchone()
+        assert row is not None, f"barrier: session {session_id} not found"
+        self.inst = inst
+
+    def blocked(self) -> list[int]:
+        """Backends blocked by the holder DIRECTLY OR TRANSITIVELY: the first waiter on a row
+        lock waits on the holder, later waiters queue on the first waiter's tuple lock."""
+        with psycopg.connect(self.inst.ids.admin, autocommit=True) as probe:
+            rows = probe.execute("SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity"
+                                 " WHERE cardinality(pg_blocking_pids(pid)) > 0"
+                                 " ORDER BY query_start").fetchall()
+        reached, changed = {self.pid}, True
+        while changed:
+            changed = False
+            for pid, blockers in rows:
+                if int(pid) not in reached and reached & {int(b) for b in blockers}:
+                    reached.add(int(pid))
+                    changed = True
+        return [int(pid) for pid, _b in rows if int(pid) in reached - {self.pid}]
+
+    async def wait_for(self, n: int, timeout: float = 20.0) -> list[int]:
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            pids = await asyncio.to_thread(self.blocked)
+            if len(pids) >= n:
+                assert len(pids) == n, f"barrier: {len(pids)} blocked, expected {n}"
+                return pids
+            assert loop.time() < deadline, f"barrier: only {len(pids)} of {n} blocked"
+            await asyncio.sleep(0.05)
+
+    def release(self) -> None:
+        if not self.conn.closed:
+            self.conn.commit()
+            self.conn.close()
+
+    close = release
+
+
+async def settle(*tasks: Any, timeout: float = 30.0) -> list[Any]:
+    """Await tasks with a bound; on timeout or error cancel every unfinished one (no task may
+    outlive its test)."""
+    import asyncio
+
+    try:
+        return list(await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True),
+                                           timeout))
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
 
 
 def owner_insert_session(inst: Any, status: str = "VERIFIED", clinic: str = CLINIC_A,

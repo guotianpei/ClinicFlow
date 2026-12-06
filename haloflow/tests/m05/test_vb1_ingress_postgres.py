@@ -1,5 +1,6 @@
 """VB1 HTTP ingress (R1, R2, R14) through the REAL unmounted router over a REAL t238 tenant:
-T01, T01b, T02, T02b, T02c, T03 at the routes, T27 (routes part), strict JSON and body cap.
+T01, T01b, T02, T02b, T02c, T03 at the routes, T27 (routes part), strict JSON and body cap,
+bad credential on every route, and T26 log safety through the real ingress (Codex CP0 F7).
 
 Path note: v1r5 section 8 names `tests/synthetic/test_vb1_ingress_postgres.py`; the row lives
 in tests/m05 because the VB1 install fixtures (`m02_ids`, `m05_reset`) are tests/m05 conftest
@@ -14,16 +15,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from typing import Any
 
 import httpx
 import pytest
 import test_vb1_postgres as base
+import vb1_http as http
 import vb1_support as v
 from fastapi import FastAPI
 
-from haloflow.synthetic.vb_wiring import BODY_CAP, CALLED_LINE_HEADER, PREFIX
+from haloflow.synthetic.vb_wiring import BODY_CAP, CALLED_LINE_HEADER, PREFIX, ROUTES
 
 pytestmark = pytest.mark.postgres
 
@@ -110,11 +113,14 @@ def test_vb1_t02_http_body_clinic_differs(install: v.VB1Install, svc: Any) -> No
     assert sessions_count(install) == 0
 
 
-@pytest.mark.parametrize("line", [None, "LINE-UNKNOWN", "LINE-B1", "LINE-A2"])
-def test_vb1_t02b_t02c_http_line(install: v.VB1Install, svc: Any, line: str | None) -> None:
+@pytest.mark.parametrize(("line", "status", "kind"), [
+    (None, 401, "UNKNOWN_LINE"), ("LINE-UNKNOWN", 401, "UNKNOWN_LINE"),
+    ("LINE-B1", 403, "LINE_NOT_PERMITTED"), ("LINE-A2", 403, "LINE_NOT_PERMITTED")])
+def test_vb1_t02b_t02c_http_line(install: v.VB1Install, svc: Any, line: str | None,
+                                 status: int, kind: str) -> None:
+    """Codex CP0 section 6 item 2: one mapping per case."""
     resp = _call(svc, "session", {"provider_call_id": "call-h02b"}, line=line)
-    assert resp.status_code in (401, 403) and _kind(resp)[1] in (
-        "UNKNOWN_LINE", "LINE_NOT_PERMITTED"), resp.text
+    assert _kind(resp) == (status, kind), resp.text
     assert sessions_count(install) == 0
 
 
@@ -139,17 +145,120 @@ def test_vb1_http_strict_json_and_body_cap(install: v.VB1Install, svc: Any,
     assert sessions_count(install) == 0
 
 
-@pytest.mark.parametrize("route", ["lookup", "verify", "availability", "book", "handoff",
-                                   "end"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_vb1_http_bad_credential_on_every_route_creates_nothing(install: v.VB1Install,
+                                                                svc: Any, route: str) -> None:
+    """Codex CP0 F1: all eight routes, route-valid bodies, wrong bearer: 401, no row change."""
+    import vb1_world as w
+
+    sid = v.owner_insert_session(install, "VERIFIED")
+    offer = {"handle": "h" * 43, "visit_type_id": "VT-1", "provider_id": "PR-1",
+             "department_id": "D-NY", "location_id": "L-1", "slot_ref": "SLOT-NY-0001",
+             "start_utc": "2027-03-15T14:30:00Z", "end_utc": "2027-03-15T15:00:00Z"}
+    before = w.snapshot(install, v.CLINIC_A)
+    resp = _call(svc, route, http.payload(route, sid, offer), cred="not-a-token")
+    assert _kind(resp) == (401, "UNAUTHENTICATED"), resp.text
+    assert w.snapshot(install, v.CLINIC_A) == before
+
+
+@pytest.mark.parametrize("route", [r for r in ROUTES if r != "session"])
 def test_vb1_t27_http_clinic_b_credential_with_clinic_a_ids(install: v.VB1Install, svc: Any,
                                                             route: str) -> None:
-    sid_a = _open(svc)
-    before = v.session_row(install, sid_a)
-    payload: dict[str, Any] = {"session_id": sid_a, "phone": P1_PHONE, "dob": "1970-01-01",
-                               "visit_type_id": "VT-1", "client_op_id": "op-x",
-                               "offer_handle": "h" * 32, "slot_ref": "SLOT-NY-0001",
-                               "reason": "staff_request", "kind": "done"}
-    resp = _call(svc, route, payload, cred="CRED-B", line="LINE-B1")
-    assert _kind(resp) == (404, "SESSION_NOT_FOUND"), resp.text
-    assert v.session_row(install, sid_a) == before  # clinic A rows unchanged
-    v.assert_items(install, sid_a, set())
+    """Codex CP0 F1 / section 6 item 2: every session route incl. decline, a ROUTE-VALID body
+    naming clinic A's real session (and, for book, its real live offer). With CRED-B: 404
+    SESSION_NOT_FOUND and no clinic A row changes. Then the identical body with CRED-A (the
+    positive control) is accepted."""
+    import vb1_world as w
+
+    async def go() -> tuple[httpx.Response, dict[str, list[str]], httpx.Response]:
+        app = http.app_for(svc)
+        sid_a, offer = await http.averified_with_offer(app)
+        body_a = http.payload(route, sid_a, offer)
+        before = w.snapshot(install, v.CLINIC_A)
+        foreign = await http.apost(app, route, body_a, cred="CRED-B", line="LINE-B1")
+        after = w.snapshot(install, v.CLINIC_A)
+        assert after == before, f"{route} with CRED-B changed clinic A rows"
+        own = await http.apost(app, route, body_a)
+        return foreign, before, own
+
+    foreign, _before, own = asyncio.run(go())
+    assert _kind(foreign) == (404, "SESSION_NOT_FOUND"), foreign.text
+    assert own.status_code == 200, own.text
+
+
+# --- T26 (CP7): logs through the REAL ingress carry none of the R13 values ----------------------
+
+#: distinctive synthetic sentinel patient (added to clinic A's simulator data for T26 only)
+SENTINEL = {"patient_ref": "PREF-SENTINEL-7Q2", "phone": "+15550100777",
+            "name": "Synthetic Sentinel Zqx", "dob": "1966-06-06"}
+#: request-body sentinel: a provider_call_id value that must never be logged verbatim
+CALL_SENTINEL = "call-sentinel-body-9xq"
+
+
+def _record_text(records: list[logging.LogRecord]) -> str:
+    """Everything a handler could emit: message, args, and every extra attribute."""
+    return "\n".join(f"{r.getMessage()} {r.args!r} {r.__dict__!r}" for r in records)
+
+
+def _assert_absent(text: str, forbidden: dict[str, str]) -> None:
+    leaked = sorted(name for name, value in forbidden.items() if value and value in text)
+    assert not leaked, f"forbidden values in logs: {leaked}"
+
+
+def test_vb1_t26_control(caplog: pytest.LogCaptureFixture) -> None:
+    """(c) capture + scanner control: a sentinel INJECTED through the loggers the ingress and
+    booking paths use is captured by caplog at the level T26 sets, and the scanner reports it
+    (message args, extras); a permitted UUID is not reported."""
+    caplog.set_level(logging.DEBUG)
+    forbidden = {"phone": SENTINEL["phone"], "op_ref": "f" * 32, "call": CALL_SENTINEL}
+    logging.getLogger("haloflow.synthetic.vb_wiring").info("call %s", CALL_SENTINEL)
+    logging.getLogger("haloflow.m05.vb_booking").debug("x", extra={"op": "f" * 32})
+    logging.getLogger("haloflow.m05.vb_booking").warning("p %s", SENTINEL["phone"])
+    with pytest.raises(AssertionError, match=r"\['call', 'op_ref', 'phone'\]"):
+        _assert_absent(_record_text(caplog.records), forbidden)
+    caplog.clear()
+    logging.getLogger("haloflow.m05.vb_booking").info("session %s", uuid.uuid4())
+    _assert_absent(_record_text(caplog.records), forbidden)
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+def test_vb1_t26_logs_carry_no_forbidden_values(install: v.VB1Install, sim: Any,
+                                                clock: v.FakeClock, profile: str,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    """R13 through HTTP: the raw bearer, the request body (incl. its sentinel call id), the
+    handle, op_ref, patient values and the response body never reach a log record. Logging
+    itself is not required (R13 permits codes/UUIDs); the capture is proven by the control."""
+    from haloflow.synthetic.vb_scheduler_sim import SimPatient
+
+    sim.clinics[v.CLINIC_A].patients[SENTINEL["patient_ref"]] = SimPatient(
+        SENTINEL["patient_ref"], SENTINEL["phone"], SENTINEL["name"], SENTINEL["dob"])
+    caplog.set_level(logging.DEBUG)
+    service = v.service(install, sim, clock)
+
+    async def go() -> tuple[str, dict[str, Any], httpx.Response]:
+        app = http.app_for(service)
+        r = await http.apost(app, "session", {"provider_call_id": CALL_SENTINEL})
+        assert r.status_code == 200, r.text
+        sid = str(r.json()["session_id"])
+        await http.apost(app, "lookup", {"session_id": sid, "phone": SENTINEL["phone"]})
+        r = await http.apost(app, "verify", {"session_id": sid, "dob": SENTINEL["dob"]})
+        assert r.json()["kind"] == "VERIFIED", r.text
+        r = await http.apost(app, "availability", http.payload("availability", sid))
+        o = dict(r.json()["offers"][0])
+        booked = await http.apost(app, "book", http.payload("book", sid, o))
+        await http.apost(app, "handoff", http.payload("handoff", sid))
+        await http.apost(app, "end", http.payload("end", sid))
+        await v.sweepers(install, sim, clock).sweep_handoff()
+        return sid, o, booked
+
+    sid, o, booked = asyncio.run(go())
+    op = v.ops_of(install, sid)[0]
+    ref = str(v.q(install, "SELECT op_ref FROM {schema}.m05_vb_operations WHERE op_id = %s",
+                  (op["op_id"],))[0][0])
+    forbidden = {**SENTINEL, "call": CALL_SENTINEL, "handle": o["handle"],
+                 "handle_sha256": v.sha(o["handle"]), "op_ref": ref,
+                 "credential": v.TOKENS["CRED-A"],
+                 "credential_sha256": v.sha(v.TOKENS["CRED-A"]),
+                 "appointment_ref": str(op["appointment_ref"] or ""),
+                 "body": booked.text}
+    _assert_absent(_record_text(caplog.records), forbidden)

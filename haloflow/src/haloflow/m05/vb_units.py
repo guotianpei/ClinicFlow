@@ -12,9 +12,11 @@ CP0 (relay 20261206T044448Z); structure corrections C1..C4
     `(session_id, op_id)` (T61b);
   - the response/state CHECK and terminal_at CHECK, and the write-once trigger raising
     `VB_RESPONSE_IMMUTABLE` (T67);
-  - the VB1 items table keyed (session, reason, discriminator) (C3);
+  - the VB1 items table keyed (session, reason, discriminator) (C3), with composite FKs
+    `(session_id, clinic_id)` onto sessions and `(session_id, op_id)` onto operations;
   - the late-observation table with its duplicate-delivery key;
-  - the owner-only test hooks (`item_insert_fail:<gateway>:<attempts>`).
+  - the owner-only test hooks (one row per gateway, `item_insert_fail_through_attempt`) read
+    by the stateless helper `vb_item_fault(gateway, attempt)` (SECURITY INVOKER, owner-only).
   The runtime role holds no table privilege; the owner holds exact DML; the trigger function
   is closed to PUBLIC.
 - t221..t238: one typed SECURITY DEFINER gateway per unit (C1), EXECUTE to the runtime only.
@@ -116,6 +118,7 @@ CREATE TABLE {schema}.m05_vb_call_sessions (
     last_activity_at timestamptz NOT NULL,
     finalized_at timestamptz,
     UNIQUE (clinic_id, provider_call_id),
+    UNIQUE (session_id, clinic_id),
     CONSTRAINT m05_vb_call_sessions_i7 CHECK ((active_op_id IS NULL) = (status <> 'BOOKING')),
     CONSTRAINT m05_vb_call_sessions_end
         CHECK ((end_requested IS NULL) = (end_requested_at IS NULL)),
@@ -142,7 +145,10 @@ CREATE TABLE {schema}.m05_vb_offers (
     time_zone text NOT NULL,
     expires_at timestamptz NOT NULL,
     consumed_by_op uuid,
-    created_at timestamptz NOT NULL
+    created_at timestamptz NOT NULL,
+    UNIQUE (offer_id, session_id),
+    CONSTRAINT m05_vb_offers_clinic FOREIGN KEY (session_id, clinic_id)
+        REFERENCES {schema}.m05_vb_call_sessions (session_id, clinic_id)
 );
 CREATE TABLE {schema}.m05_vb_operations (
     op_id uuid PRIMARY KEY,
@@ -164,6 +170,10 @@ CREATE TABLE {schema}.m05_vb_operations (
     created_at timestamptz NOT NULL,
     UNIQUE (session_id, client_op_id),
     UNIQUE (session_id, op_id),
+    CONSTRAINT m05_vb_operations_clinic FOREIGN KEY (session_id, clinic_id)
+        REFERENCES {schema}.m05_vb_call_sessions (session_id, clinic_id),
+    CONSTRAINT m05_vb_operations_offer FOREIGN KEY (offer_id, session_id)
+        REFERENCES {schema}.m05_vb_offers (offer_id, session_id),
     CONSTRAINT m05_vb_operations_response
         CHECK ((state IN (__OP_TERMINAL__)) = (response_json IS NOT NULL)),
     CONSTRAINT m05_vb_operations_terminal_at
@@ -194,6 +204,8 @@ CREATE TABLE {schema}.m05_vb_late_observations (
     disposition varchar(20) CHECK (disposition IN (__DISPOSITIONS__)),
     processed_at timestamptz,
     FOREIGN KEY (session_id, op_id) REFERENCES {schema}.m05_vb_operations (session_id, op_id),
+    CONSTRAINT m05_vb_late_observations_clinic FOREIGN KEY (session_id, clinic_id)
+        REFERENCES {schema}.m05_vb_call_sessions (session_id, clinic_id),
     CONSTRAINT m05_vb_late_observations_ref
         CHECK ((kind = 'BOOKED') = (appointment_ref IS NOT NULL)),
     CONSTRAINT m05_vb_late_observations_processed
@@ -214,6 +226,12 @@ CREATE TABLE {schema}.m05_vb_items (
     callback_text text,
     created_at timestamptz NOT NULL,
     UNIQUE (session_id, reason, discriminator),
+    -- C3 (Codex CP0 F1): an item belongs to its session's clinic, and a non-null item operation
+    -- belongs to the same session (MATCH SIMPLE: op_id NULL is allowed)
+    CONSTRAINT m05_vb_items_clinic FOREIGN KEY (session_id, clinic_id)
+        REFERENCES {schema}.m05_vb_call_sessions (session_id, clinic_id),
+    CONSTRAINT m05_vb_items_operation FOREIGN KEY (session_id, op_id)
+        REFERENCES {schema}.m05_vb_operations (session_id, op_id),
     CONSTRAINT m05_vb_items_discriminator CHECK (CASE reason
         WHEN 'late_write_after_resolution'
             THEN discriminator <> '' AND discriminator IS NOT DISTINCT FROM appointment_ref
@@ -221,10 +239,14 @@ CREATE TABLE {schema}.m05_vb_items (
             THEN op_id IS NOT NULL AND discriminator = op_id::text
         ELSE discriminator = '' END)
 );
--- owner-only test seams (synthetic): item_insert_fail:<gateway>:<attempts>
+-- owner-only test seam (synthetic), STATELESS so a rollback cannot undo it (Codex CP0 F3):
+-- the item insert of `gateway` fails while the command's attempt number (1-based; in-place
+-- retries pass 2 and 3) is <= item_insert_fail_through_attempt. 0 = off. Nothing in the
+-- business transaction writes this table; the test arms and clears it from outside.
 CREATE TABLE {schema}.m05_vb_test_hooks (
     gateway text PRIMARY KEY,
-    item_insert_fail_remaining integer NOT NULL DEFAULT 0 CHECK (item_insert_fail_remaining >= 0)
+    item_insert_fail_through_attempt integer NOT NULL DEFAULT 0
+        CHECK (item_insert_fail_through_attempt BETWEEN 0 AND 100)
 );
 
 -- t220:step:integrity
@@ -246,6 +268,22 @@ REVOKE ALL ON FUNCTION {schema}.vb_response_immutable() FROM PUBLIC;
 CREATE TRIGGER m05_vb_operations_response_immutable
     BEFORE UPDATE ON {schema}.m05_vb_operations
     FOR EACH ROW EXECUTE FUNCTION {schema}.vb_response_immutable();
+-- every item-inserting gateway calls this immediately before its item insert, inside its own
+-- transaction: a raise rolls back the WHOLE business transaction (A1 atomicity)
+CREATE FUNCTION {schema}.vb_item_fault(p_gateway text, p_attempt integer) RETURNS void
+    LANGUAGE plpgsql SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$
+BEGIN
+    IF EXISTS (SELECT 1 FROM {schema}.m05_vb_test_hooks h
+               WHERE h.gateway = p_gateway
+                 AND COALESCE(p_attempt, 1) <= h.item_insert_fail_through_attempt) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_ITEM_FAULT';
+    END IF;
+END;
+$body$;
+REVOKE ALL ON FUNCTION {schema}.vb_item_fault(text, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION {schema}.vb_item_fault(text, integer) TO haloflow_m05_owner;
 
 -- t220:step:grants
 REVOKE ALL ON {schema}.m05_vb_integrations, {schema}.m05_vb_lines,

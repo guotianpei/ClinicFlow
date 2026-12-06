@@ -201,14 +201,44 @@ PAUSE_POINTS: Final = (
     "after_lease_check",       # X21: L passed, adapter call not yet made
     "after_book_return",       # C2 / X23: adapter returned, B2 not yet called
     "after_written",           # C3: B2 committed WRITTEN, read-back not yet done
+    "before_finalize",         # T57 (Codex CP0 F5): read-back done, F-ok / F-unres not yet called
     "after_finalize",          # C4: F-ok committed, response not yet returned
     "before_b2_retry",         # X19b variant k: B2 rolled back once, retry not yet made
     "recovery_after_attribution",  # X25: R classified, finalization not yet called
     "late_between_claim_and_finish",  # T59 restart: LP-claim committed, LP-finish not yet
     "h1_committed",            # T50: H1 committed, H2 not yet called
+    "before_finalize_retry",   # T68 F-unres (Codex CP0 F3): F-unres rolled back once, retry not yet
+    "late_before_finish",      # T59 / F7: LP lease re-check passed after read, LP-finish not yet
 )
 #: Leases are taken from the command's `now` (the service clock), 30 s (v1r5 5.2).
 LEASE_SECONDS: Final = 30
+#: Late observation retry backoff after the third failed attempt (Codex CP0 F7): delay before
+#: attempt n (n >= 4) is min(BASE * 2 ** (n - 4), CAP) seconds. An observation with `attempts`
+#: = a is eligible for LP-claim when its lease is free or `now >= lease_until +
+#: late_backoff_seconds(a + 1)`. Observations are never dropped.
+LATE_BACKOFF_BASE_SECONDS: Final = 60
+LATE_BACKOFF_CAP_SECONDS: Final = 900
+#: Health metric: PENDING late observations older than this are counted as aged (F7).
+LATE_PENDING_AGED_SECONDS: Final = 900
+LATE_PENDING_AGED_METRIC: Final = "vb_late_pending_aged"
+
+
+def late_backoff_seconds(attempt: int) -> int:
+    """Delay before late-observation attempt `attempt` (1-based); 0 for attempts 1 to 3."""
+    raise NotImplementedError(SKELETON)
+
+
+# --- local time (T14, Codex CP0 F2) ------------------------------------------------------------
+
+
+def nonexistent_local(day: str, hhmm: str, tz: str) -> bool:
+    """True when wall time `hhmm` on ISO `day` does not exist in `tz` (a spring-forward gap)."""
+    raise NotImplementedError(SKELETON)
+
+
+def in_open_hours(instant: datetime, open_from: str, open_to: str, tz: str) -> bool:
+    """True when aware `instant`, read as local wall time in `tz`, lies in [open_from, open_to)."""
+    raise NotImplementedError(SKELETON)
 
 
 class VoiceBookingService:
@@ -254,10 +284,11 @@ class RecoveryWorker:
     """R: claims expired non-terminal operations; never calls `book` (R19)."""
 
     def __init__(self, gateways: GatewayPort, adapter: SchedulingAdapter, *, worker_id: str,
-                 clock: Clock, pause: Pause | None = None) -> None:
+                 clinic_id: str, clock: Clock, pause: Pause | None = None) -> None:
         self.gateways = gateways
         self.adapter = adapter
         self.worker_id = worker_id
+        self.clinic_id = clinic_id  # worker-path gateways are clinic-scoped (vb_commands)
         self.clock = clock
         self.pause = pause
 
@@ -269,10 +300,11 @@ class Sweepers:
     """SW abandon, SW handoff and SW late (v1r5 5.2, 5.5)."""
 
     def __init__(self, gateways: GatewayPort, adapter: SchedulingAdapter, *, worker_id: str,
-                 clock: Clock, pause: Pause | None = None) -> None:
+                 clinic_id: str, clock: Clock, pause: Pause | None = None) -> None:
         self.gateways = gateways
         self.adapter = adapter
         self.worker_id = worker_id
+        self.clinic_id = clinic_id  # worker-path gateways are clinic-scoped (vb_commands)
         self.clock = clock
         self.pause = pause
 
@@ -283,4 +315,9 @@ class Sweepers:
         raise NotImplementedError(SKELETON)
 
     async def sweep_late(self) -> int:
+        raise NotImplementedError(SKELETON)
+
+    async def health_metrics(self) -> dict[str, int]:
+        """Operational gauges as of the last `sweep_late`; includes LATE_PENDING_AGED_METRIC
+        (Codex CP0 F7), taken from LP-claim's `aged_pending` result (vb_commands)."""
         raise NotImplementedError(SKELETON)

@@ -16,6 +16,15 @@ from haloflow.m05.vb_contract import Appointment
 SKELETON: Final = "VB1 skeleton"
 DRAFT_LABEL: Final = "SYNTHETIC DRAFT"
 
+#: v1r6 A2 fixed draft texts for the retryable F-fail (iv) responses (Codex ALIGN, section 6
+#: item 10; real wording stays with the owner before live use)
+CONFLICT_RETRY_TEXT: Final = "That time was just taken. I can look for other times."
+REJECTED_RETRY_TEXT: Final = "I couldn't book that time. I can look for other times."
+#: v1r6 A2 F-ok `confirmation` object: read-back fields only (R10), keys in this order;
+#: `start_local` is RFC 3339 local wall time with the read-back instant's own offset
+CONFIRMATION_KEYS: Final = ("appointment_ref", "start_local", "time_zone", "provider_display",
+                            "location_display")
+
 
 def confirmation_text(read_back: Appointment, time_zone: str) -> str:
     """R10: built from the READ-BACK record only (display fields included), never the request."""

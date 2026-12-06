@@ -13,12 +13,15 @@ import hashlib
 import itertools
 import json
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from haloflow.m05 import vb_booking as vb
-from haloflow.m05.vb_contract import BookRaw, BookRawKind, Capabilities
+from haloflow.m05.vb_contract import Appointment, BookRaw, BookRawKind, Capabilities
 
 # --- T40: attribution oracle (v1r5 4.3), 2 x 7 x 4 x 3 = 168 inputs --------------------------
 
@@ -361,3 +364,137 @@ def test_vb1_t31_control(tmp_path: Path) -> None:
     bad.write_text("from haloflow.synthetic import vb_scheduler_sim\n", encoding="utf-8")
     with pytest.raises(AssertionError, match="haloflow.synthetic"):
         _check_no_forbidden(bad)
+
+
+# --- T14: local-time boundaries (Codex CP0 F2): pure oracles with a zoneinfo reference -------
+
+_NY = "America/New_York"
+_GAP_ROWS = (("2027-03-14", "02:30", True), ("2027-03-14", "02:00", True),
+             ("2027-03-14", "01:59", False), ("2027-03-14", "03:00", False),
+             ("2027-11-07", "01:30", False), ("2027-03-15", "02:30", False))
+_HOURS_ROWS = (  # (UTC instant, from, to, tz, expected)
+    (datetime(2027, 11, 7, 5, 30, tzinfo=UTC), "00:00", "23:59", _NY, True),   # 01:30 EDT
+    (datetime(2027, 11, 7, 6, 30, tzinfo=UTC), "00:00", "23:59", _NY, True),   # 01:30 EST
+    (datetime(2027, 11, 7, 6, 30, tzinfo=UTC), "08:00", "17:00", _NY, False),
+    (datetime(2027, 3, 15, 14, 30, tzinfo=UTC), "08:00", "17:00", _NY, True),  # 10:30 EDT
+    (datetime(2027, 3, 15, 21, 0, tzinfo=UTC), "08:00", "17:00", _NY, False),  # 17:00 end-excl
+    (datetime(2027, 3, 15, 15, 0, tzinfo=UTC), "08:00", "17:00", "America/Phoenix", True),
+    (datetime(2027, 3, 15, 14, 59, tzinfo=UTC), "08:00", "17:00", "America/Phoenix", False),
+)
+
+
+def _check_gap(fn: Callable[[str, str, str], bool]) -> None:
+    for day, hhmm, want in _GAP_ROWS:
+        assert fn(day, hhmm, _NY) is want, f"nonexistent_local({day} {hhmm}) expected {want}"
+
+
+def _check_hours(fn: Callable[[datetime, str, str, str], bool]) -> None:
+    for instant, start, end, tz, want in _HOURS_ROWS:
+        assert fn(instant, start, end, tz) is want, \
+            f"in_open_hours({instant.isoformat()}, {start}-{end}, {tz}) expected {want}"
+
+
+def _ref_gap(day: str, hhmm: str, tz: str) -> bool:
+    naive = datetime.fromisoformat(f"{day}T{hhmm}:00")
+    zone = ZoneInfo(tz)
+    round_trip = naive.replace(tzinfo=zone).astimezone(UTC).astimezone(zone)
+    return round_trip.replace(tzinfo=None) != naive
+
+
+def _ref_hours(instant: datetime, start: str, end: str, tz: str) -> bool:
+    local = instant.astimezone(ZoneInfo(tz)).strftime("%H:%M")
+    return start <= local < end
+
+
+def test_vb1_t14_nonexistent_local_time() -> None:
+    _check_gap(vb.nonexistent_local)
+
+
+def test_vb1_t14_in_open_hours() -> None:
+    _check_hours(vb.in_open_hours)
+
+
+def test_vb1_t14_control() -> None:
+    """The zoneinfo reference passes both oracles; a converter that ignores the gap, and one
+    that reads open hours in UTC, are caught."""
+    _check_gap(_ref_gap)
+    _check_hours(_ref_hours)
+    with pytest.raises(AssertionError, match="nonexistent_local"):
+        _check_gap(lambda day, hhmm, tz: False)
+    with pytest.raises(AssertionError, match="in_open_hours"):
+        _check_hours(lambda i, s, e, tz: s <= i.strftime("%H:%M") < e)
+
+
+# --- SW late backoff (v1r5 5.2 SW late; Codex CP0 F7) -----------------------------------------
+
+_BACKOFF_WANT = {1: 0, 2: 0, 3: 0, 4: 60, 5: 120, 6: 240, 7: 480, 8: 900, 9: 900, 50: 900}
+
+
+def _check_backoff(fn: Callable[[int], int]) -> None:
+    for attempt, want in _BACKOFF_WANT.items():
+        assert fn(attempt) == want, f"backoff({attempt}) expected {want}, got {fn(attempt)}"
+
+
+def test_vb1_late_backoff_schedule() -> None:
+    assert (vb.LATE_BACKOFF_BASE_SECONDS, vb.LATE_BACKOFF_CAP_SECONDS) == (60, 900)
+    _check_backoff(vb.late_backoff_seconds)
+
+
+def test_vb1_late_backoff_control() -> None:
+    def ref(n: int) -> int:
+        return 0 if n <= 3 else min(60 * 2 ** (n - 4), 900)
+
+    _check_backoff(ref)
+    with pytest.raises(AssertionError, match="backoff"):
+        _check_backoff(lambda n: 0 if n <= 3 else 60 * 2 ** (n - 4))  # uncapped
+    with pytest.raises(AssertionError, match="backoff"):
+        _check_backoff(lambda n: 60 * n)  # backs off from the first attempt
+
+
+# --- T08: the confirmation formatter reads the READ-BACK only (R10; Codex CP0 F7) -------------
+
+_READ_BACK = Appointment(
+    appointment_ref="APPT-T08", practice_id="SYN-PA", patient_ref="P1", status="active",
+    start_utc=datetime(2027, 3, 15, 14, 30, tzinfo=UTC),
+    end_utc=datetime(2027, 3, 15, 15, 0, tzinfo=UTC), department_id="D-NY",
+    provider_id="PR-1", location_id="L-1", visit_type_ids=("VVT-1",),
+    provider_display="Dr. Readback Only", location_display="Readback Suite 9",
+    correlation_ref=None)
+#: what the REQUEST / offer would have said; none of it may reach the spoken confirmation
+_REQUEST_SIDE = ("Dr. Synthetic Rivera", "Synthetic Clinic A, Suite 2", "PR-1", "L-1",
+                 "SLOT-NY-0001", "14:30")
+
+
+def _check_confirmation(fn: Callable[[Appointment, str], str]) -> None:
+    text = fn(_READ_BACK, _NY)
+    for want in ("Dr. Readback Only", "Readback Suite 9", "10:30"):
+        assert want in text, f"confirmation lacks read-back value {want!r}: {text!r}"
+    for banned in _REQUEST_SIDE:
+        assert banned not in text, f"confirmation uses request-side value {banned!r}: {text!r}"
+
+
+def test_vb1_t08_confirmation_text_from_read_back() -> None:
+    from haloflow.m05.vb_text import confirmation_text
+
+    _check_confirmation(confirmation_text)
+
+
+def test_vb1_t08_control() -> None:
+    def ref(a: Appointment, tz: str) -> str:
+        local = a.start_utc.astimezone(ZoneInfo(tz))
+        return (f"You're booked with {a.provider_display} at {a.location_display},"
+                f" {local:%A %B} {local.day} at {local:%H:%M}.")
+
+    _check_confirmation(ref)
+
+    def from_request(a: Appointment, tz: str) -> str:  # wrong source: the offer's display
+        return ref(replace(a, provider_display="Dr. Synthetic Rivera"), tz)
+
+    with pytest.raises(AssertionError, match="read-back value"):
+        _check_confirmation(from_request)
+
+    def utc_time(a: Appointment, tz: str) -> str:
+        return f"{a.provider_display} {a.location_display} {a.start_utc:%H:%M}"
+
+    with pytest.raises(AssertionError, match="10:30"):
+        _check_confirmation(utc_time)
