@@ -415,8 +415,11 @@ def recorded_version(inst: Any) -> int:
 
 
 def module_install(request: Any, ids: m02_support.Identities,
-                   reset: Callable[[tuple[str, str]], None], label: str) -> Iterator[HX1Install]:
-    tenant = m02_support.tenant_for(f"{request.module.__name__}:{label}")
+                   reset: Callable[[tuple[str, str]], None], label: str, *,
+                   tenant_key: str | None = None) -> Iterator[HX1Install]:
+    """`tenant_key` (optional) is the exact `tenant_for` key; by default the key is
+    `<this module>:<label>` as every support module builds it."""
+    tenant = m02_support.tenant_for(tenant_key or f"{request.module.__name__}:{label}")
     reset(tenant)
     try:
         yield HX1Install(ids, tenant)
@@ -425,10 +428,13 @@ def module_install(request: Any, ids: m02_support.Identities,
 
 
 def t219_install(request: Any, ids: m02_support.Identities,
-                 reset: Callable[[tuple[str, str]], None], label: str) -> Iterator[HX1Install]:
+                 reset: Callable[[tuple[str, str]], None], label: str, *,
+                 tenant_key: str | None = None) -> Iterator[HX1Install]:
     """A provisioned t219 tenant; the recorded AND the runtime targets are asserted before the
-    row runs and again after it."""
-    for inst in module_install(request, ids, reset, label):
+    row runs and again after it. A row whose oracle pins its tenant identity (D3c-3 E08b pins
+    the tenant id its obligation keys are computed from) is re-collected with the ORIGINAL
+    module's `tenant_key`, so the same deterministic tenant is provisioned at t219."""
+    for inst in module_install(request, ids, reset, label, tenant_key=tenant_key):
         inst.require()
         assert recorded_version(inst) == HX1_TARGET, recorded_version(inst)
         assert inst.runtime_target == HX1_TARGET

@@ -32,16 +32,24 @@ EXCLUDED: frozenset[str] = frozenset({
 ROWS = r.rebind(globals(), original, EXCLUDED, frozenset({"install", "install_b"}))
 
 
+# The tenant keys are the ORIGINAL module's (`<module>:d3c3:<row>`, `<module>:d3c3-b:<row>`):
+# E08b's oracle pins the deterministic tenant id its obligation keys derive from, so the t219
+# row provisions the same tenant identity (reset before and after, as every row does).
+_ORIGINAL = original.__name__
+
+
 @pytest.fixture
 def install(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
             m05_reset: Any) -> Iterator[Any]:
-    yield from h.t219_install(request, m02_ids, m05_reset, f"d3c3@219:{request.node.name}")
+    yield from h.t219_install(request, m02_ids, m05_reset, "",
+                              tenant_key=f"{_ORIGINAL}:d3c3:{request.node.name}")
 
 
 @pytest.fixture
 def install_b(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
               m05_reset: Any) -> Iterator[Any]:
-    yield from h.t219_install(request, m02_ids, m05_reset, f"d3c3b@219:{request.node.name}")
+    yield from h.t219_install(request, m02_ids, m05_reset, "",
+                              tenant_key=f"{_ORIGINAL}:d3c3-b:{request.node.name}")
 
 
 def test_hx1_t7_d3c3_rows_recollected() -> None:
