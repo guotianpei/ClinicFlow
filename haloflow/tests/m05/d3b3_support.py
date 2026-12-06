@@ -361,7 +361,10 @@ def job_file(install: d.D3AInstall, payer: FileSimPayer, ref: str, key: str, wor
     target = int(getattr(install, "runtime_target", 0))
     # D3c-3 GREEN v1r1 (F5, disclosed): a t218 tenant composes the t218 registry in the fresh
     # process, as its in-process runtimes do; installs below t218 keep their composition
-    composition = "d3c3" if target >= 218 else "d3c" if target >= 205 else "d3b"
+    # HX1 CP0 (disclosed, additive): a t219 tenant composes the HX1 registry the same way;
+    # every install at or below t218 keeps its composition unchanged
+    composition = ("hx1" if target >= 219 else "d3c3" if target >= 218
+                   else "d3c" if target >= 205 else "d3b")
     path.write_text(json.dumps({
         "admin": install.ids.admin, "logins": dict(install.ids.logins),
         "tenant": list(install.tenant), "ref": ref, "key": key, "worker": worker,
