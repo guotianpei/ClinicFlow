@@ -17,10 +17,17 @@ PYTHONPATH, output path in ``CI_PYTEST_NODES_FILE``), controller only, atomicall
   ``problems(record) -> list[str]`` (empty = valid);
   ``compare(a, b) -> Result`` with ``.status`` in {"equal", "different", "invalid",
   "incomparable"} and ``.diffs: list[str]``;
-  CLI ``python -I scripts/ci_compare_nodes.py A B`` exits 0 only for "equal".
+  CLI ``python -I scripts/ci_compare_nodes.py A B`` exits 0 only for "equal"; it prints a
+  line ``status: <status>`` and every diff/problem line (each naming the node ids, option
+  names or fields involved). A missing file prints "missing" and exits nonzero. The CLI,
+  not the reporter, is the enforcing boundary (RF-3).
 
 ``scripts/ci_test_report.py``: ``build(..., nodes=None, require_nodes=False)``; the report
-gains ``node_source`` ("node-record" | "junit-only") and ``ambiguous_nodes``.
+gains ``node_source`` ("node-record" | "junit-only" | "refused"), ``ambiguous_nodes``
+(sorted collected ids that cannot be mapped 1:1) and ``node_mismatches`` (sorted ids whose
+JUnit outcome disagrees with the node record). A required record that is missing,
+malformed or fails ``problems()`` gives status UNKNOWN with the cause in ``reason``; it
+never falls back to the JUnit-only path.
 """
 
 from __future__ import annotations
@@ -161,6 +168,24 @@ def manifest(workdir: Path, entries: list[str]) -> Path:
             }
         )
     )
+    return path
+
+
+def cli(a: Path, b: Path) -> tuple[int, str]:
+    """Run the enforcing comparator CLI exactly as CI does; return (exit code, stdout+stderr)."""
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "ci_compare_nodes.py"), str(a), str(b)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def persist(workdir: Path, name: str, record: dict[str, Any]) -> Path:
+    """Write an (injected) record to disk so the CLI reads the same bytes the API saw."""
+    path = workdir / f"{name}.nodes.json"
+    path.write_text(json.dumps(record))
     return path
 
 

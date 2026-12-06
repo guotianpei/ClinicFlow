@@ -25,10 +25,12 @@ from rf_support import (
     SCRIPTS,
     Run,
     baseline_reporter,
+    cli,
     comparator,
     edited,
     manifest,
     nodes_plugin,
+    persist,
     phases_of,
     reporter,
     run_pytest,
@@ -298,6 +300,28 @@ def test_r06a_exit_1_with_x_is_a_valid_complete_record(tmp_path: Path) -> None:
     assert comparator().problems(rec) == []
 
 
+def test_r06f_incomplete_exit_1_is_refused(tmp_path: Path) -> None:
+    """R06f real-run (Codex 3bdfaa6b F2): -x stops after the first of two tests. Exit 1, both
+    collected, only the first executed -> record invalid (a collected node with no phase
+    signature), comparator CLI nonzero, and the reporter returns UNKNOWN when it is required."""
+    files = {"test_a.py": "def test_first():\n    assert 0\n\ndef test_second():\n    pass\n"}
+    complete = run_pytest(tmp_path / "complete", files)
+    run = run_pytest(tmp_path / "x", files, extra=["-x"])
+    assert run.rc == 1
+    rec = run.record()
+    assert rec["exitstatus"] == 1
+    assert rec["collected"] == ["test_a.py::test_first", "test_a.py::test_second"]
+    assert list(rec["phases"]) == ["test_a.py::test_first"]
+    problems = comparator().problems(rec)
+    assert any("test_a.py::test_second" in p for p in problems), problems
+    rc, out = cli(complete.nodes, run.nodes)
+    assert rc != 0, out
+    assert "status: invalid" in out and "test_a.py::test_second" in out, out
+    report = _report(run, tmp_path / "x", nodes=run.nodes, require_nodes=True)
+    assert report["status"] == "UNKNOWN"
+    assert "test_a.py::test_second" in (report["reason"] or "")
+
+
 EXIT_PLUGIN_INTERRUPT = """
 def pytest_runtest_call(item):
     if item.name == "test_interrupt":
@@ -404,12 +428,19 @@ def _pair(
     return a.record(), b.record()
 
 
-def _assert_different(a: dict[str, Any], b: dict[str, Any]) -> None:
+def _assert_different(
+    a: dict[str, Any], b: dict[str, Any], tmp_path: Path, node: str = "test_n.py::test_n"
+) -> None:
+    """Python API AND the enforcing CLI (RF-3) on the persisted _pair records."""
     cn = comparator()
     assert cn.problems(a) == [] and cn.problems(b) == []
     result = cn.compare(a, b)
     assert result.status == "different", (result.status, result.diffs)
-    assert result.diffs
+    assert any(node in d for d in result.diffs), result.diffs
+    rc, out = cli(tmp_path / "a" / "run.nodes.json", tmp_path / "b" / "run.nodes.json")
+    assert rc != 0, out
+    assert "status: different" in out, out
+    assert node in out, out
 
 
 SWITCH = 'import os\nimport pytest\nMODE = os.environ.get("RF_MODE", "a")\n'
@@ -424,21 +455,28 @@ def test_d01_strict_xpass_vs_raises_mismatch(tmp_path: Path) -> None:
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
     assert phases_of(a, "::test_n")[1] == ["call", "failed", False, False]
     assert phases_of(b, "::test_n")[1] == ["call", "failed", True, False]
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_d02_strict_xpass_vs_assertion_failure(tmp_path: Path) -> None:
-    """D02 real-run."""
-    body = SWITCH + "@pytest.mark.xfail(strict=True)\ndef test_n():\n    assert MODE == 'a'\n"
+    """D02 real-run: A = strict XPASS (marker active, body passes); B = ordinary assertion
+    failure (condition False so the marker is inactive). Corrected per Codex 3bdfaa6b: the
+    r0 specimen kept the marker active in B, which is an expected xfail, not a failure."""
+    body = SWITCH + (
+        "@pytest.mark.xfail(MODE == 'a', strict=True, reason='c')\n"
+        "def test_n():\n    assert MODE == 'a'\n"
+    )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    assert phases_of(a, "::test_n")[1] == ["call", "failed", False, False]
+    assert phases_of(b, "::test_n")[1] == ["call", "failed", True, False]
+    _assert_different(a, b, tmp_path)
 
 
 def test_d03_xpass_nonstrict_vs_strict(tmp_path: Path) -> None:
     """D03 real-run: strictness switched by a conditional-free marker argument."""
     body = SWITCH + "@pytest.mark.xfail(strict=(MODE == 'b'))\ndef test_n():\n    pass\n"
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_d04_xfail_vs_skip_in_body(tmp_path: Path) -> None:
@@ -450,7 +488,7 @@ def test_d04_xfail_vs_skip_in_body(tmp_path: Path) -> None:
         "    pytest.skip('body')\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_d05_conditional_xfail_true_vs_false(tmp_path: Path) -> None:
@@ -460,7 +498,7 @@ def test_d05_conditional_xfail_true_vs_false(tmp_path: Path) -> None:
         + "@pytest.mark.xfail(MODE == 'a', strict=True, reason='c')\ndef test_n():\n    pass\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -473,9 +511,27 @@ def test_d06_strict_ini_is_incomparable_with_default(tmp_path: Path, spelling: s
     a, b = _pair(tmp_path, body, {}, {}, ini_a="", ini_b=spelling)
     assert a["options"]["xfail_strict"] is False
     assert b["options"]["xfail_strict"] is True
-    assert phases_of(a, "::test_n")[1] != phases_of(b, "::test_n")[1]
+    assert phases_of(a, "::test_n")[1] == ["call", "passed", False, True]
+    assert phases_of(b, "::test_n")[1] == ["call", "failed", False, False]
     result = comparator().compare(a, b)
     assert result.status == "incomparable", (result.status, result.diffs)
+    rc, out = cli(tmp_path / "a" / "run.nodes.json", tmp_path / "b" / "run.nodes.json")
+    assert rc != 0, out
+    assert "status: incomparable" in out and "xfail_strict" in out, out
+
+
+def test_d06b_strict_true_with_explicit_xfail_strict_false(tmp_path: Path) -> None:
+    """D06b real-run (Codex 3bdfaa6b F4): `strict = true` + `xfail_strict = false` records
+    effective False (explicit False is not None, so no fallback), runs non-strict, and is
+    comparable and equal to the plain default. Catches `getini(xfail_strict) or strict`."""
+    body = "import pytest\n@pytest.mark.xfail\ndef test_n():\n    pass\n"
+    a, b = _pair(tmp_path, body, {}, {}, ini_a="", ini_b="strict = true\nxfail_strict = false")
+    assert a["options"]["xfail_strict"] is False
+    assert b["options"]["xfail_strict"] is False
+    assert phases_of(b, "::test_n")[1] == ["call", "passed", False, True]
+    assert comparator().compare(a, b).status == "equal"
+    rc, out = cli(tmp_path / "a" / "run.nodes.json", tmp_path / "b" / "run.nodes.json")
+    assert rc == 0, out
 
 
 def test_d07_runtime_marker_vs_none(tmp_path: Path) -> None:
@@ -485,7 +541,7 @@ def test_d07_runtime_marker_vs_none(tmp_path: Path) -> None:
         "    if MODE == 'a':\n        request.applymarker(pytest.mark.xfail(strict=True))\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_d08_runxfail_is_incomparable(tmp_path: Path) -> None:
@@ -495,6 +551,9 @@ def test_d08_runxfail_is_incomparable(tmp_path: Path) -> None:
     b = run_pytest(tmp_path / "b", {"test_n.py": body}, extra=["--runxfail"]).record()
     assert a["options"]["runxfail"] is False and b["options"]["runxfail"] is True
     assert comparator().compare(a, b).status == "incomparable"
+    rc, out = cli(tmp_path / "a" / "run.nodes.json", tmp_path / "b" / "run.nodes.json")
+    assert rc != 0, out
+    assert "status: incomparable" in out and "runxfail" in out, out
 
 
 # =========================================================================== B3 phase shapes
@@ -515,7 +574,7 @@ def test_p01_failed_call_teardown_passed_vs_failed(tmp_path: Path) -> None:
     """P01 real-run (Codex v2 counterexample)."""
     body = TEARDOWN_SWITCH + "def test_n(maybe_broken_teardown):\n    assert 0\n"
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_p02_setup_skip_teardown_passed_vs_failed(tmp_path: Path) -> None:
@@ -525,7 +584,7 @@ def test_p02_setup_skip_teardown_passed_vs_failed(tmp_path: Path) -> None:
         "def test_n(skipper):\n    pass\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_p03_xfail_teardown_passed_vs_failed(tmp_path: Path) -> None:
@@ -535,7 +594,7 @@ def test_p03_xfail_teardown_passed_vs_failed(tmp_path: Path) -> None:
         "def test_n(maybe_broken_teardown):\n    raise ValueError('x')\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_p04_setup_error_with_vs_without_teardown_error(tmp_path: Path) -> None:
@@ -546,7 +605,7 @@ def test_p04_setup_error_with_vs_without_teardown_error(tmp_path: Path) -> None:
         "def test_n(broken):\n    pass\n"
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def _real_record(tmp_path: Path) -> dict[str, Any]:
@@ -568,6 +627,9 @@ def test_p05_missing_teardown_is_invalid(tmp_path: Path) -> None:
     bad = _with_phases(rec, node, rec["phases"][node][:2])
     assert comparator().problems(bad)
     assert comparator().compare(rec, bad).status == "invalid"
+    rc, out = cli(tmp_path / "run.nodes.json", persist(tmp_path, "p05_bad", bad))
+    assert rc != 0, out
+    assert "status: invalid" in out and node in out, out
 
 
 def test_p06_missing_setup_is_invalid(tmp_path: Path) -> None:
@@ -616,20 +678,29 @@ def test_s01_identical_runs_compare_equal(tmp_path: Path) -> None:
 
 def test_s02_equal_count_different_node(tmp_path: Path) -> None:
     """S02 real-run: one test renamed; counts equal, nodes differ; both ids listed."""
-    a = run_pytest(tmp_path / "a", {"test_a.py": "def test_one():\n    pass\n"}).record()
-    b = run_pytest(tmp_path / "b", {"test_a.py": "def test_uno():\n    pass\n"}).record()
-    result = comparator().compare(a, b)
+    run_a = run_pytest(tmp_path / "a", {"test_a.py": "def test_one():\n    pass\n"})
+    run_b = run_pytest(tmp_path / "b", {"test_a.py": "def test_uno():\n    pass\n"})
+    result = comparator().compare(run_a.record(), run_b.record())
     assert result.status == "different"
     text = "\n".join(result.diffs)
     assert "test_a.py::test_one" in text and "test_a.py::test_uno" in text
+    rc, out = cli(run_a.nodes, run_b.nodes)
+    assert rc != 0, out
+    assert "status: different" in out, out
+    assert "test_a.py::test_one" in out and "test_a.py::test_uno" in out, out
 
 
 def test_s03_missing_node(tmp_path: Path) -> None:
     """S03 real-run: one node deselected in run B."""
     files = {"test_a.py": "def test_one():\n    pass\n\ndef test_two():\n    pass\n"}
-    a = run_pytest(tmp_path / "a", files).record()
-    b = run_pytest(tmp_path / "b", files, extra=["--deselect", "test_a.py::test_two"]).record()
-    assert comparator().compare(a, b).status == "different"
+    run_a = run_pytest(tmp_path / "a", files)
+    run_b = run_pytest(tmp_path / "b", files, extra=["--deselect", "test_a.py::test_two"])
+    result = comparator().compare(run_a.record(), run_b.record())
+    assert result.status == "different"
+    assert any("test_a.py::test_two" in d for d in result.diffs), result.diffs
+    rc, out = cli(run_a.nodes, run_b.nodes)
+    assert rc != 0, out
+    assert "status: different" in out and "test_a.py::test_two" in out, out
 
 
 def test_s04_outcome_for_uncollected_node_is_invalid(tmp_path: Path) -> None:
@@ -637,20 +708,27 @@ def test_s04_outcome_for_uncollected_node_is_invalid(tmp_path: Path) -> None:
     rec = _real_record(tmp_path)
     bad = _with_phases(rec, "test_a.py::test_ghost", rec["phases"]["test_a.py::test_ok"])
     assert comparator().problems(bad)
+    rc, out = cli(tmp_path / "run.nodes.json", persist(tmp_path, "s04_bad", bad))
+    assert rc != 0, out
+    assert "status: invalid" in out and "test_a.py::test_ghost" in out, out
 
 
 def test_s05_altered_outcome(tmp_path: Path) -> None:
     """S05 real-run: an env-toggled failure."""
     body = SWITCH + "def test_n():\n    assert MODE == 'a'\n"
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
-    _assert_different(a, b)
+    _assert_different(a, b, tmp_path)
 
 
 def test_s06_invalid_record_makes_comparison_invalid(tmp_path: Path) -> None:
     """S06 injected (record edit): exitstatus 2."""
     rec = _real_record(tmp_path)
-    result = comparator().compare(rec, edited(rec, exitstatus=2))
+    bad = edited(rec, exitstatus=2)
+    result = comparator().compare(rec, bad)
     assert result.status == "invalid"
+    rc, out = cli(tmp_path / "run.nodes.json", persist(tmp_path, "s06_bad", bad))
+    assert rc != 0, out
+    assert "status: invalid" in out and "exitstatus" in out, out
 
 
 def test_s07_volatile_only_differences_are_equal(tmp_path: Path) -> None:
@@ -663,6 +741,8 @@ def test_s07_volatile_only_differences_are_equal(tmp_path: Path) -> None:
     )
     a, b = _pair(tmp_path, body, {"RF_MODE": "a"}, {"RF_MODE": "b"})
     assert comparator().compare(a, b).status == "equal"
+    rc, out = cli(tmp_path / "a" / "run.nodes.json", tmp_path / "b" / "run.nodes.json")
+    assert rc == 0, out
 
 
 # =========================================================================== B5 reporter
@@ -803,9 +883,33 @@ def test_c03b_required_missing_record_is_unknown(tmp_path: Path) -> None:
     assert "record" in (report["reason"] or "")
 
 
-def test_c04_record_and_junit_disagree_is_unknown(tmp_path: Path) -> None:
-    """C04: swapped JUnit against the unchanged node record -> UNKNOWN, ids listed."""
-    run = _recollect(tmp_path, "retained:a.b")
+def test_c03c_required_malformed_record_is_unknown(tmp_path: Path) -> None:
+    """C03c injected (record file edit, Codex 3bdfaa6b F2): a supplied, required record that
+    is not valid JSON is refused (UNKNOWN), never silently replaced by the JUnit-only path.
+    The JUnit and session inputs are untouched and usable (C03 shows they give PASS)."""
+    run = run_pytest(tmp_path, {"test_a.py": "def test_ok():\n    pass\n"})
+    run.nodes.write_text('{"schema": "haloflow.pytest-nodes/v1", "collected": [')
+    report = _report(run, tmp_path, nodes=run.nodes, require_nodes=True)
+    assert report["status"] == "UNKNOWN"
+    assert report["node_source"] != "junit-only"
+    assert "record" in (report["reason"] or "")
+
+
+def test_c03d_required_semantically_invalid_record_is_unknown(tmp_path: Path) -> None:
+    """C03d injected (record edit): a well-formed required record that fails problems()
+    (exitstatus 2) is refused (UNKNOWN), with the problem in the reason."""
+    run = run_pytest(tmp_path, {"test_a.py": "def test_ok():\n    pass\n"})
+    run.nodes.write_text(json.dumps(edited(run.record(), exitstatus=2)))
+    report = _report(run, tmp_path, nodes=run.nodes, require_nodes=True)
+    assert report["status"] == "UNKNOWN"
+    assert report["node_source"] != "junit-only"
+    assert "exitstatus" in (report["reason"] or "")
+
+
+def _swap_ab_failure(run: Run) -> None:
+    """JUnit edit: every case cleared, then a failure placed on the ORIGIN a.b case only.
+    The record (unchanged) says the RETAINED a.b failed: the outcomes of the two a.b
+    identities are exchanged."""
     import xml.etree.ElementTree as ET
 
     root = ET.fromstring(run.junit.read_bytes())
@@ -815,9 +919,30 @@ def test_c04_record_and_junit_disagree_is_unknown(tmp_path: Path) -> None:
         if case.get("classname") == "test_origin" and case.get("name") == "test_t[a.b]":
             ET.SubElement(case, "failure", {"message": "swapped"})
     run.junit.write_bytes(ET.tostring(root))
-    report = _report(run, tmp_path, nodes=run.nodes, require_nodes=True)
+
+
+def test_c04_record_and_junit_disagree_is_unknown(tmp_path: Path) -> None:
+    """C04 (Codex 3bdfaa6b F3): swapped JUnit against the unchanged node record -> UNKNOWN,
+    with the named diagnostic `node_mismatches` listing exactly both swapped identities and a
+    reason naming the record/JUnit disagreement. Control: the same run unmodified is
+    NOT_CLEAN with no mismatches."""
+    control_run = _recollect(tmp_path / "control", "retained:a.b")
+    control = _report(
+        control_run, tmp_path / "control", nodes=control_run.nodes, require_nodes=True
+    )
+    assert control["status"] == "NOT_CLEAN"
+    assert control["node_mismatches"] == []
+
+    run = _recollect(tmp_path / "swapped", "retained:a.b")
+    _swap_ab_failure(run)
+    report = _report(run, tmp_path / "swapped", nodes=run.nodes, require_nodes=True)
     assert report["status"] == "UNKNOWN"
-    assert "test_origin.py::test_t[a.b]" in json.dumps(report)
+    assert report["node_mismatches"] == [
+        "test_origin.py::test_t[a.b]",
+        "test_retained.py::test_t[a.b]",
+    ]
+    reason = (report["reason"] or "").lower()
+    assert "node record" in reason and "junit" in reason and "disagree" in reason
 
 
 def test_c05a_failure_plus_teardown_error_is_one_error_node(tmp_path: Path) -> None:
@@ -836,8 +961,18 @@ def test_c05a_failure_plus_teardown_error_is_one_error_node(tmp_path: Path) -> N
 
 def test_c05b_distinct_collected_ids_colliding_is_unknown(tmp_path: Path) -> None:
     """C05b injected (JUnit edit): classname removed from both a.b cases so they collide;
-    the record's collected list has two distinct ids -> UNKNOWN, both listed."""
-    run = _recollect(tmp_path, "")
+    the record's collected list has two distinct ids -> UNKNOWN, with the named diagnostic
+    `ambiguous_nodes` equal to exactly both colliding collected ids (Codex 3bdfaa6b F3).
+    Control: the same run unmodified is PASS with no ambiguity and no mismatches."""
+    control_run = _recollect(tmp_path / "control", "")
+    control = _report(
+        control_run, tmp_path / "control", nodes=control_run.nodes, require_nodes=True
+    )
+    assert control["status"] == "PASS"
+    assert control["ambiguous_nodes"] == []
+    assert control["node_mismatches"] == []
+
+    run = _recollect(tmp_path / "collide", "")
     import xml.etree.ElementTree as ET
 
     root = ET.fromstring(run.junit.read_bytes())
@@ -846,10 +981,13 @@ def test_c05b_distinct_collected_ids_colliding_is_unknown(tmp_path: Path) -> Non
             case.attrib.pop("classname", None)
             case.set("file", "test_origin.py")
     run.junit.write_bytes(ET.tostring(root))
-    report = _report(run, tmp_path, nodes=run.nodes, require_nodes=True)
+    report = _report(run, tmp_path / "collide", nodes=run.nodes, require_nodes=True)
     assert report["status"] == "UNKNOWN"
-    listed = json.dumps(report)
-    assert "test_origin.py::test_t[a.b]" in listed and "test_retained.py::test_t[a.b]" in listed
+    assert report["ambiguous_nodes"] == [
+        "test_origin.py::test_t[a.b]",
+        "test_retained.py::test_t[a.b]",
+    ]
+    assert "ambiguous" in (report["reason"] or "").lower()
 
 
 def test_c05c_invalid_repeated_pattern_without_record_is_unknown(tmp_path: Path) -> None:
