@@ -93,6 +93,13 @@ def test_vb1_ctl_obs_reader(install: v.VB1Install) -> None:
     assert len(_obs(install)) == 1  # unscoped reads every observation
     with pytest.raises(AssertionError):  # a one-field-wrong expectation fails
         assert [(o["status"], o["disposition"]) for o in got] == [("PROCESSED", "NO_EFFECT")]
+    # v1r2 (Codex CP0 v1r1 R7): `_obs_lease` is exercised here, on both lease states
+    assert _obs_lease(install, op) == [("PENDING", 0, None, False)]
+    assert v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_late_observations SET attempts"
+                     " = 1, lease_owner = 's1', lease_until = now() + interval '30 seconds'"
+                     " WHERE op_id = %s", (op,))["outcome"] == "success"
+    assert _obs_lease(install, op) == [("PENDING", 1, "s1", True)]
+    assert _obs_lease(install, str(uuid.uuid4())) == []
 
 
 # --- T20: attribution UNDETERMINED -> PENDING_STAFF, no resend ------------------------------------

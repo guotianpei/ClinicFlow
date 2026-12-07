@@ -600,11 +600,17 @@ def stored_response(inst: Any, op_id: str) -> str:
 
 def counters(inst: Any, session_id: str, sim: Any) -> dict[str, Any]:
     """Everything a replay must not change (Codex CP0 F4): session row, every op row of the
-    session, item set, observation count, adapter call counts and appointments."""
+    session, item set, observations, adapter call counts and appointments. v1r2 (Codex CP0
+    v1r1 R7): ops and observations are compared as WHOLE rows (to_jsonb: lease owner/until,
+    attempts, status ...), not a subset or a count."""
     return {"session": session_row(inst, session_id), "ops": ops_of(inst, session_id),
+            "op_rows": [r[0] for r in q(inst, "SELECT to_jsonb(o)::text FROM"
+                                        " {schema}.m05_vb_operations o WHERE session_id = %s"
+                                        " ORDER BY op_id", (session_id,))],
             "items": sorted(items(inst, session_id)),
-            "obs": q(inst, "SELECT count(*) FROM {schema}.m05_vb_late_observations"
-                     " WHERE session_id = %s", (session_id,))[0][0],
+            "obs": [r[0] for r in q(inst, "SELECT to_jsonb(b)::text FROM"
+                                    " {schema}.m05_vb_late_observations b WHERE session_id = %s"
+                                    " ORDER BY obs_id", (session_id,))],
             "adapter": dict(sim.calls),
             "appointments": sorted(a.appointment_ref for c in sim.clinics
                                    for a in sim.active_appointments(c))}

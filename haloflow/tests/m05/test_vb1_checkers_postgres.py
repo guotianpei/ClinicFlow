@@ -261,6 +261,43 @@ def test_vb1_ctl_assert_op_response() -> None:
                              **bk, confirmation=conf)
 
 
+def test_vb1_ctl_http_byte_return() -> None:
+    """v1r2 (Codex CP0 v1r1 R7): live control for the T66 HTTP deciding assertion
+    `response.content == stored.encode()`, over the same httpx ASGI transport the HTTP rows
+    use. A route returning the stored bytes verbatim passes; a route that re-serialises the
+    parsed JSON (Starlette JSONResponse: ensure_ascii=False) changes the bytes of a stored
+    response carrying an escaped non-ASCII display value and is caught."""
+    import asyncio
+
+    import httpx
+    from fastapi import FastAPI, Response
+    from fastapi.responses import JSONResponse
+
+    stored = _enc({"v": "vb1-r1", "kind": "OP_BOOKED", "op_id": "o1", "client_op_id": "c1",
+                   "retryable": False, "session_after": "BOOKED_VERIFIED", "callback": None,
+                   "text": "t", "confirmation": {"provider_display": "Dr. José"}})
+    assert "\\u00e9" in stored  # canonical ensure_ascii=True encoding
+    app = FastAPI()
+
+    @app.post("/verbatim")
+    async def verbatim() -> Response:
+        return Response(content=stored.encode("utf-8"), media_type="application/json")
+
+    @app.post("/reserialised")
+    async def reserialised() -> Response:
+        return JSONResponse(json.loads(stored))
+
+    async def get(path: str) -> bytes:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://vb1.test") as c:
+            return (await c.post(path)).content
+
+    good, bad = asyncio.run(get("/verbatim")), asyncio.run(get("/reserialised"))
+    assert good == stored.encode("utf-8")
+    assert json.loads(bad) == json.loads(stored)  # same JSON value ...
+    assert bad != stored.encode("utf-8")  # ... different bytes: the assertion catches it
+
+
 #: v1r2 (Codex CP0 v1r1 R6): synthetic non-retryable texts that satisfy the oracle
 _NON_RETRYABLE_OK = {
     "OP_UNRESOLVED": f"We're still confirming that time; staff will follow up {v.CALLBACK}.",
@@ -319,3 +356,34 @@ def test_vb1_ctl_counters_detect_every_change(install: v.VB1Install) -> None:
     assert v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vb_call_sessions SET failures = 1"
                      " WHERE session_id = %s", (sid,))["outcome"] == "success"
     assert v.counters(install, sid, sim) != base
+    # v1r2 (Codex CP0 v1r1 R7): the op and observation components, including a field outside
+    # op_row and observation changes that keep the observation count
+    import uuid
+
+    offer_id, op, obs = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    for statement, params in (
+        ("INSERT INTO {schema}.m05_vb_offers (offer_id, clinic_id, session_id, handle_sha256,"
+         " patient_ref, visit_type_id, provider_id, department_id, location_id, slot_ref,"
+         " start_utc, end_utc, time_zone, expires_at, created_at) VALUES (%s, %s, %s,"
+         " repeat('a', 64), 'P1', 'VT-1', 'PR-1', 'D-NY', 'L-1', 'S', now(),"
+         " now() + interval '20 minutes', 'America/New_York', now(), now())",
+         (offer_id, v.CLINIC_A, sid)),
+        ("INSERT INTO {schema}.m05_vb_operations (op_id, clinic_id, session_id, client_op_id,"
+         " offer_id, state, origin_worker, canonical, digest, op_ref, response_json, terminal_at,"
+         " created_at) VALUES (%s, %s, %s, 'c', %s, 'FAILED', 'w1', 'x', repeat('b', 64),"
+         " repeat('c', 32), '{}', now(), now())", (op, v.CLINIC_A, sid, offer_id)),
+        ("INSERT INTO {schema}.m05_vb_late_observations (obs_id, clinic_id, session_id, op_id,"
+         " kind, received_at, status) VALUES (%s, %s, %s, %s, 'CONFLICT', now(), 'PENDING')",
+         (obs, v.CLINIC_A, sid, op)),
+    ):
+        assert v.as_role(install, v.OWNER, statement, params)["outcome"] == "success"
+    for statement, key in (
+        ("UPDATE {schema}.m05_vb_operations SET book_started_at = now()"
+         " WHERE op_id = %s", op),                                  # not in op_row
+        ("UPDATE {schema}.m05_vb_late_observations SET attempts = 1 WHERE obs_id = %s", obs),
+        ("UPDATE {schema}.m05_vb_late_observations SET lease_owner = 's1', lease_until ="
+         " now() WHERE obs_id = %s", obs),                          # count unchanged
+    ):
+        base = v.counters(install, sid, sim)
+        assert v.as_role(install, v.OWNER, statement, (key,))["outcome"] == "success"
+        assert v.counters(install, sid, sim) != base, statement
