@@ -261,6 +261,41 @@ def test_vb1_ctl_assert_op_response() -> None:
                              **bk, confirmation=conf)
 
 
+def test_vb1_ctl_stored_response(install: v.VB1Install) -> None:
+    """v1r2 (R7): live control for `stored_response`, the byte oracle of every T66 row: it
+    returns the stored text verbatim (no reserialisation: key order and spacing survive),
+    and refuses an op with no stored response and an unknown op."""
+    import uuid
+
+    sid = v.owner_insert_session(install, "VERIFIED")
+    offer_id, op, op2 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    text = '{"v":"vb1-r1","kind":"OP_REJECTED","z":1,"a":2}'
+    statements = [
+        ("INSERT INTO {schema}.m05_vb_offers (offer_id, clinic_id, session_id, handle_sha256,"
+         " patient_ref, visit_type_id, provider_id, department_id, location_id, slot_ref,"
+         " start_utc, end_utc, time_zone, expires_at, created_at) VALUES (%s, %s, %s,"
+         " repeat('a', 64), 'P1', 'VT-1', 'PR-1', 'D-NY', 'L-1', 'S', now(),"
+         " now() + interval '20 minutes', 'America/New_York', now(), now())",
+         (offer_id, v.CLINIC_A, sid)),
+        ("INSERT INTO {schema}.m05_vb_operations (op_id, clinic_id, session_id, client_op_id,"
+         " offer_id, state, origin_worker, canonical, digest, op_ref, response_json, terminal_at,"
+         " created_at) VALUES (%s, %s, %s, 'c', %s, 'FAILED', 'w1', 'x', repeat('b', 64),"
+         " repeat('c', 32), %s, now(), now())", (op, v.CLINIC_A, sid, offer_id, text)),
+        ("INSERT INTO {schema}.m05_vb_operations (op_id, clinic_id, session_id, client_op_id,"
+         " offer_id, state, origin_worker, canonical, digest, op_ref, created_at) VALUES"
+         " (%s, %s, %s, 'c2', %s, 'INTENT', 'w1', 'x', repeat('d', 64), repeat('e', 32), now())",
+         (op2, v.CLINIC_A, sid, offer_id)),
+    ]
+    for statement, params in statements:
+        out = v.as_role(install, v.OWNER, statement, params)
+        assert out["outcome"] == "success", out
+    assert v.stored_response(install, op) == text  # verbatim, not json.dumps(json.loads())
+    with pytest.raises(AssertionError, match="has no stored response"):
+        v.stored_response(install, op2)
+    with pytest.raises(AssertionError, match="has no stored response"):
+        v.stored_response(install, str(uuid.uuid4()))
+
+
 def test_vb1_ctl_http_byte_return() -> None:
     """v1r2 (Codex CP0 v1r1 R7): live control for the T66 HTTP deciding assertion
     `response.content == stored.encode()`, over the same httpx ASGI transport the HTTP rows
