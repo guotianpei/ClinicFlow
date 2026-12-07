@@ -15,7 +15,8 @@ exactly the booleans ``runxfail`` and ``xfail_strict``; ``collected`` is a list 
 node ids; every collected node has exactly one valid phase signature and no other node
 has one. A valid signature is ``setup`` passed, then ``call``, then ``teardown``; or
 ``setup`` failed or skipped, then ``teardown``. Each phase is ``[when, outcome, raised,
-wasxfail]`` with outcome passed, failed or skipped and two booleans.
+wasxfail]`` with outcome passed, failed or skipped and two booleans. Validation is total
+over JSON input: a field of the wrong JSON type is reported as a problem, never raised.
 
 Two valid records with equal options are ``equal`` when their collected node sets, their
 exit statuses and every node's phase signature are equal. Message text, durations and
@@ -75,9 +76,13 @@ def _signature_problem(phases: object) -> str | None:
     if not isinstance(phases, list) or not phases:
         return "empty or non-list phase signature"
     for phase in phases:
+        # Types first: a JSON list or object is unhashable, so a set-membership test on an
+        # unchecked value would raise instead of reporting the record invalid.
         if not (
             isinstance(phase, list)
             and len(phase) == 4
+            and isinstance(phase[0], str)
+            and isinstance(phase[1], str)
             and phase[0] in ("setup", "call", "teardown")
             and phase[1] in OUTCOMES
             and _is_bool(phase[2])
