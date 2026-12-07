@@ -422,28 +422,28 @@ def test_vb1_t30e_shadow_checker_rejects_failed_control_and_written_markers() ->
 #: token; comments are dropped; identifiers are normalised as PostgreSQL does (unquoted: ASCII
 #: downcase; "..": "" unescaped, case kept; U&"..": escapes decoded with the UESCAPE character).
 #: A body the scanner cannot tokenize is reported as <unscannable> (fail closed).
+#: v1r7 (Codex CP0 v1r6 R3): a U&".." identifier and its optional `UESCAPE <string>` clause are
+#: ONE logical identifier. The clause is consumed (it is never a separate token, so it cannot sit
+#: between a schema name and its dot), and the whole span is decoded by PostgreSQL's own parser,
+#: so every string spelling of the escape character (E'..', $$..$$, continued strings, ..) means
+#: what it means to PostgreSQL. A span the parser cannot read as one identifier fails closed.
 _VB1_NAME = r"(?:m05_vb_\w+|vb_item_fault|vb_response_immutable)"
 
 
-def _unicode_decode(text: str, esc: str) -> str:
-    """PostgreSQL U& escapes: <esc><esc>, <esc>XXXX, <esc>+XXXXXX."""
-    import re
+def _decoded_identifier(span: str) -> tuple[str, str]:
+    """PostgreSQL's decoding of one U&".." identifier with its optional UESCAPE clause: the
+    pinned parser reads `SELECT <span>` as a single-field column reference."""
+    from pglast.parser import ParseError, parse_sql
 
-    out, i = [], 0
-    while i < len(text):
-        if text[i] == esc:
-            if text.startswith(esc, i + 1):
-                out.append(esc)
-                i += 2
-                continue
-            m = re.match(r"\+([0-9A-Fa-f]{6})|([0-9A-Fa-f]{4})", text[i + 1:])
-            if m:
-                out.append(chr(int(m.group(1) or m.group(2), 16)))
-                i += 1 + m.end()
-                continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+    try:
+        stmts = parse_sql("SELECT " + span)
+        (field,) = stmts[0].stmt.targetList[0].val.fields
+        name = field.sval
+    except (ParseError, AttributeError, IndexError, TypeError, ValueError):
+        return ("other", "<unscannable>")
+    if len(stmts) != 1 or not isinstance(name, str):
+        return ("other", "<unscannable>")
+    return ("ident", name)
 
 
 def _sql_tokens(src: str) -> list[tuple[str, str]]:
@@ -453,21 +453,27 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
     from pglast.parser import ParseError, scan
 
     try:
-        found = scan(src)
+        found = [t for t in scan(src) if not t.name.endswith("_COMMENT")]
     except ParseError:
         return [("other", "<unscannable>")]
-    # pglast reports inclusive CHARACTER offsets (not UTF-8 byte offsets)
-    toks = [(t.name, t.kind, src[t.start:t.end + 1]) for t in found
-            if not t.name.endswith("_COMMENT")]
     out: list[tuple[str, str]] = []
-    for k, (name, kind, text) in enumerate(toks):
+    k = 0
+    while k < len(found):
+        tok = found[k]
+        name, kind, end = tok.name, tok.kind, tok.end
+        # a UESCAPE clause belongs to the Unicode token before it: consume it with that token
+        if name in ("UIDENT", "USCONST") and k + 1 < len(found) and found[k + 1].name == "UESCAPE":
+            if k + 2 >= len(found) or found[k + 2].name != "SCONST":
+                return [("other", "<unscannable>")]
+            end = found[k + 2].end
+            k += 2
+        k += 1
+        # pglast reports inclusive CHARACTER offsets (not UTF-8 byte offsets)
+        text = src[tok.start:end + 1]
         if name in ("SCONST", "USCONST", "BCONST", "XCONST"):
             out.append(("other", "<literal>"))
         elif name == "UIDENT":
-            esc = "\\"
-            if k + 2 < len(toks) and toks[k + 1][0] == "UESCAPE" and toks[k + 2][0] == "SCONST":
-                esc = toks[k + 2][2][1:-1].replace("''", "'")
-            out.append(("ident", _unicode_decode(text[3:-1].replace('""', '"'), esc)))
+            out.append(_decoded_identifier(text))
         elif name == "IDENT" or kind != "NO_KEYWORD":
             if text.startswith('"'):
                 out.append(("ident", text[1:-1].replace('""', '"')))
@@ -561,6 +567,21 @@ _CATALOG_PROBES = {
         " PERFORM t.vb_item_fault($中$ m05_vb_offers $中$, 1);"
         " PERFORM E'a'\n'\\''; PERFORM 1 FROM t.m05_vb_items;"
         " -- c m05_vb_items\r PERFORM 1 FROM t.m05_vb_offers;", []),
+    # v1r7 (Codex CP0 v1r6 R3): UESCAPE clauses in non-plain string spellings
+    "m05_vb_probe_uescape_e_ref": ("PERFORM 1 FROM U&\"m05!005fvb!005fitems\" UESCAPE E'!';",
+                                   ["m05_vb_items"]),
+    "m05_vb_probe_uescape_dollar_helper": (
+        "PERFORM U&\"vb!005fitem!005ffault\" UESCAPE $$!$$('g', 1);", ["vb_item_fault"]),
+    "m05_vb_probe_uescape_zh_gateway": (
+        "PERFORM U&\"m05!005fvb!005fbook!005frecord\" UESCAPE $中$!$中$('{}'::jsonb);",
+        ["m05_vb_book_record"]),
+    "m05_vb_probe_uescape_continued_ref": (
+        "PERFORM 1 FROM U&\"m05!005fvb!005fitems\" UESCAPE ''\n'!';", ["m05_vb_items"]),
+    "m05_vb_probe_safe_uescape": (
+        "PERFORM 1 FROM U&\"t\" UESCAPE '!'.m05_vb_items;"
+        " PERFORM 1 FROM U&\"t\" UESCAPE E'\\041'.m05_vb_items;"
+        " PERFORM U&\"t\" UESCAPE $q$!$q$.vb_item_fault('g', 1);"
+        " PERFORM 1 FROM t.U&\"m05!005fvb!005fitems\" UESCAPE E'!';", []),
     "m05_vb_probe_safe": (
         "PERFORM 1 FROM t.m05_vb_items; PERFORM t.vb_item_fault(U&'m05_vb_book_record', 1);"
         " RAISE NOTICE '%', U&'DO m05_vb_items' UESCAPE '!';"
@@ -664,6 +685,19 @@ def test_vb1_t30e_catalog_check_live_control(install: v.VB1Install) -> None:
     ("PERFORM E'a'\n'\\''; PERFORM 1 FROM t.m05_vb_items;", []),
     ("-- comment\rPERFORM 1 FROM t.m05_vb_items;", []),
     ("x := E'unterminated m05_vb_items", ["<unscannable>"]),
+    # v1r7 (Codex CP0 v1r6 R3): UESCAPE in every string spelling; the clause is consumed
+    ("PERFORM 1 FROM U&\"m05!005fvb!005fitems\" UESCAPE E'!';", ["m05_vb_items"]),
+    ("PERFORM U&\"vb!005fitem!005ffault\" UESCAPE $$!$$('g', 1);", ["vb_item_fault"]),
+    ("PERFORM U&\"m05!005fvb!005fbook!005frecord\" UESCAPE $中$!$中$('{}'::jsonb);",
+     ["m05_vb_book_record"]),
+    ("PERFORM 1 FROM U&\"m05!005fvb!005fitems\" UESCAPE E'\\x21';", ["m05_vb_items"]),
+    ("SELECT 1 FROM U&\"t\" UESCAPE '!'.m05_vb_items;", []),
+    ("SELECT 1 FROM U&\"t\" UESCAPE E'\\041'.m05_vb_items;", []),
+    ("PERFORM U&\"t\" UESCAPE $q$!$q$.vb_item_fault('g', 1);", []),
+    ("SELECT 1 FROM U&\"t\" UESCAPE '!'.U&\"m05!005fvb!005fitems\" UESCAPE e'!';", []),
+    ("SELECT U&'DO m05_vb_items' UESCAPE E'!';", []),
+    ("PERFORM 1 FROM U&\"m05_vb_items\" UESCAPE '+';", ["<unscannable>"]),  # invalid escape
+    ("PERFORM 1 FROM U&\"m05_vb_items\" UESCAPE;", ["<unscannable>"]),  # clause without string
     ("PERFORM tenant.vb_item_fault($$g$$, 1); SELECT 1 FROM m05_vb_offers;",
      ["m05_vb_offers"]),  # a literal does not swallow the code after it
     ("EXECUTE $x$SELECT 1 FROM m05_vb_items$x$;", ["<dynamic EXECUTE>"]),
@@ -849,6 +883,44 @@ def test_vb1_t30e_lexical_boundaries_agree_with_postgres_parser() -> None:
             assert _unqualified_refs(stmt) == want, (pname, lname, stmt, _unqualified_refs(stmt))
             rows += 1
     assert rows == len(_BOUNDARY_PREFIXES) * len(_BOUNDARY_PAYLOADS) == 60
+
+
+# v1r7 (Codex CP0 v1r6 R3): Unicode identifiers with a UESCAPE clause in every accepted string
+# spelling of the escape character, crossed with unsafe unqualified relation / helper / gateway
+# references and their schema-qualified safe twins (including a schema that itself uses UESCAPE).
+_UESCAPE_FORMS = {
+    "plain": "'!'", "E": "E'!'", "e": "e'!'", "E-hex": "E'\\x21'", "E-octal": "E'\\041'",
+    "E-unicode": "E'\\u0021'", "dollar": "$$!$$", "tagged": "$tag$!$tag$",
+    "unicode-tag": "$中$!$中$", "continued": "''\n'!'", "newline": "\n  '!'",
+}
+
+
+def _uescape_rows(esc: str) -> list[tuple[str, list[str]]]:
+    def u(name: str) -> str:
+        return 'U&"' + name.replace("_", "!005f") + '" UESCAPE ' + esc
+
+    return [
+        ("SELECT 1 FROM " + u("m05_vb_items") + ";", ["m05_vb_items"]),
+        ("SELECT " + u("vb_item_fault") + "('g', 1);", ["vb_item_fault"]),
+        ("SELECT " + u("m05_vb_book_record") + "('{}'::jsonb);", ["m05_vb_book_record"]),
+        ("SELECT 1 FROM " + u("t") + ".m05_vb_items;", []),
+        ("SELECT " + u("t") + ".vb_item_fault('g', 1);", []),
+        ("SELECT 1 FROM t." + u("m05_vb_items") + ";", []),
+        ("SELECT " + u("t") + "." + u("m05_vb_book_record") + "('{}'::jsonb);", []),
+    ]
+
+
+def test_vb1_t30e_uescape_identifiers_agree_with_postgres_parser() -> None:
+    """Every form x row parses, its parse-tree verdict is the intended one, and the checker
+    equals it; the row count is asserted so the matrix cannot silently shrink."""
+    rows = 0
+    for label, esc in _UESCAPE_FORMS.items():
+        for stmt, want in _uescape_rows(esc):
+            verdict = _parser_verdict(stmt)
+            assert verdict == want, (label, stmt, verdict)
+            assert _unqualified_refs(stmt) == want, (label, stmt, _unqualified_refs(stmt))
+            rows += 1
+    assert rows == len(_UESCAPE_FORMS) * 7 == 77
 
 
 # --- storage fixtures (owner-role DML; privileged setup only) ----------------------------------
