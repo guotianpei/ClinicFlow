@@ -419,8 +419,9 @@ _VB1_NAME = r"(?:m05_vb_\w+|vb_item_fault|vb_response_immutable)"
 
 
 def _sql_tokens(src: str) -> list[tuple[str, str]]:
-    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; strings and
-    comments are dropped."""
+    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; comments are
+    dropped and every string literal ('..', E'..', $t$..$t$) becomes one ("other",
+    "<literal>") token, never scanned as code."""
     import re
 
     out: list[tuple[str, str]] = []
@@ -450,6 +451,7 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
                 else:
                     i += 1
             i += 1
+            out.append(("other", "<literal>"))
         elif c == "'":
             i += 1
             while i < n:
@@ -460,24 +462,16 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
                 else:
                     i += 1
             i += 1
+            out.append(("other", "<literal>"))
         elif c == "$" and (m := re.match(r"\$([A-Za-z_]\w*)?\$", src[i:])):
             # v1r3 (Codex CP0 v1r2 R3): a dollar-quoted string is literal DATA (an argument,
-            # a message), skipped like '..'. The one executable nested context recognised
-            # explicitly is a DO block: `DO $t$..$t$` or `DO LANGUAGE x $t$..$t$`, whose body is
-            # scanned as code. (pg_proc.prosrc already lacks the outer CREATE FUNCTION
-            # delimiter.) Dynamic SQL in any quoting is caught separately by the EXECUTE rule.
+            # a message), skipped like '..' and E'..'. v1r4 (Codex CP0 v1r3 R3): no string is
+            # ever scanned as code; executable nested contexts are refused instead (a DO block
+            # in any quoting, see _unqualified_refs; dynamic SQL via the EXECUTE rule).
+            # (pg_proc.prosrc already lacks the outer CREATE FUNCTION delimiter.)
             tag = m.group(0)
             j = src.find(tag, i + len(tag))
-            inner = src[i + len(tag):(n if j < 0 else j)]
-            in_do = (out[-1:] == [("ident", "do")]
-                     or (len(out) >= 3 and out[-3] == ("ident", "do")
-                         and out[-2] == ("ident", "language") and out[-1][0] == "ident"))
-            if in_do:
-                out.append(("other", "$"))
-                out.extend(_sql_tokens(inner))
-                out.append(("other", "$"))
-            else:
-                out.append(("other", "<literal>"))
+            out.append(("other", "<literal>"))
             i = n if j < 0 else j + len(tag)
         elif c == '"':
             j, buf = i + 1, []
@@ -523,6 +517,14 @@ def _unqualified_refs(src: str) -> list[str]:
             found.add(text)
     if any(kind == "ident" and text == "execute" for kind, text in toks):
         found.add("<dynamic EXECUTE>")  # single-quoted dynamic SQL could hide a reference
+    # v1r4 (Codex CP0 v1r3 R3): a nested DO block is code in a string of ANY quoting form
+    # ('..', E'..', $t$..$t$), so VB1 gateway / helper bodies may not contain one. A DO
+    # statement is `DO <string>` or `DO LANGUAGE <name> <string>`; `ON CONFLICT DO NOTHING /
+    # DO UPDATE` is not one.
+    for k, (kind, text) in enumerate(toks):
+        if kind == "ident" and text == "do" and k + 1 < len(toks) and (
+                toks[k + 1] == ("other", "<literal>") or toks[k + 1] == ("ident", "language")):
+            found.add("<nested DO>")
     return sorted(found)
 
 
@@ -554,15 +556,27 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
     ("RAISE EXCEPTION $m$VB_NOT_FOUND m05_vb_call_sessions$m$ USING ERRCODE = 'P0002';", []),
     ("x := $a$ m05_vb_items $b$ m05_vb_offers $b$ still data $a$;", []),  # inner tag is data
     ("SELECT 1 FROM t.m05_vb_items WHERE note = $$; m05_vb_offers$$;", []),
-    ("DO $q$BEGIN PERFORM 1 FROM t.m05_vb_items; END$q$;", []),  # qualified nested code
+    # v1r4 (Codex CP0 v1r3 R3): ON CONFLICT DO is not a DO block; a string mentioning DO is data
+    ("INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT DO NOTHING;", []),
+    ("INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2;", []),
+    ("RAISE NOTICE 'DO $$BEGIN PERFORM 1 FROM m05_vb_items; END$$';", []),
     # unsafe: unqualified relations (plain, quoted, mixed case) and helper calls
     ("SELECT 1 FROM m05_vb_items;", ["m05_vb_items"]),
     ('SELECT * FROM "m05_vb_items";', ["m05_vb_items"]),
     ("SELECT * FROM M05_VB_Items;", ["m05_vb_items"]),
     ("PERFORM vb_item_fault('m05_vb_book_record', 1);", ["vb_item_fault"]),
     ('PERFORM "vb_item_fault"(\'g\', 1);', ["vb_item_fault"]),
-    ("DO $q$BEGIN PERFORM 1 FROM m05_vb_items; END$q$;", ["m05_vb_items"]),  # nested code
-    ("DO LANGUAGE plpgsql $$BEGIN PERFORM vb_item_fault('g', 1); END$$;", ["vb_item_fault"]),
+    # v1r4 (Codex CP0 v1r3 R3): a nested DO block is refused in every quoting form, also
+    # when its body is qualified; Codex's single- and E-quoted bypasses are the last five rows
+    ("DO $q$BEGIN PERFORM 1 FROM m05_vb_items; END$q$;", ["<nested DO>"]),
+    ("DO $q$BEGIN PERFORM 1 FROM t.m05_vb_items; END$q$;", ["<nested DO>"]),
+    ("DO LANGUAGE plpgsql $$BEGIN PERFORM vb_item_fault('g', 1); END$$;", ["<nested DO>"]),
+    ("do /* c */ $$BEGIN NULL; END$$;", ["<nested DO>"]),
+    ("DO 'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    ("DO LANGUAGE plpgsql 'BEGIN PERFORM vb_item_fault(''g'', 1); END';", ["<nested DO>"]),
+    ("DO E'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    ("DO 'BEGIN EXECUTE ''SELECT 1 FROM m05_vb_items''; END';", ["<nested DO>"]),
+    ("DO 'BEGIN PERFORM 1 FROM t.m05_vb_items; END';", ["<nested DO>"]),
     ("PERFORM tenant.vb_item_fault($$g$$, 1); SELECT 1 FROM m05_vb_offers;",
      ["m05_vb_offers"]),  # a literal does not swallow the code after it
     ("EXECUTE $x$SELECT 1 FROM m05_vb_items$x$;", ["<dynamic EXECUTE>"]),
@@ -574,9 +588,10 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
      ["vb_response_immutable"]),
 ])
 def test_vb1_t30e_static_check_control(src: str, want: list[str]) -> None:
-    """Live control for the deciding checker (Codex CP0 v1r1 R3): string arguments, comments
-    and qualified (quoted or unquoted) names pass; unqualified relations and helper calls,
-    quoted or not, are reported."""
+    """Live control for the deciding checker (Codex CP0 v1r1 R3, v1r2 R3, v1r3 R3): string
+    arguments in every quoting form, comments and qualified (quoted or unquoted) names pass;
+    unqualified relations and helper calls, quoted or not, dynamic EXECUTE and any nested DO
+    block (whatever its quoting) are reported."""
     assert _unqualified_refs(src) == want, (src, _unqualified_refs(src))
 
 

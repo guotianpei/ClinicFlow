@@ -523,10 +523,12 @@ CALLBACK: Final = "within one business day"  # clinic A's configured callback_te
 #: keyword oracle, which accepted false booking claims / callback promises it did not list and
 #: rejected negated wording. SYNTHETIC DRAFT ONLY: none of this is approved patient-facing
 #: wording; real wording stays an owner decision before any live use.
-#: Semantics the table encodes (A2, I3): only OP_BOOKED claims a booking; a callback promise
-#: (with the clinic's configured callback text interpolated) appears exactly when `callback`
-#: is set, which the contract allows only once the pending item has committed; a branch with no
-#: item (retryable (iv), F-fail (ii) DECLINED / ABANDONED) promises nothing.
+#: Semantics the table encodes (A2, I3), branch by branch (v1r4, Codex CP0 v1r3 note):
+#: only OP_BOOKED claims a booking. PENDING_STAFF (a staff item has committed) always promises
+#: follow-up: with the clinic's configured callback text interpolated when `callback` is set,
+#: or the no-time promise when `callback` is null (no configured time). OP_BOOKED adds the
+#: callback sentence only when `callback` is set. A branch with no item (retryable (iv), F-fail
+#: (ii) DECLINED / ABANDONED) promises nothing, whatever `callback` holds.
 RETRY_TEXT: Final = {
     "OP_CONFLICT": "That time was just taken. I can look for other times.",
     "OP_REJECTED": "I couldn't book that time. I can look for other times.",
