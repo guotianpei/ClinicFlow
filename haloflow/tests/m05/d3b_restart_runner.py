@@ -48,6 +48,13 @@ def main(argv: list[str]) -> int:
         install.runtime_target = z.D3C3_TARGET  # type: ignore[attr-defined]
         install.runtime_registry = z.d3c3_registry  # type: ignore[attr-defined]
         install.runtime_catalog = z.d3c3_catalog  # type: ignore[attr-defined]
+    elif job.get("composition") == "hx1":         # HX1 CP0 (disclosed): a tenant at t219
+        import d3c3_support as z  # noqa: PLC0415
+        import hx1_support as h  # noqa: PLC0415
+
+        install.runtime_target = h.HX1_TARGET  # type: ignore[attr-defined]
+        install.runtime_registry = h.hx1_registry  # type: ignore[attr-defined]
+        install.runtime_catalog = z.d3c3_catalog  # type: ignore[attr-defined]
     payer =b3.FileSimPayer(job["payer"], create=False, transport_ref=job["transport_ref"],
                             guarantees=tuple(job["guarantees"]))
     barrier = Path(job["barrier"]) if job.get("barrier") else None
