@@ -106,23 +106,27 @@ jobs:
       # commands from these markers and fails closed if one is missing,
       # duplicated or does not start with the expected tool (CP2-2a I-9, 2A-C10).
       # gate-reachability: lint
-      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic alembic
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
       # gate-reachability: type
-      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf
       # The FULL set. No -m "not postgres" here: the service above exists for these.
       # gate-reachability: test
-      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic -q -rA
+      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf -q -rA
         id: pytest
-        # The JUnit report and the session record (ci/ci_pytest_session.py: pytest's
-        # own final exit status and collected count) are requested through this
-        # step's environment only, so the gated one-line command above (resolved by
-        # gate-reachability) is unchanged and the later reachability specimen runs
-        # cannot overwrite either file. ci/ holds only the plugin and the manifest.
+        # The JUnit report, the session record (ci/ci_pytest_session.py: pytest's
+        # own final exit status and collected count) and the node record
+        # (ci/ci_pytest_nodes.py, RF: exact collected node ids and per-phase
+        # signatures) are requested through this step's environment only, so the gated
+        # one-line command above (resolved by gate-reachability) is unchanged by them and
+        # the later reachability specimen runs cannot overwrite any file. ci/ holds only
+        # the two plugins and the manifest.
         env:
           PYTHONPATH: ${{ github.workspace }}/haloflow/ci
           CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
+          CI_PYTEST_NODES_FILE: ${{ runner.temp }}/verify-evidence/pytest/nodes.json
           PYTEST_ADDOPTS: >-
             -p ci_pytest_session
+            -p ci_pytest_nodes
             -o junit_family=xunit1
             --junitxml=${{ runner.temp }}/verify-evidence/pytest/junit.xml
       # Diagnostic only: complete node classification saved with the evidence, and
@@ -141,6 +145,16 @@ jobs:
           --pytest-outcome "$PYTEST_OUTCOME"
           --source-sha "$GITHUB_SHA"
           --head-sha "$HEAD_SHA"
+          --nodes "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+          --require-nodes
+      # RF node-record self-check (enforcing): the gate run's node record must be a valid,
+      # complete record of a completed run (comparing it with itself is "equal" only
+      # then). A missing, malformed or incomplete record fails this step.
+      - if: ${{ !cancelled() }}
+        run: >-
+          python3 -I scripts/ci_compare_nodes.py
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
       # UC1 B5 closeout trace controls (Codex 24f9221d R5: measured in CI). They
       # run even when pytest failed, so a red tranche measures them too.
       - if: ${{ !cancelled() }}

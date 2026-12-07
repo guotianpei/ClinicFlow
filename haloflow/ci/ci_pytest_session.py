@@ -13,36 +13,56 @@ tests run or how pytest exits; at session finish it writes one small JSON file:
 4 usage error, 5 no tests collected). scripts/ci_test_report.py uses it to tell
 an ordinary red run from an interrupted or incomplete one, which the GitHub step
 outcome ("failure" for every non-zero exit) cannot.
+
+The record is written atomically (temporary file in the same directory, fsync,
+``os.replace``), so a reader never sees a partial file. On an xdist worker
+(``PYTEST_XDIST_WORKER`` set) nothing is written; only the controlling process writes.
+``ci/`` also holds ci_pytest_nodes.py (the node record, RF); neither shadows anything.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-from collections.abc import Callable
+import tempfile
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import Any
 
 import pytest
 
 ENV = "CI_PYTEST_SESSION_FILE"
+WORKER_ENV = "PYTEST_XDIST_WORKER"
 
-_F = TypeVar("_F", bound=Callable[..., object])
+
 # Run after the other sessionfinish implementations, so their effect on the run
-# is already final when the record is written.
-_trylast = cast(Callable[[_F], _F], pytest.hookimpl(trylast=True))
-
-
-@_trylast
+# is already final when the record is written. (The former cast around hookimpl is
+# redundant with the typed pytest 9 decorator; mypy reported redundant-cast.)
+@pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int | pytest.ExitCode) -> None:
     target = os.environ.get(ENV)
-    if not target:
+    if not target or os.environ.get(WORKER_ENV):
         return
     record = {
         "exitstatus": int(exitstatus),
         "testscollected": int(session.testscollected),
         "testsfailed": int(session.testsfailed),
     }
-    path = Path(target)
+    write_atomic(Path(target), record)
+
+
+def write_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Write JSON to ``path`` so readers never see a partial file."""
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, sort_keys=True) + "\n")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(data, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
