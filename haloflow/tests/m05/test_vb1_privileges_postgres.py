@@ -415,69 +415,14 @@ def test_vb1_t30e_shadow_checker_rejects_failed_control_and_written_markers() ->
 #: ("" escapes, case kept) or Unicode-quoted (U&"..", escapes decoded, case kept). A VB1 name is a
 #: reference when it is an identifier token; it is qualified only when the previous significant
 #: token is "." preceded by an identifier (schema.name or "schema"."name").
-#: v1r5 (Codex CP0 v1r4 R3): the literal grammar follows PostgreSQL's scanner for every string
-#: form: '..', E'..' / e'..' (backslash escapes), B'..', X'..', N'..', U&'..' / u&'..' with an
-#: optional trailing UESCAPE '<c>' (absorbed into the literal), and $tag$..$tag$. The parser-backed
-#: matrix control below (pglast, PostgreSQL 17 grammar) checks the statement forms together.
+#: v1r6 (Codex CP0 v1r5 R3): token boundaries come from PostgreSQL's own scanner (pglast 7.21
+#: `scan`, the PostgreSQL 17 core scanner that PL/pgSQL also uses), not from a maintained
+#: approximation: string continuation, comment terminators, dollar-tag and Unicode grammar are
+#: PostgreSQL's. Every string constant (SCONST, USCONST, BCONST, XCONST) is one opaque literal
+#: token; comments are dropped; identifiers are normalised as PostgreSQL does (unquoted: ASCII
+#: downcase; "..": "" unescaped, case kept; U&"..": escapes decoded with the UESCAPE character).
+#: A body the scanner cannot tokenize is reported as <unscannable> (fail closed).
 _VB1_NAME = r"(?:m05_vb_\w+|vb_item_fault|vb_response_immutable)"
-
-
-def _skip_trivia(src: str, i: int) -> int:
-    """Index of the next significant character at or after i (whitespace and comments)."""
-    n = len(src)
-    while i < n:
-        if src[i].isspace():
-            i += 1
-        elif src.startswith("--", i):
-            j = src.find("\n", i)
-            i = n if j < 0 else j + 1
-        elif src.startswith("/*", i):
-            depth, i = 1, i + 2
-            while i < n and depth:
-                if src.startswith("/*", i):
-                    depth, i = depth + 1, i + 2
-                elif src.startswith("*/", i):
-                    depth, i = depth - 1, i + 2
-                else:
-                    i += 1
-        else:
-            break
-    return i
-
-
-def _quoted(src: str, i: int, quote: str, backslash: bool = False) -> tuple[str, int]:
-    """Body of the quoted run starting at src[i] == quote (doubled quote = one quote; with
-    ``backslash``, a backslash escapes the next character) and the index after it."""
-    n, j, buf = len(src), i + 1, []
-    while j < n:
-        if backslash and src[j] == "\\":
-            buf.append(src[j:j + 2])
-            j += 2
-        elif src.startswith(quote * 2, j):
-            buf.append(quote)
-            j += 2
-        elif src[j] == quote:
-            return "".join(buf), j + 1
-        else:
-            buf.append(src[j])
-            j += 1
-    return "".join(buf), n
-
-
-def _uescape(src: str, i: int) -> tuple[str, int]:
-    """After a U& literal or identifier ending at i: the escape character and the index after
-    an optional `UESCAPE '<c>'` clause (default backslash, i unchanged)."""
-    import re
-
-    j = _skip_trivia(src, i)
-    m = re.match(r"(?i)uescape(?![\w$])", src[j:])
-    if not m:
-        return "\\", i
-    k = _skip_trivia(src, j + m.end())
-    if k < len(src) and src[k] == "'":
-        body, end = _quoted(src, k, "'")
-        return (body or "\\"), end
-    return "\\", i
 
 
 def _unicode_decode(text: str, esc: str) -> str:
@@ -502,58 +447,37 @@ def _unicode_decode(text: str, esc: str) -> str:
 
 
 def _sql_tokens(src: str) -> list[tuple[str, str]]:
-    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; comments are
-    dropped and every string literal (any form above) becomes one ("other", "<literal>")
-    token, never scanned as code."""
-    import re
+    """(kind, text) tokens of a PL/pgSQL body from PostgreSQL's scanner: kind in {ident, dot,
+    other}; comments dropped; every string constant is ("other", "<literal>"), never scanned as
+    code; keywords are identifiers with their normalised text."""
+    from pglast.parser import ParseError, scan
 
+    try:
+        found = scan(src)
+    except ParseError:
+        return [("other", "<unscannable>")]
+    # pglast reports inclusive CHARACTER offsets (not UTF-8 byte offsets)
+    toks = [(t.name, t.kind, src[t.start:t.end + 1]) for t in found
+            if not t.name.endswith("_COMMENT")]
     out: list[tuple[str, str]] = []
-    i, n = 0, len(src)
-    while i < n:
-        j = _skip_trivia(src, i)
-        if j != i:
-            i = j
-            continue
-        c = src[i]
-        word_start = i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_$")
-        if word_start and src[i:i + 3].lower() == "u&'":
-            _, end = _quoted(src, i + 2, "'")
-            _, i = _uescape(src, end)
+    for k, (name, kind, text) in enumerate(toks):
+        if name in ("SCONST", "USCONST", "BCONST", "XCONST"):
             out.append(("other", "<literal>"))
-        elif word_start and src[i:i + 3].lower() == 'u&"':
-            raw, end = _quoted(src, i + 2, '"')
-            esc, i = _uescape(src, end)
-            out.append(("ident", _unicode_decode(raw, esc)))
-        elif word_start and c in "eEbBxXnN" and src.startswith("'", i + 1):
-            _, i = _quoted(src, i + 1, "'", backslash=c in "eE")
-            out.append(("other", "<literal>"))
-        elif c == "'":
-            _, i = _quoted(src, i, "'")
-            out.append(("other", "<literal>"))
-        elif c == "$" and (m := re.match(r"\$([A-Za-z_]\w*)?\$", src[i:])):
-            # v1r3 (Codex CP0 v1r2 R3): a dollar-quoted string is literal DATA (an argument,
-            # a message), skipped like '..'. v1r4 (Codex CP0 v1r3 R3): no string is ever
-            # scanned as code; executable nested contexts are refused instead (a DO block in
-            # any quoting, see _unqualified_refs; dynamic SQL via the EXECUTE rule).
-            # (pg_proc.prosrc already lacks the outer CREATE FUNCTION delimiter.)
-            tag = m.group(0)
-            j = src.find(tag, i + len(tag))
-            out.append(("other", "<literal>"))
-            i = n if j < 0 else j + len(tag)
-        elif c == '"':
-            name, i = _quoted(src, i, '"')
-            out.append(("ident", name))
-        elif c.isalpha() or c == "_":
-            m2 = re.match(r"[^\W\d][\w$]*", src[i:])
-            assert m2 is not None
-            out.append(("ident", m2.group(0).lower()))
-            i += len(m2.group(0))
-        elif c == ".":
+        elif name == "UIDENT":
+            esc = "\\"
+            if k + 2 < len(toks) and toks[k + 1][0] == "UESCAPE" and toks[k + 2][0] == "SCONST":
+                esc = toks[k + 2][2][1:-1].replace("''", "'")
+            out.append(("ident", _unicode_decode(text[3:-1].replace('""', '"'), esc)))
+        elif name == "IDENT" or kind != "NO_KEYWORD":
+            if text.startswith('"'):
+                out.append(("ident", text[1:-1].replace('""', '"')))
+            else:  # PostgreSQL downcase_identifier: ASCII letters only
+                out.append(("ident", "".join(
+                    chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)))
+        elif text == ".":
             out.append(("dot", "."))
-            i += 1
         else:
-            out.append(("other", c))
-            i += 1
+            out.append(("other", text))
     return out
 
 
@@ -570,6 +494,8 @@ def _unqualified_refs(src: str) -> list[str]:
         qualifier = k + 1 < len(toks) and toks[k + 1][0] == "dot"
         if not qualified and not qualifier:
             found.add(text)
+    if ("other", "<unscannable>") in toks:
+        found.add("<unscannable>")
     if any(kind == "ident" and text == "execute" for kind, text in toks):
         found.add("<dynamic EXECUTE>")  # single-quoted dynamic SQL could hide a reference
     # v1r4 (Codex CP0 v1r3 R3): a nested DO block is code in a string of ANY quoting form
@@ -618,6 +544,23 @@ _CATALOG_PROBES = {
         "DO U&'BEGIN PERFORM 1 FROM t.m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
     "m05_vb_probe_plain_do": ("DO 'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
     "m05_vb_probe_u_ident": ('PERFORM 1 FROM U&"m05\\005fvb_items";', ["m05_vb_items"]),
+    # v1r6 (Codex CP0 v1r5 R3): scanner token boundaries
+    "m05_vb_probe_econt_ref": ("PERFORM E'a'\n'\\''; PERFORM 1 FROM m05_vb_items;",
+                               ["m05_vb_items"]),
+    "m05_vb_probe_econt_do": ("PERFORM e'a'\r\n  '\\''; DO 'BEGIN NULL; END';", ["<nested DO>"]),
+    "m05_vb_probe_econt_exec": ("PERFORM E'a'\n'\\''; EXECUTE 'SELECT 1';",
+                                ["<dynamic EXECUTE>"]),
+    "m05_vb_probe_cr_comment_do": ("-- c\rDO 'BEGIN NULL; END';", ["<nested DO>"]),
+    "m05_vb_probe_cr_comment_ref": ("-- c\rPERFORM 1 FROM m05_vb_items;", ["m05_vb_items"]),
+    "m05_vb_probe_cr_comment_exec": ("-- c\rEXECUTE 'SELECT 1';", ["<dynamic EXECUTE>"]),
+    "m05_vb_probe_dollar_e_do": ("DO $é$BEGIN NULL; END$é$;", ["<nested DO>"]),
+    "m05_vb_probe_dollar_zh_do_q": ("DO $中$BEGIN PERFORM 1 FROM t.m05_vb_items; END$中$;",
+                                    ["<nested DO>"]),
+    "m05_vb_probe_safe_boundaries": (
+        "PERFORM t.vb_item_fault($é$ literal m05_vb_items $é$, 1);"
+        " PERFORM t.vb_item_fault($中$ m05_vb_offers $中$, 1);"
+        " PERFORM E'a'\n'\\''; PERFORM 1 FROM t.m05_vb_items;"
+        " -- c m05_vb_items\r PERFORM 1 FROM t.m05_vb_offers;", []),
     "m05_vb_probe_safe": (
         "PERFORM 1 FROM t.m05_vb_items; PERFORM t.vb_item_fault(U&'m05_vb_book_record', 1);"
         " RAISE NOTICE '%', U&'DO m05_vb_items' UESCAPE '!';"
@@ -706,6 +649,21 @@ def test_vb1_t30e_catalog_check_live_control(install: v.VB1Install) -> None:
     ("DO U&'BEGIN NULL; END' UESCAPE '!';", ["<nested DO>"]),
     ("DO U&'BEGIN NULL; END' UESCAPE '!' LANGUAGE plpgsql;", ["<nested DO>"]),
     ("DO 'BEGIN PERFORM 1 FROM m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
+    # v1r6 (Codex CP0 v1r5 R3): scanner token boundaries - continued E strings, CR-only line
+    # comment ends, non-ASCII dollar tags; an unscannable body fails closed
+    ("PERFORM E'a'\n'\\''; PERFORM 1 FROM m05_vb_items;", ["m05_vb_items"]),
+    ("PERFORM e'a'\r\n  '\\''; DO 'BEGIN NULL; END';", ["<nested DO>"]),
+    ("PERFORM E'a'\n'\\''; EXECUTE 'SELECT 1';", ["<dynamic EXECUTE>"]),
+    ("-- comment\rDO 'BEGIN NULL; END';", ["<nested DO>"]),
+    ("-- comment\rPERFORM 1 FROM m05_vb_items;", ["m05_vb_items"]),
+    ("-- comment\rEXECUTE 'SELECT 1';", ["<dynamic EXECUTE>"]),
+    ("DO $é$BEGIN NULL; END$é$;", ["<nested DO>"]),
+    ("DO $中$BEGIN PERFORM 1 FROM t.m05_vb_items; END$中$;", ["<nested DO>"]),
+    ("PERFORM tenant.vb_item_fault($é$ literal m05_vb_items $é$, 1);", []),
+    ("PERFORM tenant.vb_item_fault($中$ m05_vb_items $中$, 1);", []),
+    ("PERFORM E'a'\n'\\''; PERFORM 1 FROM t.m05_vb_items;", []),
+    ("-- comment\rPERFORM 1 FROM t.m05_vb_items;", []),
+    ("x := E'unterminated m05_vb_items", ["<unscannable>"]),
     ("PERFORM tenant.vb_item_fault($$g$$, 1); SELECT 1 FROM m05_vb_offers;",
      ["m05_vb_offers"]),  # a literal does not swallow the code after it
     ("EXECUTE $x$SELECT 1 FROM m05_vb_items$x$;", ["<dynamic EXECUTE>"]),
@@ -855,6 +813,42 @@ def test_vb1_t30e_checker_agrees_with_postgres_parser(stmt_sql: str) -> None:
     verdict = _parser_verdict(stmt_sql)
     assert verdict is not None, stmt_sql
     assert _unqualified_refs(stmt_sql) == verdict, (stmt_sql, verdict, _unqualified_refs(stmt_sql))
+
+
+# v1r6 (Codex CP0 v1r5 R3): lexical-boundary matrix. A prefix that only a full scanner reads
+# correctly (continued E strings over LF / CRLF / indented LF, both prefix cases; line comments
+# ended by CR, LF or CRLF; non-ASCII dollar tags holding a VB1 name as data) followed by an unsafe
+# or safe payload. The checker must equal the parse-tree verdict for every statement.
+_BOUNDARY_PREFIXES = {
+    "E-LF": "SELECT E'a'\n'\\'';", "e-CRLF": "SELECT e'a'\r\n'\\'';",
+    "E-indented-LF": "SELECT E'a'\n    '\\'';", "E-LF-CR-mix": "SELECT E'a'\r\n  \n'b\\'';",
+    "comment-CR": "-- c m05_vb_items\r", "comment-LF": "-- c m05_vb_items\n",
+    "comment-CRLF": "-- c m05_vb_items\r\n",
+    "dollar-é": "SELECT $é$ m05_vb_items $é$;", "dollar-中": "SELECT $中$ m05_vb_offers $中$;",
+    "dollar-é-tagged-inner": "SELECT $é$ $$ m05_vb_items $$ $é$;",
+}
+_BOUNDARY_PAYLOADS = {
+    "unqualified": (" SELECT 1 FROM m05_vb_items;", ["m05_vb_items"]),
+    "do": (" DO 'BEGIN NULL; END';", ["<nested DO>"]),
+    "do-non-ascii-tag": (" DO $é$BEGIN PERFORM 1 FROM t.m05_vb_items; END$é$;", ["<nested DO>"]),
+    "helper": (" SELECT vb_item_fault('g', 1);", ["vb_item_fault"]),
+    "qualified": (" SELECT 1 FROM t.m05_vb_items;", []),
+    "none": ("", []),
+}
+
+
+def test_vb1_t30e_lexical_boundaries_agree_with_postgres_parser() -> None:
+    """Every prefix x payload statement parses, the parse-tree verdict is the payload's expected
+    one (so the prefix really is data or a comment), and the checker equals it."""
+    rows = 0
+    for pname, prefix in _BOUNDARY_PREFIXES.items():
+        for lname, (payload, want) in _BOUNDARY_PAYLOADS.items():
+            stmt = prefix + payload
+            verdict = _parser_verdict(stmt)
+            assert verdict == want, (pname, lname, stmt, verdict)
+            assert _unqualified_refs(stmt) == want, (pname, lname, stmt, _unqualified_refs(stmt))
+            rows += 1
+    assert rows == len(_BOUNDARY_PREFIXES) * len(_BOUNDARY_PAYLOADS) == 60
 
 
 # --- storage fixtures (owner-role DML; privileged setup only) ----------------------------------
