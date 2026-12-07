@@ -190,9 +190,22 @@ def _norm(value: Any) -> Any:
     return json.loads(text)
 
 
+#: v1r2 (Codex CP0 v1r1 R3): helper shadows. A `public.vb_item_fault(text, integer)` that
+#: records its call in `public.vb1_shadow_helper_calls`; it is reachable only by a body that
+#: names the helper unqualified under a path with public before the tenant. (pg_temp functions
+#: are never found by unqualified lookup, so no temp helper shadow is meaningful.)
+#: `vb_response_immutable` is a trigger function bound by OID at CREATE TRIGGER; its body
+#: references are covered by the static checker below, not by a dynamic shadow.
+_HELPER_SHADOW = """CREATE FUNCTION public.vb_item_fault(p_gateway text, p_attempt integer)
+    RETURNS void LANGUAGE sql AS
+    $f$ INSERT INTO public.vb1_shadow_helper_calls VALUES (p_gateway, p_attempt) $f$;
+GRANT EXECUTE ON FUNCTION public.vb_item_fault(text, integer) TO PUBLIC;"""
+
+
 def _public_shadows(inst: Any, create: bool) -> None:
     """Privileged setup (v1r6 correction 5): `public` relations with the tenant names, each
-    with one marker row, readable and writable by PUBLIC (maximally effective shadows)."""
+    with one marker row, readable and writable by PUBLIC (maximally effective shadows), plus
+    the public helper shadow and its call-marker table (v1r2)."""
     with psycopg.connect(inst.ids.admin, autocommit=True) as conn:
         for t in _SHADOWED:
             ident = sql.Identifier(t)
@@ -202,6 +215,14 @@ def _public_shadows(inst: Any, create: bool) -> None:
                 conn.execute(sql.SQL("GRANT ALL ON public.{} TO PUBLIC").format(ident))
             else:
                 conn.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(ident))
+        if create:
+            conn.execute("CREATE TABLE public.vb1_shadow_helper_calls (gateway text,"
+                         " attempt integer)")
+            conn.execute("GRANT ALL ON public.vb1_shadow_helper_calls TO PUBLIC")
+            conn.execute(_HELPER_SHADOW)
+        else:
+            conn.execute("DROP FUNCTION IF EXISTS public.vb_item_fault(text, integer)")
+            conn.execute("DROP TABLE IF EXISTS public.vb1_shadow_helper_calls")
 
 
 def _effects(conn: Any, schema: str) -> dict[str, list[Any]]:
@@ -257,6 +278,8 @@ def _shadow_run(inst: Any, call: sql.Composable, command: dict[str, Any] | None,
             result["public"] = sorted(
                 (t, r[0]) for t in _SHADOWED for r in conn.execute(
                     sql.SQL("SELECT shadow FROM public.{}").format(sql.Identifier(t))))
+            result["helper_calls"] = sorted(conn.execute(
+                "SELECT gateway, attempt FROM public.vb1_shadow_helper_calls").fetchall())
     return result
 
 
@@ -272,6 +295,8 @@ def _assert_shadow_equivalent(shadowed: dict[str, Any], control: dict[str, Any])
         f"temp shadow objects were read or written: {shadowed['temp']}"
     assert shadowed["public"] == sorted((t, "public") for t in _SHADOWED), \
         f"public shadow objects were written: {shadowed['public']}"
+    assert shadowed["helper_calls"] == [], \
+        f"a public helper shadow was called: {shadowed['helper_calls']}"
 
 
 def _gw_call(inst: Any, gateway: str) -> sql.Composable:
@@ -301,6 +326,7 @@ _PROBE_SAFE = """CREATE FUNCTION public.vb1_shadow_probe_{tag}(p jsonb) RETURNS 
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = {path} AS $f$
 DECLARE n integer;
 BEGIN
+    {pre}
     SELECT count(*) INTO n FROM {ref};
     RETURN jsonb_build_object('sessions', n);
 END; $f$;
@@ -310,16 +336,26 @@ GRANT EXECUTE ON FUNCTION public.vb1_shadow_probe_{tag}(jsonb) TO PUBLIC;"""
 def test_vb1_t30e_shadow_harness_catches_an_unsafe_function(install: v.VB1Install) -> None:
     """(c) live control for `_assert_shadow_equivalent` under the real harness: a probe whose
     pinned path puts pg_temp FIRST and names the table unqualified reads the temp shadow and
-    is CAUGHT; its safe twin (tenant schema qualified, pg_temp last) passes."""
+    is CAUGHT; its safe twin (tenant schema qualified, pg_temp last) passes. v1r2 (R3): a probe
+    calling `vb_item_fault` unqualified with public before the tenant reaches the public helper
+    shadow and is CAUGHT; its twin calling the tenant-qualified helper passes."""
     import vb1_world as w
 
     w.build_world(install)
     s = install.schema
+    fault = "PERFORM {q}vb_item_fault('m05_vb_book_record', 1);"
     probes = {
         "safe": _PROBE_SAFE.format(tag="safe", path=f"pg_catalog, {s}, pg_temp",
-                                   ref=f"{s}.m05_vb_call_sessions"),
+                                   ref=f"{s}.m05_vb_call_sessions", pre=""),
         "unsafe": _PROBE_SAFE.format(tag="unsafe", path=f"pg_temp, {s}, pg_catalog",
-                                     ref="m05_vb_call_sessions"),
+                                     ref="m05_vb_call_sessions", pre=""),
+        "safe_helper": _PROBE_SAFE.format(tag="safe_helper", path=f"pg_catalog, {s}, pg_temp",
+                                          ref=f"{s}.m05_vb_call_sessions",
+                                          pre=fault.format(q=f"{s}.")),
+        "unsafe_helper": _PROBE_SAFE.format(tag="unsafe_helper",
+                                            path=f"pg_catalog, public, {s}, pg_temp",
+                                            ref=f"{s}.m05_vb_call_sessions",
+                                            pre=fault.format(q="")),
     }
     with psycopg.connect(install.ids.admin, autocommit=True) as conn:
         for text in probes.values():
@@ -334,6 +370,10 @@ def test_vb1_t30e_shadow_harness_catches_an_unsafe_function(install: v.VB1Instal
                 _shadow_run(install, call("safe"), {}, False))
         unsafe = (_shadow_run(install, call("unsafe"), {}, True),
                   _shadow_run(install, call("unsafe"), {}, False))
+        safe_helper = (_shadow_run(install, call("safe_helper"), {}, True),
+                       _shadow_run(install, call("safe_helper"), {}, False))
+        unsafe_helper = (_shadow_run(install, call("unsafe_helper"), {}, True),
+                         _shadow_run(install, call("unsafe_helper"), {}, False))
     finally:
         _public_shadows(install, False)
         with psycopg.connect(install.ids.admin, autocommit=True) as conn:
@@ -345,12 +385,19 @@ def test_vb1_t30e_shadow_harness_catches_an_unsafe_function(install: v.VB1Instal
     with pytest.raises(AssertionError, match="shadow objects changed the value"):
         _assert_shadow_equivalent(*unsafe)
     assert unsafe[0]["value"] == {"sessions": 1}  # it counted the temp marker row
+    _assert_shadow_equivalent(*safe_helper)
+    assert safe_helper[0]["helper_calls"] == safe_helper[1]["helper_calls"] == []
+    with pytest.raises(AssertionError, match="helper shadow was called"):
+        _assert_shadow_equivalent(*unsafe_helper)
+    assert unsafe_helper[0]["helper_calls"] == [("m05_vb_book_record", 1)]
 
 
 def test_vb1_t30e_shadow_checker_rejects_failed_control_and_written_markers() -> None:
     ok = {"outcome": "success", "value": {"k": 1}, "delta": {"t": []},
           "temp": sorted((t, "temp") for t in _SHADOWED),
-          "public": sorted((t, "public") for t in _SHADOWED)}
+          "public": sorted((t, "public") for t in _SHADOWED), "helper_calls": []}
+    with pytest.raises(AssertionError, match="helper shadow was called"):
+        _assert_shadow_equivalent({**ok, "helper_calls": [("m05_vb_book_record", 1)]}, ok)
     _assert_shadow_equivalent(ok, ok)
     with pytest.raises(AssertionError, match="control did not succeed"):
         _assert_shadow_equivalent(ok, {**ok, "outcome": "error"})
@@ -362,13 +409,114 @@ def test_vb1_t30e_shadow_checker_rejects_failed_control_and_written_markers() ->
 
 # --- T30e static: every VB1 reference in a VB1 body is schema-qualified (F6) ------------------
 
-_REF = r"(?<![\w.\"])(?:m05_vb_\w+|vb_(?:item_fault|response_immutable)\b)"
+#: v1r2 (Codex CP0 v1r1 R3): a lexer, not a raw-text regex. Comments ( -- and /* */, nested),
+#: string literals ('..' with '' escapes, E'..' with backslash escapes, $tag$..$tag$) are
+#: skipped, so a gateway NAME passed as a string argument is not a reference; identifiers are
+#: read unquoted (case-folded) or double-quoted ("" escapes, case kept). A VB1 name is a
+#: reference when it is an identifier token; it is qualified only when the previous significant
+#: token is "." preceded by an identifier (schema.name or "schema"."name").
+_VB1_NAME = r"(?:m05_vb_\w+|vb_item_fault|vb_response_immutable)"
+
+
+def _sql_tokens(src: str) -> list[tuple[str, str]]:
+    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; strings and
+    comments are dropped."""
+    import re
+
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if src.startswith("--", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        elif c in "eE" and src.startswith("'", i + 1) and (i == 0 or not (
+                src[i - 1].isalnum() or src[i - 1] == "_")):
+            i += 2
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src.startswith("''", i):
+                    i += 2
+                elif src[i] == "'":
+                    break
+                else:
+                    i += 1
+            i += 1
+        elif c == "'":
+            i += 1
+            while i < n:
+                if src.startswith("''", i):
+                    i += 2
+                elif src[i] == "'":
+                    break
+                else:
+                    i += 1
+            i += 1
+        elif c == "$" and (m := re.match(r"\$([A-Za-z_]\w*)?\$", src[i:])):
+            # dollar-quoted text inside a body is nested CODE (dynamic SQL / DO blocks): it is
+            # scanned, not skipped, so an unqualified dynamic reference cannot hide in it
+            tag = m.group(0)
+            j = src.find(tag, i + len(tag))
+            inner = src[i + len(tag):(n if j < 0 else j)]
+            out.append(("other", "$"))
+            out.extend(_sql_tokens(inner))
+            out.append(("other", "$"))
+            i = n if j < 0 else j + len(tag)
+        elif c == '"':
+            j, buf = i + 1, []
+            while j < n:
+                if src.startswith('""', j):
+                    buf.append('"')
+                    j += 2
+                elif src[j] == '"':
+                    break
+                else:
+                    buf.append(src[j])
+                    j += 1
+            out.append(("ident", "".join(buf)))
+            i = j + 1
+        elif c.isalpha() or c == "_":
+            m2 = re.match(r"[A-Za-z_][\w$]*", src[i:])
+            assert m2 is not None
+            out.append(("ident", m2.group(0).lower()))
+            i += len(m2.group(0))
+        elif c == ".":
+            out.append(("dot", "."))
+            i += 1
+        elif c.isspace():
+            i += 1
+        else:
+            out.append(("other", c))
+            i += 1
+    return out
 
 
 def _unqualified_refs(src: str) -> list[str]:
     import re
 
-    return sorted(set(re.findall(_REF, src)))
+    toks = _sql_tokens(src)
+    found = set()
+    for k, (kind, text) in enumerate(toks):
+        if kind != "ident" or not re.fullmatch(_VB1_NAME, text):
+            continue
+        qualified = k >= 2 and toks[k - 1][0] == "dot" and toks[k - 2][0] == "ident"
+        # `name.column` uses `name` as a correlation qualifier (a FROM item), not a lookup
+        qualifier = k + 1 < len(toks) and toks[k + 1][0] == "dot"
+        if not qualified and not qualifier:
+            found.add(text)
+    if any(kind == "ident" and text == "execute" for kind, text in toks):
+        found.add("<dynamic EXECUTE>")  # single-quoted dynamic SQL could hide a reference
+    return sorted(found)
 
 
 def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> None:
@@ -381,12 +529,37 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
         assert _unqualified_refs(str(src)) == [], f"{name} has unqualified VB1 references"
 
 
-def test_vb1_t30e_static_check_control() -> None:
-    s = "haloflow_t_x"
-    assert _unqualified_refs(f"SELECT 1 FROM {s}.m05_vb_items WHERE x;"
-                             f" PERFORM {s}.vb_item_fault('g', 1);") == []
-    assert _unqualified_refs("SELECT 1 FROM m05_vb_items;") == ["m05_vb_items"]
-    assert _unqualified_refs("PERFORM vb_item_fault('g', 1);") == ["vb_item_fault"]
+@pytest.mark.parametrize(("src", "want"), [
+    # safe: qualified references, gateway names as string arguments, comments, quoting
+    ("PERFORM tenant.vb_item_fault('m05_vb_book_record', 1);", []),
+    ("SELECT 1 FROM haloflow_t_x.m05_vb_items WHERE x; PERFORM haloflow_t_x.vb_item_fault("
+     "'g', 1);", []),
+    ('SELECT * FROM "haloflow_t_x"."m05_vb_items";', []),
+    ('SELECT * FROM haloflow_t_x . "m05_vb_items";', []),
+    ("-- reads m05_vb_items\nSELECT 1; /* m05_vb_operations /* nested */ vb_item_fault */", []),
+    ("RAISE EXCEPTION 'VB_NOT_FOUND m05_vb_call_sessions' USING ERRCODE = 'P0002';", []),
+    ("x := E'it''s m05_vb_items \\' still m05_vb_offers';", []),
+    ("SELECT r.m05_vb_note FROM haloflow_t_x.m05_vb_items r;", []),  # column via alias: qual.
+    ("SELECT 'x' || m05_vb_items.c FROM haloflow_t_x.m05_vb_items;", []),  # correlation name
+    # unsafe: unqualified relations (plain, quoted, mixed case) and helper calls
+    ("SELECT 1 FROM m05_vb_items;", ["m05_vb_items"]),
+    ('SELECT * FROM "m05_vb_items";', ["m05_vb_items"]),
+    ("SELECT * FROM M05_VB_Items;", ["m05_vb_items"]),
+    ("PERFORM vb_item_fault('m05_vb_book_record', 1);", ["vb_item_fault"]),
+    ('PERFORM "vb_item_fault"(\'g\', 1);', ["vb_item_fault"]),
+    ("DO $q$BEGIN PERFORM 1 FROM m05_vb_items; END$q$;", ["m05_vb_items"]),  # nested code
+    ("EXECUTE format('SELECT 1 FROM %I.m05_vb_items', s);", ["<dynamic EXECUTE>"]),
+    ("UPDATE m05_vb_operations SET s = 'm05_vb_items';", ["m05_vb_operations"]),
+    ("/* c */ INSERT INTO\n  m05_vb_late_observations -- x\n VALUES (1);",
+     ["m05_vb_late_observations"]),
+    ("SELECT 1; -- m05_vb_items\nSELECT * FROM vb_response_immutable();",
+     ["vb_response_immutable"]),
+])
+def test_vb1_t30e_static_check_control(src: str, want: list[str]) -> None:
+    """Live control for the deciding checker (Codex CP0 v1r1 R3): string arguments, comments
+    and qualified (quoted or unquoted) names pass; unqualified relations and helper calls,
+    quoted or not, are reported."""
+    assert _unqualified_refs(src) == want, (src, _unqualified_refs(src))
 
 
 # --- storage fixtures (owner-role DML; privileged setup only) ----------------------------------
