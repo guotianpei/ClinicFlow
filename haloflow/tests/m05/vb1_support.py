@@ -517,6 +517,28 @@ RESPONSE_KEYS: Final = ("v", "kind", "op_id", "client_op_id", "retryable", "sess
 CALLBACK: Final = "within one business day"  # clinic A's configured callback_text (seed)
 
 
+#: v1r2 (Codex CP0 v1r1 R6): the NECESSARY semantic oracle for every response text (A2), applied
+#: on every call (not only where a call site passes `text`). It does not approve wording (real
+#: wording stays an owner decision before live use); it rejects what A2 forbids:
+#: - a non-OP_BOOKED response never claims a booking (unconfirmed / no-booking-claim semantics);
+#: - a callback promise appears in the text exactly when `callback` is set (I3: no promise
+#:   without its committed item).
+BOOKING_CLAIM: Final = (r"\b(booked|confirmed|you're all set|you are all set|is scheduled|"
+                        r"has been scheduled|see you (on|at))\b")
+
+
+def assert_text_semantics(text: str, *, kind: str, callback: str | None) -> None:
+    import re
+
+    if kind != "OP_BOOKED":
+        m = re.search(BOOKING_CLAIM, text, re.IGNORECASE)
+        assert m is None, f"{kind} text claims a booking ({m.group(0) if m else ''!r}): {text!r}"
+    if callback is not None:
+        assert callback in text, f"callback {callback!r} promised but absent from text {text!r}"
+    else:
+        assert CALLBACK not in text, f"text promises a callback with callback null: {text!r}"
+
+
 def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: str,
                        callback: str | None, op_id: str, client_op_id: str,
                        text: str | None = None,
@@ -550,6 +572,7 @@ def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: 
     if text is not None:
         assert data["text"] == text, f"expected text {text!r}, got {data['text']!r}"
     assert isinstance(data["text"], str) and data["text"], "empty text"
+    assert_text_semantics(data["text"], kind=kind, callback=callback)
     if kind == "OP_BOOKED":
         assert confirmation is not None, "OP_BOOKED needs the expected confirmation"
         assert tuple(confirmation) == CONFIRMATION_KEYS

@@ -8,8 +8,13 @@ Matrix:
   SW abandon;
 - F-ok per profile, before and after later events;
 - HTTP: the ORIGINAL book response bytes and sequential + concurrent HTTP replays equal the
-  stored `response_json` bytes (no reserialisation);
-- F-unres X30 (T52b path, R dependent) is in test_vb1_recovery_postgres (CP6).
+  stored `response_json` bytes (no reserialisation): F-ok and (iv) per result, and (v1r2,
+  Codex CP0 v1r1 R6) every other terminal branch - (i), (ii) x 3, (iii) per result and
+  F-unres per profile - each also replayed after handle expiry and after a rule change;
+- F-unres X30 (T52b path, R dependent) is in test_vb1_recovery_postgres (CP6), both profiles,
+  with expiry / rule-change replays, CHANGED_PAYLOAD and a new client_op_id (v1r2).
+- Response text: every `assert_op_response` call applies the semantic oracle (no booking claim
+  outside OP_BOOKED; callback promise present exactly when callback is set; v1r2 R6).
 
 Every replay group is one sequential replay plus two concurrent replays from two workers; the
 `counters` oracle (session row, every op row, items, observations, adapter calls,
@@ -277,3 +282,103 @@ def test_vb1_t66_http_original_and_replays_are_the_stored_bytes(
     assert [x.content for x in r["replays"]] == [stored] * 3
     kind = {"booked": "OP_BOOKED", "conflict": "OP_CONFLICT", "rejected": "OP_REJECTED"}[outcome]
     assert json.loads(r["original"].content)["kind"] == kind
+
+
+# --- v1r2 (Codex CP0 v1r1 R6): HTTP original + replay for every terminal branch ---------------
+
+_HTTP_CASES = [(p, res, br, end) for p, res in RESULTS for br, end in BRANCHES
+               if (br, end) != ("iv", None)] + [(p, "unres", "unres", None)
+                                                 for p in base.PROFILES]
+
+
+async def _http_offer(app: Any, sid: str, slot: str) -> dict[str, Any]:
+    r = await http.apost(app, "availability", http.payload("availability", sid))
+    assert r.status_code == 200, r.text
+    return dict(next(o for o in r.json()["offers"] if o["slot_ref"] == slot))
+
+
+@pytest.mark.parametrize(("profile", "result", "branch", "end"), _HTTP_CASES)
+def test_vb1_t66_http_failure_branches_and_unresolved(
+        install: v.VB1Install, sim: Any, clock: v.FakeClock, profile: str, result: str,
+        branch: str, end: str | None) -> None:
+    """The A4 HTTP rows missing in v1r1: F-fail (i), (ii) done / declined / disconnect, (iii)
+    for each result, and F-unres per profile ((iv) and F-ok are in the row above). The
+    request that terminalizes the op goes over HTTP (H1 / E over HTTP from a second worker
+    while it is held after L); its response content == the stored bytes; one sequential and
+    two concurrent HTTP replays (two workers) == the stored bytes with counters unchanged;
+    then the same replay group after handle expiry and after a rule change (terminal
+    sessions are not transitioned artificially)."""
+    p = v.Pauses()
+    svc = v.service(install, sim, clock, "w1", pause=p)
+    svc2 = v.service(install, sim, clock, "w2")
+
+    async def go() -> dict[str, Any]:
+        app, app2 = http.app_for(svc), http.app_for(svc2)
+        sid, _first_offer = await http.averified_with_offer(app)
+        if branch == "iii":
+            for n in range(2):
+                o2 = await _http_offer(app, sid, "SLOT-NY-0002")
+                sim.arm("validation_error")
+                pre = await http.apost(app, "book", http.payload("book", sid, o2, f"pre-{n}"))
+                assert pre.json()["kind"] == "OP_REJECTED" and pre.json()["retryable"], pre.text
+        o = await _http_offer(app, sid, "SLOT-NY-0001")
+        if branch == "unres":
+            sim.arm("readback_fail")
+        else:
+            _arm(sim, result)
+        req = http.payload("book", sid, o)
+        if branch in ("i", "ii"):
+            p.hold("after_lease_check")
+            task = asyncio.create_task(http.apost(app, "book", req))
+            try:
+                await asyncio.wait_for(p.reached("after_lease_check"), 20)
+                ev = (http.payload("handoff", sid) if branch == "i"
+                      else {"session_id": sid, "kind": str(end)})
+                r_ev = await http.apost(app2, "handoff" if branch == "i" else "end", ev)
+                assert r_ev.status_code == 200, r_ev.text
+                p.release("after_lease_check")
+                original = await asyncio.wait_for(task, 20)
+            finally:
+                await v.settle(task)
+        else:
+            original = await http.apost(app, "book", req)
+
+        async def group() -> list[bytes]:
+            before = v.counters(install, sid, sim)
+            seq = await http.apost(app2, "book", req)
+            conc = await asyncio.gather(http.apost(app, "book", req),
+                                        http.apost(app2, "book", req))
+            assert v.counters(install, sid, sim) == before, "an HTTP replay changed state"
+            return [seq.content, *(x.content for x in conc)]
+
+        groups = await group()
+        clock.advance(hours=3)
+        groups += await group()
+        v.admin(install, "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
+                " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
+                f" WHERE clinic_id = '{v.CLINIC_A}'")
+        groups += await group()
+        return {"sid": sid, "original": original, "groups": groups}
+
+    r = run(go())
+    sid = r["sid"]
+    op = v.op_id_of(install, sid, "op-1")
+    stored = v.stored_response(install, op)
+    assert r["original"].status_code == 200, r["original"].text
+    assert r["original"].content == stored.encode("utf-8")
+    assert r["original"].headers["content-type"].startswith("application/json")
+    assert r["groups"] == [stored.encode("utf-8")] * 9
+    if branch == "unres":
+        v.assert_op_response(stored, kind="OP_UNRESOLVED", retryable=False,
+                             session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
+                             client_op_id="op-1")
+        v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
+        v.assert_items(install, sid, {("write_unconfirmed_readback", "")})
+    else:
+        want = _expected(branch, end)
+        kind = "OP_CONFLICT" if result == "conflict" else "OP_REJECTED"
+        v.assert_op_response(stored, kind=kind, retryable=False,
+                             session_after=want["session_after"], callback=want["callback"],
+                             op_id=op, client_op_id="op-1")
+        v.assert_session(install, sid, status=want["session_after"], failures=want["failures"])
+        v.assert_items(install, sid, want["items"])

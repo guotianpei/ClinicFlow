@@ -705,17 +705,43 @@ def test_vb1_t57_h1_against_finalization_one_item(install: v.VB1Install, sim: An
 # --- T66 F-unres X30 (v1r6 A3; CP6-dependent per Codex correction 3) ---------------------------
 
 
+@pytest.mark.parametrize("profile", PROFILES)
 def test_vb1_t66_f_unres_replay_after_recovery_x30(install: v.VB1Install, sim: Any,
-                                                   clock: v.FakeClock) -> None:
+                                                   clock: v.FakeClock, profile: str) -> None:
     """X30 exactly (Codex CP0 F4): the T52b path. B2's item insert rolls back three times, the
     worker returns its transient TEMPORARILY_UNAVAILABLE (never stored); R resolves the op to
     F-unres; then one sequential and two concurrent replays of the original client_op_id
-    return the stored OP_UNRESOLVED bytes with the counters unchanged."""
+    return the stored OP_UNRESOLVED bytes with the counters unchanged. v1r2 (Codex CP0 v1r1
+    R6): both profiles (generic F-unres included); further replay groups after handle expiry
+    and after a rule change; a changed payload is CHANGED_PAYLOAD and a new client_op_id is
+    SESSION_CLOSED, each with counters unchanged; no artificial transition of the terminal
+    session."""
     pauses = v.Pauses()
     w1 = v.service(install, sim, clock, "w1", pauses)
     w2 = v.service(install, sim, clock, "w2")
 
-    async def go() -> tuple[str, Any, list[str], Any]:
+    async def group(sid: str, o: dict[str, Any]) -> list[str]:
+        before = v.counters(install, sid, sim)
+        seq = await book(w2, sid, o)
+        conc = await asyncio.gather(book(w1, sid, o), book(w2, sid, o))
+        assert v.counters(install, sid, sim) == before, "a replay changed state"
+        return [seq.body, *(r.body for r in conc)]
+
+    async def later(sid: str, o: dict[str, Any]) -> dict[str, Any]:
+        groups = []
+        clock.advance(hours=3)  # handle expiry
+        groups += await group(sid, o)
+        v.admin(install, "UPDATE {schema}.m05_vb_clinic_bindings SET rules ="
+                " jsonb_set(rules, '{open_hours,D-NY}', '[\"16:00\",\"17:00\"]')"
+                f" WHERE clinic_id = '{v.CLINIC_A}'")
+        groups += await group(sid, o)
+        before = v.counters(install, sid, sim)
+        changed = await book(w2, sid, o | {"start_utc": "2027-03-15T15:00:00Z"})
+        new = await book(w2, sid, o, "op-new")
+        assert v.counters(install, sid, sim) == before, "CHANGED_PAYLOAD / new op changed state"
+        return {"groups": groups, "changed": changed, "new": new}
+
+    async def go() -> tuple[str, Any, list[str], dict[str, Any]]:
         sid = await verified(w1)
         o = await offer(w1, sid)
         pauses.hold("after_lease_check")
@@ -732,13 +758,12 @@ def test_vb1_t66_f_unres_replay_after_recovery_x30(install: v.VB1Install, sim: A
         _hook(install, "m05_vb_book_record", 0)
         _expire(clock)
         await v.recovery(install, sim, clock).recover_once()
-        before = v.counters(install, sid, sim)
-        seq = await book(w2, sid, o)
-        conc = await asyncio.gather(book(w1, sid, o), book(w2, sid, o))
-        assert v.counters(install, sid, sim) == before, "a replay changed state"
-        return sid, transient, [seq.body, *(r.body for r in conc)], o
+        replays = await group(sid, o)
+        stored_now = v.stored_response(install, v.op_id_of(install, sid, "op-1"))
+        assert replays == [stored_now] * 3, "replay before the later events"
+        return sid, transient, replays, await later(sid, o)
 
-    sid, transient, replays, _o = run(go())
+    sid, transient, replays, after = run(go())
     op = v.op_id_of(install, sid, "op-1")
     stored = v.stored_response(install, op)
     assert body(transient)["kind"] == "TEMPORARILY_UNAVAILABLE"
@@ -747,4 +772,8 @@ def test_vb1_t66_f_unres_replay_after_recovery_x30(install: v.VB1Install, sim: A
                          session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
                          client_op_id="op-1")
     assert replays == [stored] * 3
+    assert after["groups"] == [stored] * 6, "replay after expiry / rule change"
+    assert body(after["changed"])["kind"] == "CHANGED_PAYLOAD", after["changed"]
+    assert body(after["new"])["kind"] == "SESSION_CLOSED", after["new"]
     v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
+    assert v.stored_response(install, op) == stored

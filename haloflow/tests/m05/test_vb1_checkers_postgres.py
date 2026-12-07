@@ -261,6 +261,46 @@ def test_vb1_ctl_assert_op_response() -> None:
                              **bk, confirmation=conf)
 
 
+#: v1r2 (Codex CP0 v1r1 R6): synthetic non-retryable texts that satisfy the oracle
+_NON_RETRYABLE_OK = {
+    "OP_UNRESOLVED": f"We're still confirming that time; staff will follow up {v.CALLBACK}.",
+    "OP_CONFLICT": f"That time was taken. A staff member will call you back {v.CALLBACK}.",
+    "OP_REJECTED": f"I couldn't book that time. A staff member will call you {v.CALLBACK}.",
+}
+
+
+@pytest.mark.parametrize("kind", list(_NON_RETRYABLE_OK))
+def test_vb1_ctl_non_retryable_text_semantics(kind: str) -> None:
+    """Live control for the R6 text oracle on NON-retryable responses (call sites pass no
+    `text`): Codex's counterexample (OP_UNRESOLVED 'Your appointment is confirmed and
+    booked.') and other booking claims are rejected; a missing callback promise, and a promise
+    with callback null, are rejected; synthetic texts without a claim pass."""
+    after = {"OP_UNRESOLVED": "PENDING_STAFF", "OP_CONFLICT": "PENDING_STAFF",
+             "OP_REJECTED": "PENDING_STAFF"}[kind]
+    good = {"v": "vb1-r1", "kind": kind, "op_id": "o1", "client_op_id": "c1",
+            "retryable": False, "session_after": after, "callback": v.CALLBACK,
+            "text": _NON_RETRYABLE_OK[kind]}
+    ok = {"kind": kind, "retryable": False, "session_after": after, "callback": v.CALLBACK,
+          "op_id": "o1", "client_op_id": "c1"}
+    v.assert_op_response(_enc(good), **ok)  # type: ignore[arg-type]
+    claims = ("Your appointment is confirmed and booked.", f"You're all set {v.CALLBACK}.",
+              f"You are booked; we'll call {v.CALLBACK}.", f"It is scheduled. {v.CALLBACK}",
+              f"Confirmed for Monday, staff will call {v.CALLBACK}.")
+    for claim in claims:
+        with pytest.raises(AssertionError, match="claims a booking"):
+            v.assert_op_response(_enc({**good, "text": claim}), **ok)  # type: ignore[arg-type]
+    with pytest.raises(AssertionError, match="promised but absent"):
+        v.assert_op_response(_enc({**good, "text": "Staff will follow up."}),
+                             **ok)  # type: ignore[arg-type]
+    closing = {**good, "session_after": "DECLINED", "callback": None,
+               "text": f"Okay, goodbye. We'll call {v.CALLBACK}."}
+    with pytest.raises(AssertionError, match="promises a callback with callback null"):
+        v.assert_op_response(_enc(closing), **{**ok, "session_after": "DECLINED",
+                                               "callback": None})  # type: ignore[arg-type]
+    unconfirmed = {**good, "text": f"Booking unconfirmed; staff will check {v.CALLBACK}."}
+    v.assert_op_response(_enc(unconfirmed), **ok)  # type: ignore[arg-type]  # 'unconfirmed'
+
+
 def test_vb1_ctl_counters_detect_every_change(install: v.VB1Install) -> None:
     """(c) `counters` changes when any one of its parts changes (replay interval oracle)."""
     sim = v.simulator("athena-sim")
