@@ -409,26 +409,26 @@ def test_vb1_t30e_shadow_checker_rejects_failed_control_and_written_markers() ->
 
 # --- T30e static: every VB1 reference in a VB1 body is schema-qualified (F6) ------------------
 
-#: v1r2 (Codex CP0 v1r1 R3): a lexer, not a raw-text regex. Comments ( -- and /* */, nested),
-#: string literals ('..' with '' escapes, E'..' with backslash escapes, $tag$..$tag$) are
-#: skipped, so a gateway NAME passed as a string argument is not a reference; identifiers are
-#: read unquoted (case-folded) or double-quoted ("" escapes, case kept). A VB1 name is a
+#: v1r2 (Codex CP0 v1r1 R3): a lexer, not a raw-text regex. Comments ( -- and /* */, nested)
+#: are skipped and every string literal is one opaque token, so a gateway NAME passed as a
+#: string argument is not a reference; identifiers are read unquoted (case-folded), double-quoted
+#: ("" escapes, case kept) or Unicode-quoted (U&"..", escapes decoded, case kept). A VB1 name is a
 #: reference when it is an identifier token; it is qualified only when the previous significant
 #: token is "." preceded by an identifier (schema.name or "schema"."name").
+#: v1r5 (Codex CP0 v1r4 R3): the literal grammar follows PostgreSQL's scanner for every string
+#: form: '..', E'..' / e'..' (backslash escapes), B'..', X'..', N'..', U&'..' / u&'..' with an
+#: optional trailing UESCAPE '<c>' (absorbed into the literal), and $tag$..$tag$. The parser-backed
+#: matrix control below (pglast, PostgreSQL 17 grammar) checks the statement forms together.
 _VB1_NAME = r"(?:m05_vb_\w+|vb_item_fault|vb_response_immutable)"
 
 
-def _sql_tokens(src: str) -> list[tuple[str, str]]:
-    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; comments are
-    dropped and every string literal ('..', E'..', $t$..$t$) becomes one ("other",
-    "<literal>") token, never scanned as code."""
-    import re
-
-    out: list[tuple[str, str]] = []
-    i, n = 0, len(src)
+def _skip_trivia(src: str, i: int) -> int:
+    """Index of the next significant character at or after i (whitespace and comments)."""
+    n = len(src)
     while i < n:
-        c = src[i]
-        if src.startswith("--", i):
+        if src[i].isspace():
+            i += 1
+        elif src.startswith("--", i):
             j = src.find("\n", i)
             i = n if j < 0 else j + 1
         elif src.startswith("/*", i):
@@ -440,61 +440,116 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
                     depth, i = depth - 1, i + 2
                 else:
                     i += 1
-        elif c in "eE" and src.startswith("'", i + 1) and (i == 0 or not (
-                src[i - 1].isalnum() or src[i - 1] == "_")):
-            i += 2
-            while i < n:
-                if src[i] == "\\" or src.startswith("''", i):
-                    i += 2
-                elif src[i] == "'":
-                    break
-                else:
-                    i += 1
-            i += 1
+        else:
+            break
+    return i
+
+
+def _quoted(src: str, i: int, quote: str, backslash: bool = False) -> tuple[str, int]:
+    """Body of the quoted run starting at src[i] == quote (doubled quote = one quote; with
+    ``backslash``, a backslash escapes the next character) and the index after it."""
+    n, j, buf = len(src), i + 1, []
+    while j < n:
+        if backslash and src[j] == "\\":
+            buf.append(src[j:j + 2])
+            j += 2
+        elif src.startswith(quote * 2, j):
+            buf.append(quote)
+            j += 2
+        elif src[j] == quote:
+            return "".join(buf), j + 1
+        else:
+            buf.append(src[j])
+            j += 1
+    return "".join(buf), n
+
+
+def _uescape(src: str, i: int) -> tuple[str, int]:
+    """After a U& literal or identifier ending at i: the escape character and the index after
+    an optional `UESCAPE '<c>'` clause (default backslash, i unchanged)."""
+    import re
+
+    j = _skip_trivia(src, i)
+    m = re.match(r"(?i)uescape(?![\w$])", src[j:])
+    if not m:
+        return "\\", i
+    k = _skip_trivia(src, j + m.end())
+    if k < len(src) and src[k] == "'":
+        body, end = _quoted(src, k, "'")
+        return (body or "\\"), end
+    return "\\", i
+
+
+def _unicode_decode(text: str, esc: str) -> str:
+    """PostgreSQL U& escapes: <esc><esc>, <esc>XXXX, <esc>+XXXXXX."""
+    import re
+
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == esc:
+            if text.startswith(esc, i + 1):
+                out.append(esc)
+                i += 2
+                continue
+            m = re.match(r"\+([0-9A-Fa-f]{6})|([0-9A-Fa-f]{4})", text[i + 1:])
+            if m:
+                out.append(chr(int(m.group(1) or m.group(2), 16)))
+                i += 1 + m.end()
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _sql_tokens(src: str) -> list[tuple[str, str]]:
+    """(kind, text) tokens of a PL/pgSQL body: kind in {ident, dot, other}; comments are
+    dropped and every string literal (any form above) becomes one ("other", "<literal>")
+    token, never scanned as code."""
+    import re
+
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(src)
+    while i < n:
+        j = _skip_trivia(src, i)
+        if j != i:
+            i = j
+            continue
+        c = src[i]
+        word_start = i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_$")
+        if word_start and src[i:i + 3].lower() == "u&'":
+            _, end = _quoted(src, i + 2, "'")
+            _, i = _uescape(src, end)
+            out.append(("other", "<literal>"))
+        elif word_start and src[i:i + 3].lower() == 'u&"':
+            raw, end = _quoted(src, i + 2, '"')
+            esc, i = _uescape(src, end)
+            out.append(("ident", _unicode_decode(raw, esc)))
+        elif word_start and c in "eEbBxXnN" and src.startswith("'", i + 1):
+            _, i = _quoted(src, i + 1, "'", backslash=c in "eE")
             out.append(("other", "<literal>"))
         elif c == "'":
-            i += 1
-            while i < n:
-                if src.startswith("''", i):
-                    i += 2
-                elif src[i] == "'":
-                    break
-                else:
-                    i += 1
-            i += 1
+            _, i = _quoted(src, i, "'")
             out.append(("other", "<literal>"))
         elif c == "$" and (m := re.match(r"\$([A-Za-z_]\w*)?\$", src[i:])):
             # v1r3 (Codex CP0 v1r2 R3): a dollar-quoted string is literal DATA (an argument,
-            # a message), skipped like '..' and E'..'. v1r4 (Codex CP0 v1r3 R3): no string is
-            # ever scanned as code; executable nested contexts are refused instead (a DO block
-            # in any quoting, see _unqualified_refs; dynamic SQL via the EXECUTE rule).
+            # a message), skipped like '..'. v1r4 (Codex CP0 v1r3 R3): no string is ever
+            # scanned as code; executable nested contexts are refused instead (a DO block in
+            # any quoting, see _unqualified_refs; dynamic SQL via the EXECUTE rule).
             # (pg_proc.prosrc already lacks the outer CREATE FUNCTION delimiter.)
             tag = m.group(0)
             j = src.find(tag, i + len(tag))
             out.append(("other", "<literal>"))
             i = n if j < 0 else j + len(tag)
         elif c == '"':
-            j, buf = i + 1, []
-            while j < n:
-                if src.startswith('""', j):
-                    buf.append('"')
-                    j += 2
-                elif src[j] == '"':
-                    break
-                else:
-                    buf.append(src[j])
-                    j += 1
-            out.append(("ident", "".join(buf)))
-            i = j + 1
+            name, i = _quoted(src, i, '"')
+            out.append(("ident", name))
         elif c.isalpha() or c == "_":
-            m2 = re.match(r"[A-Za-z_][\w$]*", src[i:])
+            m2 = re.match(r"[^\W\d][\w$]*", src[i:])
             assert m2 is not None
             out.append(("ident", m2.group(0).lower()))
             i += len(m2.group(0))
         elif c == ".":
             out.append(("dot", "."))
-            i += 1
-        elif c.isspace():
             i += 1
         else:
             out.append(("other", c))
@@ -528,14 +583,71 @@ def _unqualified_refs(src: str) -> list[str]:
     return sorted(found)
 
 
+_CATALOG_SQL = ("SELECT p.proname, p.prosrc FROM pg_proc p JOIN pg_namespace n"
+                " ON n.oid = p.pronamespace WHERE n.nspname = %s"
+                " AND (p.proname LIKE 'm05\\_vb\\_%%' OR p.proname LIKE 'vb\\_%%')"
+                " ORDER BY p.proname")
+
+
+def _catalog_findings(install: v.VB1Install, schema: str) -> dict[str, list[str]]:
+    """The deciding catalog check: every VB1-named function body (pg_proc.prosrc) in
+    ``schema`` with its checker findings (empty = passes)."""
+    return {str(name): _unqualified_refs(str(src))
+            for name, src in v.q(install, _CATALOG_SQL, (schema,))}
+
+
 def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> None:
-    rows = v.q(install, "SELECT p.proname, p.prosrc FROM pg_proc p JOIN pg_namespace n"
-               " ON n.oid = p.pronamespace WHERE n.nspname = %s"
-               " AND (p.proname LIKE 'm05\\_vb\\_%%' OR p.proname LIKE 'vb\\_%%')",
-               (install.schema,))
-    assert len(rows) == len(GATEWAYS) + len(HELPERS)
-    for name, src in rows:
-        assert _unqualified_refs(str(src)) == [], f"{name} has unqualified VB1 references"
+    found = _catalog_findings(install, install.schema)
+    assert len(found) == len(GATEWAYS) + len(HELPERS)
+    for name, refs in found.items():
+        assert refs == [], f"{name} has unqualified VB1 references: {refs}"
+
+
+_CATALOG_PROBES = {
+    # v1r5 (Codex CP0 v1r4 R3): real plpgsql bodies created in PostgreSQL and read back through
+    # the same catalog path; name -> (body statements, expected findings)
+    "m05_vb_probe_u_do": ("DO U&'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    "m05_vb_probe_u_do_exec": ("DO U&'BEGIN EXECUTE ''SELECT 1 FROM m05_vb_items''; END';",
+                               ["<nested DO>"]),
+    "m05_vb_probe_u_do_lang_after": (
+        "DO U&'BEGIN PERFORM 1 FROM m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
+    "m05_vb_probe_lower_u_do_comment": (
+        "DO /* a /* b */ c */ u&'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    "m05_vb_probe_u_do_uescape": ("DO U&'BEGIN NULL; END' UESCAPE '!';", ["<nested DO>"]),
+    "m05_vb_probe_u_do_qualified": (
+        "DO U&'BEGIN PERFORM 1 FROM t.m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
+    "m05_vb_probe_plain_do": ("DO 'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    "m05_vb_probe_u_ident": ('PERFORM 1 FROM U&"m05\\005fvb_items";', ["m05_vb_items"]),
+    "m05_vb_probe_safe": (
+        "PERFORM 1 FROM t.m05_vb_items; PERFORM t.vb_item_fault(U&'m05_vb_book_record', 1);"
+        " RAISE NOTICE '%', U&'DO m05_vb_items' UESCAPE '!';"
+        " RAISE NOTICE '%', $m$DO 'x' m05_vb_offers$m$;"
+        " INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT DO NOTHING;"
+        ' PERFORM 1 FROM t.U&"m05\\005fvb_items";', []),
+}
+
+
+def test_vb1_t30e_catalog_check_live_control(install: v.VB1Install) -> None:
+    """Live control through the real catalog checker (Codex CP0 v1r4 R3): plpgsql functions
+    whose bodies hold a nested DO in Unicode quoting (LANGUAGE after the body, UESCAPE, lower
+    u&, qualified body), a plain DO, and an unqualified Unicode identifier are created in a
+    scratch schema; `_catalog_findings` reads pg_proc.prosrc and reports each; the safe body
+    (Unicode/dollar literal data, ON CONFLICT DO, qualified Unicode identifier) passes."""
+    scratch = f"{install.schema}_t30e_probe"
+    with psycopg.connect(install.ids.admin, autocommit=True) as conn:
+        conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(scratch)))
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(scratch)))
+        try:
+            for name, (body, _) in _CATALOG_PROBES.items():
+                conn.execute(sql.SQL(
+                    "CREATE FUNCTION {}.{}() RETURNS void LANGUAGE plpgsql AS {}").format(
+                        sql.Identifier(scratch), sql.Identifier(name),
+                        sql.Literal(f"BEGIN {body} END")))
+            found = _catalog_findings(install, scratch)
+        finally:
+            conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                sql.Identifier(scratch)))
+    assert found == {name: want for name, (_, want) in _CATALOG_PROBES.items()}, found
 
 
 @pytest.mark.parametrize(("src", "want"), [
@@ -560,6 +672,15 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
     ("INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT DO NOTHING;", []),
     ("INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2;", []),
     ("RAISE NOTICE 'DO $$BEGIN PERFORM 1 FROM m05_vb_items; END$$';", []),
+    # v1r5 (Codex CP0 v1r4 R3): Unicode literals are data; Unicode identifiers are decoded
+    ("PERFORM tenant.vb_item_fault(U&'m05_vb_book_record', 1);", []),
+    ("RAISE NOTICE '%', U&'DO m05_vb_items';", []),
+    ("RAISE NOTICE '%', u&'DO !0041 m05_vb_items' UESCAPE '!';", []),
+    ('SELECT 1 FROM t.U&"m05\\005fvb_items";', []),
+    ('SELECT 1 FROM U&"m05\\005fvb_items";', ["m05_vb_items"]),
+    ('SELECT 1 FROM u&"m05!005fvb!+00005Fitems" UESCAPE \'!\';', ["m05_vb_items"]),
+    ('PERFORM U&"vb\\005Fitem\\005Ffault"(\'g\', 1);', ["vb_item_fault"]),
+    ("x := B'0101' || X'ab' || N'm05_vb_items';", []),
     # unsafe: unqualified relations (plain, quoted, mixed case) and helper calls
     ("SELECT 1 FROM m05_vb_items;", ["m05_vb_items"]),
     ('SELECT * FROM "m05_vb_items";', ["m05_vb_items"]),
@@ -577,6 +698,14 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
     ("DO E'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
     ("DO 'BEGIN EXECUTE ''SELECT 1 FROM m05_vb_items''; END';", ["<nested DO>"]),
     ("DO 'BEGIN PERFORM 1 FROM t.m05_vb_items; END';", ["<nested DO>"]),
+    # v1r5 (Codex CP0 v1r4 R3): Unicode-quoted bodies, LANGUAGE after the body, UESCAPE
+    ("DO U&'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    ("DO U&'BEGIN EXECUTE ''SELECT 1 FROM m05_vb_items''; END';", ["<nested DO>"]),
+    ("DO U&'BEGIN PERFORM 1 FROM m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
+    ("DO /* a /* b */ c */ u&'BEGIN PERFORM 1 FROM m05_vb_items; END';", ["<nested DO>"]),
+    ("DO U&'BEGIN NULL; END' UESCAPE '!';", ["<nested DO>"]),
+    ("DO U&'BEGIN NULL; END' UESCAPE '!' LANGUAGE plpgsql;", ["<nested DO>"]),
+    ("DO 'BEGIN PERFORM 1 FROM m05_vb_items; END' LANGUAGE plpgsql;", ["<nested DO>"]),
     ("PERFORM tenant.vb_item_fault($$g$$, 1); SELECT 1 FROM m05_vb_offers;",
      ["m05_vb_offers"]),  # a literal does not swallow the code after it
     ("EXECUTE $x$SELECT 1 FROM m05_vb_items$x$;", ["<dynamic EXECUTE>"]),
@@ -593,6 +722,139 @@ def test_vb1_t30e_static_check_control(src: str, want: list[str]) -> None:
     unqualified relations and helper calls, quoted or not, dynamic EXECUTE and any nested DO
     block (whatever its quoting) are reported."""
     assert _unqualified_refs(src) == want, (src, _unqualified_refs(src))
+
+
+# --- v1r5 (Codex CP0 v1r4 R3): the statement grammar checked together, against PostgreSQL's own
+# parser (pglast 7.21, PostgreSQL 17; a pinned runtime dependency). For every generated statement
+# the parser accepts, the checker's verdict must equal the parser-derived one: <nested DO> for a
+# DoStmt, the name for an unqualified VB1 RangeVar or single-name VB1 function call, and nothing
+# else. Forms the parser rejects (B/X/N bodies) are counted, so the matrix cannot silently shrink.
+
+_PAYLOADS = {
+    "unqualified": "BEGIN PERFORM 1 FROM m05_vb_items; END",
+    "execute": "BEGIN EXECUTE 'SELECT 1 FROM m05_vb_items'; END",
+    "qualified": "BEGIN PERFORM 1 FROM t.m05_vb_items; END",
+}
+
+
+def _quote_forms(text: str) -> dict[str, str]:
+    sq = text.replace("'", "''")
+    esc = text.replace("\\", "\\\\").replace("'", "''")
+    return {
+        "plain": f"'{sq}'", "E": f"E'{esc}'", "e": f"e'{esc}'", "dollar": f"$${text}$$",
+        "tagged": f"$q${text}$q$", "U&": f"U&'{esc}'", "u&": f"u&'{esc}'",
+        "U&-uescape": f"U&'{sq}' UESCAPE '!'", "U&-uescape-newline": f"U&'{sq}'\n  UESCAPE '!'",
+        "U&-uescape-comment": f"U&'{sq}' /* c */ UESCAPE '!'",
+        "N": f"N'{sq}'", "B": f"B'{sq}'", "X": f"X'{sq}'",
+    }
+
+
+#: PostgreSQL rejects these after DO: N/B/X are not a Sconst, and PostgreSQL 17 does not accept
+#: a comment between a U& literal and its UESCAPE clause.
+_INVALID_BODY_FORMS = {"N", "B", "X", "U&-uescape-comment"}
+
+
+def _parser_verdict(sql: str) -> list[str] | None:
+    """Expected findings derived from PostgreSQL's parse tree; None when it does not parse."""
+    import json
+    import re
+
+    from pglast.parser import ParseError, parse_sql_json
+
+    try:
+        tree = json.loads(parse_sql_json(sql))
+    except ParseError:
+        return None
+    found: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "DoStmt":
+                    found.add("<nested DO>")
+                elif key == "RangeVar" and "schemaname" not in value and re.fullmatch(
+                        _VB1_NAME, value["relname"]):
+                    found.add(value["relname"])
+                elif key == "FuncCall" and len(value["funcname"]) == 1:
+                    name = value["funcname"][0]["String"]["sval"]
+                    if re.fullmatch(_VB1_NAME, name):
+                        found.add(name)
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(tree)
+    return sorted(found)
+
+
+def _do_matrix() -> list[tuple[str, str]]:
+    rows = []
+    for pname, payload in _PAYLOADS.items():
+        for qname, body in _quote_forms(payload).items():
+            for lname, (before, after) in {"none": ("", ""), "before": ("LANGUAGE plpgsql ", ""),
+                                           "after": ("", " LANGUAGE plpgsql")}.items():
+                for sname, sep in {"space": " ", "comment": " /* a /* b */ c */ ",
+                                   "line": "\n-- c\n"}.items():
+                    for kw in ("DO", "do"):
+                        rows.append((f"{pname}/{qname}/{lname}/{sname}/{kw}",
+                                     f"{kw}{sep}{before}{body}{after};"))
+    return rows
+
+
+def test_vb1_t30e_do_grammar_matrix_agrees_with_postgres_parser() -> None:
+    """Every DO form PostgreSQL accepts (9 accepted body quotings incl. U&/u& and UESCAPE, LANGUAGE
+    absent/before/after, whitespace/nested comment/line comment, both keyword cases, three
+    payloads) is refused as <nested DO>, also with a qualified body; the parser decodes the body
+    to the payload (the matrix builds what it claims)."""
+    import json
+
+    from pglast.parser import parse_sql_json
+
+    rows = _do_matrix()
+    valid = rejected = 0
+    for label, stmt_sql in rows:
+        verdict = _parser_verdict(stmt_sql)
+        qname = label.split("/")[1]
+        if verdict is None:
+            assert qname in _INVALID_BODY_FORMS, (label, stmt_sql)
+            rejected += 1
+            continue
+        assert qname not in _INVALID_BODY_FORMS, (label, stmt_sql)
+        stmt = json.loads(parse_sql_json(stmt_sql))["stmts"][0]["stmt"]["DoStmt"]
+        body = next(a["DefElem"]["arg"]["String"]["sval"] for a in stmt["args"]
+                    if a["DefElem"]["defname"] == "as")
+        assert body == _PAYLOADS[label.split("/")[0]], (label, body)
+        assert verdict == ["<nested DO>"], (label, verdict)
+        assert _unqualified_refs(stmt_sql) == ["<nested DO>"], (label, stmt_sql)
+        valid += 1
+    assert valid == 3 * 9 * 3 * 3 * 2 and rejected == 3 * 4 * 3 * 3 * 2, (valid, rejected)
+
+
+_PARSER_POSITIVES = [
+    # literal data in every quoting form (helper argument), ON CONFLICT DO, Unicode identifiers
+    *[f"SELECT tenant.vb_item_fault({lit}, 1);" for name, lit in
+      _quote_forms("m05_vb_book_record").items() if name not in ("B", "X", "U&-uescape-comment")],
+    "INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT DO NOTHING;",
+    "INSERT INTO t.m05_vb_items (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2;",
+    'SELECT 1 FROM t.U&"m05\\005fvb_items";',
+    'SELECT 1 FROM U&"m05\\005fvb_items";',
+    'SELECT 1 FROM u&"m05!005fvb!+00005Fitems" UESCAPE \'!\';',
+    "SELECT 1 FROM U&\"m05\\005fvb_items\"\n UESCAPE '\\';",
+    'SELECT U&"vb\\005Fitem\\005Ffault"(\'g\', 1);',
+    "SELECT 1 FROM m05_vb_items;",
+    'SELECT * FROM "m05_vb_items";',
+    "SELECT 'DO $$x$$', U&'DO m05_vb_items', $$DO 'y'$$;",
+]
+
+
+@pytest.mark.parametrize("stmt_sql", _PARSER_POSITIVES)
+def test_vb1_t30e_checker_agrees_with_postgres_parser(stmt_sql: str) -> None:
+    """Literal data, ON CONFLICT DO and (Unicode) identifiers: the checker equals the verdict
+    derived from PostgreSQL's parse tree (decoded names, qualification)."""
+    verdict = _parser_verdict(stmt_sql)
+    assert verdict is not None, stmt_sql
+    assert _unqualified_refs(stmt_sql) == verdict, (stmt_sql, verdict, _unqualified_refs(stmt_sql))
 
 
 # --- storage fixtures (owner-role DML; privileged setup only) ----------------------------------
