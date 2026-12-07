@@ -291,6 +291,15 @@ def assert_not_found(out: dict[str, Any]) -> None:
         f"expected scope refusal P0002 VB_NOT_FOUND, got {got}"
 
 
+def assert_stale_lease(out: dict[str, Any]) -> None:
+    """The specified stale-lease refusal (vb_commands): P0003 / VB_STALE_LEASE."""
+    from haloflow.m05.vb_commands import STALE_LEASE_MESSAGE, STALE_LEASE_SQLSTATE
+
+    got = (out.get("outcome"), out.get("sqlstate"), out.get("message"))
+    assert got == ("error", STALE_LEASE_SQLSTATE, STALE_LEASE_MESSAGE), \
+        f"expected stale-lease refusal P0003 VB_STALE_LEASE, got {got}"
+
+
 def assert_success(out: dict[str, Any]) -> dict[str, Any]:
     assert out.get("outcome") == "success", f"expected own-clinic success, got {out}"
     value = out["value"]
@@ -299,4 +308,5 @@ def assert_success(out: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = ["FIXTURES", "NOW", "TARGETED", "WORKER", "World", "assert_not_found",
-           "assert_success", "build_world", "canonical", "command", "iso", "snapshot"]
+           "assert_stale_lease", "assert_success", "build_world", "canonical", "command", "iso",
+           "snapshot"]

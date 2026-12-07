@@ -62,20 +62,86 @@ def test_vb1_t27_gateway_refuses_foreign_ids_and_changes_nothing(
     assert after[me] == before[me], f"{gateway} changed a row of {me} on a refused call"
 
 
+#: v1r2 (Codex CP0 v1r1 R5): LR one-field mutations of a VALID own command. Each pairs the own
+#: clinic and otherwise valid ids with exactly one wrong relationship field.
+_LR_MUTATIONS = {
+    "own_clinic_other_session": lambda wd, me: {"session_id": wd.clinics[me].sessions["ver"]},
+    "foreign_session_own_op": lambda wd, me: {
+        "session_id": wd.clinics[wd.other(me)].sessions["term"]},
+    "non_origin_worker": lambda wd, me: {"worker_id": "w2"},
+}
+
+
+@pytest.mark.parametrize(("me", "them"), DIRECTIONS, ids=["A_to_B", "B_to_A"])
+@pytest.mark.parametrize("mutation", list(_LR_MUTATIONS))
+def test_vb1_t27_lr_relationship_and_origin_worker(install: v.VB1Install, world: w.World,
+                                                   mutation: str, me: str, them: str) -> None:
+    """LR scopes by the op's session and origin worker, not only by op.clinic: one-field
+    mutations (same-clinic other session; foreign session with the own op; non-origin worker)
+    are each refused P0002 VB_NOT_FOUND and change no operation, session, observation or item
+    of either clinic; the unmutated own command succeeds (rolled back first)."""
+    own = w.command(world, "m05_vb_late_receive", me)
+    w.assert_success(v.gw(install, "late_receive", own, rollback=True))
+    before = {c: w.snapshot(install, c) for c in (me, them)}
+    bad = {**own, **_LR_MUTATIONS[mutation](world, me)}
+    changed = [k for k in own if own[k] != bad[k]]
+    assert len(changed) == 1, (mutation, changed)
+    w.assert_not_found(v.gw(install, "late_receive", bad))
+    assert {c: w.snapshot(install, c) for c in (me, them)} == before, f"{mutation} changed rows"
+    w.assert_success(v.gw(install, "late_receive", own))  # still valid after the refusal
+
+
 @pytest.mark.parametrize(("gateway", "key"), [("m05_vb_recover_claim", "op_id"),
                                               ("m05_vb_sweep_abandon", "session_id"),
-                                              ("m05_vb_sweep_handoff", "session_id")])
+                                              ("m05_vb_sweep_handoff", "session_id"),
+                                              ("m05_vb_late_claim", "obs_id")])
 def test_vb1_t27_null_target_selects_only_own_clinic(install: v.VB1Install, world: w.World,
                                                      gateway: str, key: str) -> None:
-    """A null target picks the next candidate in clinic_id only: clinic A's call never
-    touches clinic B's equally eligible candidate."""
+    """A null target picks the next candidate in clinic_id only: clinic A's calls claim clinic
+    A's candidate(s) (A's rows change), then drain; clinic B's equally eligible candidate is
+    neither returned (its ids never appear in a result) nor changed. v1r2 adds LP-claim (R5):
+    each clinic's free PENDING observation on a terminal op is eligible."""
+    import json
+
     name = gateway.removeprefix("m05_vb_")
-    before_b = w.snapshot(install, v.CLINIC_B)
+    b = world.clinics[v.CLINIC_B]
+    b_ids = {*b.sessions.values(), *b.ops.values(), *b.offers.values(), b.obs_free,
+             b.obs_leased, b.item}
+    before_a, before_b = w.snapshot(install, v.CLINIC_A), w.snapshot(install, v.CLINIC_B)
     for _ in range(3):  # drain every clinic A candidate
-        w.assert_success(v.gw(install, name, {**w.command(world, gateway, v.CLINIC_A),
-                                              key: None}))
+        value = w.assert_success(v.gw(install, name, {**w.command(world, gateway, v.CLINIC_A),
+                                                      key: None}))
+        leaked = sorted(i for i in b_ids if i in json.dumps(value))
+        assert not leaked, f"{gateway} returned clinic B ids {leaked}"
+    assert w.snapshot(install, v.CLINIC_A) != before_a, f"{gateway} claimed no own candidate"
     assert w.snapshot(install, v.CLINIC_B) == before_b, f"{gateway} reached clinic B"
+    if gateway == "m05_vb_late_claim":
+        a = world.clinics[v.CLINIC_A]
+        assert v.q(install, "SELECT lease_owner, attempts FROM {schema}.m05_vb_late_observations"
+                   " WHERE obs_id = %s", (a.obs_free,)) == [("s1", 1)]
+        assert v.q(install, "SELECT lease_owner, attempts FROM {schema}.m05_vb_late_observations"
+                   " WHERE obs_id = %s", (b.obs_free,)) == [(None, 0)]
     w.assert_success(v.gw(install, name, w.command(world, gateway, v.CLINIC_B), rollback=True))
+
+
+@pytest.mark.parametrize("gateway", ["m05_vb_late_lease_check", "m05_vb_late_finish"])
+@pytest.mark.parametrize("case", ["other_worker", "lease_expired"])
+def test_vb1_r5_stale_observation_lease_is_p0003(install: v.VB1Install, world: w.World,
+                                                 gateway: str, case: str) -> None:
+    """Direct gateway check for the observation stale-lease error (Codex CP0 v1r1 R5): on the
+    observation leased to w1 until NOW+30 s, a call by another worker, or by w1 after the lease
+    expired, is refused P0003 VB_STALE_LEASE and changes nothing; the own in-lease call
+    succeeds (rolled back)."""
+    from datetime import timedelta
+
+    name = gateway.removeprefix("m05_vb_")
+    own = w.command(world, gateway, v.CLINIC_A)
+    w.assert_success(v.gw(install, name, own, rollback=True))
+    before = w.snapshot(install, v.CLINIC_A)
+    bad = ({**own, "worker_id": "w2"} if case == "other_worker"
+           else {**own, "now": w.iso(w.NOW + timedelta(seconds=31))})
+    w.assert_stale_lease(v.gw(install, name, bad))
+    assert w.snapshot(install, v.CLINIC_A) == before
 
 
 @pytest.fixture
@@ -219,6 +285,13 @@ def test_vb1_ctl_isolation_refusal_and_success_matchers() -> None:
                   {"outcome": "success", "value": {}}):
         with pytest.raises(AssertionError, match="expected scope refusal"):
             w.assert_not_found(wrong)
+    w.assert_stale_lease({"outcome": "error", "sqlstate": "P0003", "message": "VB_STALE_LEASE"})
+    for wrong in ({"outcome": "error", "sqlstate": "P0002", "message": "VB_NOT_FOUND"},
+                  {"outcome": "error", "sqlstate": "P0003", "message": "VB_NOT_FOUND"},
+                  {"outcome": "error", "sqlstate": "P0001", "message": "VB1 skeleton"},
+                  {"outcome": "success", "value": {}}):
+        with pytest.raises(AssertionError, match="expected stale-lease refusal"):
+            w.assert_stale_lease(wrong)
     assert w.assert_success({"outcome": "success", "value": {"k": 1}}) == {"k": 1}
     for wrong in ({"outcome": "success", "value": None}, {"outcome": "error"}):
         with pytest.raises(AssertionError):

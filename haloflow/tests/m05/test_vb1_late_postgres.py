@@ -497,7 +497,10 @@ def test_vb1_sw_late_stale_observation_lease_is_rejected(install: v.VB1Install, 
     """Codex CP0 F7: s1 claims and is held (before its evidence read, or after the read and
     its lease re-check but before LP-finish); its lease expires; s2 claims and processes. On
     release s1's next gateway call is refused for its stale lease: before the read it makes
-    NO evidence read; before finish its LP-finish changes nothing. Processed once, one item."""
+    NO evidence read; before finish its LP-finish changes nothing. Processed once, one item.
+    Scope (v1r2, Codex CP0 v1r1 R5): this service row asserts the no-read / no-change
+    behaviour only; the P0003 VB_STALE_LEASE code itself is pinned at the gateway by
+    test_vb1_isolation_postgres.py::test_vb1_r5_stale_observation_lease_is_p0003."""
     held = v.Pauses()
     held.hold(point)
     s1 = v.sweepers(install, sim, clock, "s1", held)

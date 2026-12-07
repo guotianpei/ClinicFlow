@@ -15,6 +15,9 @@ Identity:
 
 Scope refusal (one specified error for every out-of-scope or unknown id; foreign and unknown
 are indistinguishable): SQLSTATE `P0002`, message `VB_NOT_FOUND`. A refused call changes no row.
+LR relationship (v1r2, Codex CP0 v1r1 R5): LR is refused with the same P0002 VB_NOT_FOUND when
+`session_id` is not the session of `op_id` (another session of the same clinic, or a foreign
+session), or when `worker_id` is not the op's `origin_worker`.
 
 Targets of the recovery / sweep / late-claim gateways are OPTIONAL: null selects the next
 eligible candidate in `clinic_id` only; a given id must belong to `clinic_id` or the call is
