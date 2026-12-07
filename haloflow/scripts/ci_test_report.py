@@ -130,9 +130,26 @@ def _node_id(case: ET.Element, collected: frozenset[str] | None = None) -> tuple
         if cut == 0:
             return candidates[-1], False
         return "::".join(["/".join(parts[:cut]) + ".py", *parts[cut:], name]), True
+    return defining_node_id(case), True
+
+
+def defining_node_id(case: ET.Element) -> str:
+    """The pre-RF node id, keyed by the DEFINING module (``file``), exactly as the basis.
+
+    Kept for callers whose contract is the defining file, e.g. the M02 observation mutation
+    harness (``scripts/m02_observation_mutants.failure_sites``), whose sites are lines of
+    that file. ``_node_id`` uses it whenever ``classname`` agrees with ``file``.
+    """
+
+    name = case.get("name", "")
+    classname = case.get("classname", "")
+    file = case.get("file")
+    if not file:
+        return f"{classname}::{name}" if classname else name
+    module = file[:-3].replace("/", ".") if file.endswith(".py") else file
     rest = classname[len(module) + 1 :] if classname.startswith(module + ".") else ""
     parts = [file, *([p for p in rest.split(".") if p] if rest else []), name]
-    return "::".join(parts), True
+    return "::".join(parts)
 
 
 def _is_teardown_error(case: ET.Element) -> bool:
