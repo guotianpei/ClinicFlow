@@ -517,41 +517,71 @@ RESPONSE_KEYS: Final = ("v", "kind", "op_id", "client_op_id", "retryable", "sess
 CALLBACK: Final = "within one business day"  # clinic A's configured callback_text (seed)
 
 
-#: v1r2 (Codex CP0 v1r1 R6): the NECESSARY semantic oracle for every response text (A2), applied
-#: on every call (not only where a call site passes `text`). It does not approve wording (real
-#: wording stays an owner decision before live use); it rejects what A2 forbids:
-#: - a non-OP_BOOKED response never claims a booking (unconfirmed / no-booking-claim semantics);
-#: - a callback promise appears in the text exactly when `callback` is set (I3: no promise
-#:   without its committed item).
-BOOKING_CLAIM: Final = (r"\b(booked|confirmed|you're all set|you are all set|is scheduled|"
-                        r"has been scheduled|see you (on|at))\b")
+#: v1r3 (Codex CP0 v1r2 R6): PINNED synthetic response texts, a finite set per branch and
+#: callback state, owned by the tests and written independently of the implementation formatter
+#: (vb_text). The implementation must produce exactly these bytes. This replaces the v1r2
+#: keyword oracle, which accepted false booking claims / callback promises it did not list and
+#: rejected negated wording. SYNTHETIC DRAFT ONLY: none of this is approved patient-facing
+#: wording; real wording stays an owner decision before any live use.
+#: Semantics the table encodes (A2, I3): only OP_BOOKED claims a booking; a callback promise
+#: (with the clinic's configured callback text interpolated) appears exactly when `callback`
+#: is set, which the contract allows only once the pending item has committed; a branch with no
+#: item (retryable (iv), F-fail (ii) DECLINED / ABANDONED) promises nothing.
+RETRY_TEXT: Final = {
+    "OP_CONFLICT": "That time was just taken. I can look for other times.",
+    "OP_REJECTED": "I couldn't book that time. I can look for other times.",
+}
+NOT_BOOKED_TEXT: Final = {
+    "OP_UNRESOLVED": "I couldn't confirm whether that time was booked.",
+    "OP_CONFLICT": "I couldn't book that time.",
+    "OP_REJECTED": "I couldn't book that time.",
+}
+CALLBACK_SENTENCE: Final = "A staff member will call you back {callback}."
+NO_TIME_SENTENCE: Final = "A staff member will call you back."
+BOOKED_SENTENCE: Final = "You're booked with {provider} at {location}, {day} at {time}."
+BOOKED_CALLBACK_SENTENCE: Final = "A staff member will also call you back {callback}."
+#: session_after values on which the session holds a committed pending item (a promise is due)
+PENDING_AFTER: Final = frozenset({"PENDING_STAFF"})
+#: terminal session_after values of the F-fail (ii) branch: no item, so no promise
+NO_ITEM_AFTER: Final = frozenset({"DECLINED", "ABANDONED"})
 
 
-def assert_text_semantics(text: str, *, kind: str, callback: str | None) -> None:
-    import re
-
-    if kind != "OP_BOOKED":
-        m = re.search(BOOKING_CLAIM, text, re.IGNORECASE)
-        assert m is None, f"{kind} text claims a booking ({m.group(0) if m else ''!r}): {text!r}"
-    if callback is not None:
-        assert callback in text, f"callback {callback!r} promised but absent from text {text!r}"
-    else:
-        assert CALLBACK not in text, f"text promises a callback with callback null: {text!r}"
+def expected_text(*, kind: str, retryable: bool, session_after: str, callback: str | None,
+                  confirmation: dict[str, str] | None) -> str:
+    """The pinned text for one response shape; AssertionError for a shape the table does not
+    pin (so a new branch cannot slip past with unchecked wording)."""
+    if kind == "OP_BOOKED":
+        assert confirmation is not None, "OP_BOOKED needs the expected confirmation"
+        local = datetime.fromisoformat(confirmation["start_local"])
+        text = BOOKED_SENTENCE.format(
+            provider=confirmation["provider_display"], location=confirmation["location_display"],
+            day=f"{local:%A %B} {local.day}", time=f"{local:%H:%M}")
+        if callback is not None:
+            text += " " + BOOKED_CALLBACK_SENTENCE.format(callback=callback)
+        return text
+    if retryable:
+        assert session_after == "VERIFIED" and callback is None and kind in RETRY_TEXT, \
+            f"no pinned synthetic text for retryable {kind}/{session_after}/{callback!r}"
+        return RETRY_TEXT[kind]
+    assert kind in NOT_BOOKED_TEXT, f"no pinned synthetic text for {kind}"
+    base = NOT_BOOKED_TEXT[kind]
+    if session_after in PENDING_AFTER:
+        if callback is not None:
+            return f"{base} {CALLBACK_SENTENCE.format(callback=callback)}"
+        return f"{base} {NO_TIME_SENTENCE}"  # clinic without callback_text (T25)
+    assert session_after in NO_ITEM_AFTER and callback is None, \
+        f"no pinned synthetic text for {kind}/{session_after}/{callback!r}"
+    return base
 
 
 def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: str,
                        callback: str | None, op_id: str, client_op_id: str,
-                       text: str | None = None,
                        confirmation: dict[str, str] | None = None) -> dict[str, Any]:
     """v1r6 A2, exact values (Codex CP0 F4): fixed key order, canonical encoding, the actual
-    op_id / client_op_id, the exact callback (the configured text or null), the exact text
-    when the contract fixes it (always for retryable F-fail (iv)), and for OP_BOOKED the
-    exact read-back confirmation object."""
-    from haloflow.m05.vb_text import (
-        CONFIRMATION_KEYS,
-        CONFLICT_RETRY_TEXT,
-        REJECTED_RETRY_TEXT,
-    )
+    op_id / client_op_id, the exact callback (the configured text or null), the exact PINNED
+    synthetic text for every branch (`expected_text`, v1r3 R6), and for OP_BOOKED the exact
+    read-back confirmation object."""
+    from haloflow.m05.vb_text import CONFIRMATION_KEYS
 
     data = json.loads(body)
     keys = tuple(data)
@@ -567,12 +597,9 @@ def assert_op_response(body: str, *, kind: str, retryable: bool, session_after: 
         f"expected ids {(op_id, client_op_id)}, got {(data['op_id'], data['client_op_id'])}"
     assert data["callback"] == callback, f"expected callback {callback!r}, got " \
         f"{data['callback']!r}"
-    if retryable:
-        text = {"OP_CONFLICT": CONFLICT_RETRY_TEXT, "OP_REJECTED": REJECTED_RETRY_TEXT}[kind]
-    if text is not None:
-        assert data["text"] == text, f"expected text {text!r}, got {data['text']!r}"
-    assert isinstance(data["text"], str) and data["text"], "empty text"
-    assert_text_semantics(data["text"], kind=kind, callback=callback)
+    text = expected_text(kind=kind, retryable=retryable, session_after=session_after,
+                         callback=callback, confirmation=confirmation)
+    assert data["text"] == text, f"expected text {text!r}, got {data['text']!r}"
     if kind == "OP_BOOKED":
         assert confirmation is not None, "OP_BOOKED needs the expected confirmation"
         assert tuple(confirmation) == CONFIRMATION_KEYS

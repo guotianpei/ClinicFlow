@@ -4,6 +4,13 @@ with the clinic's configured callback time, and the staff text for `may_land_lat
 SYNTHETIC DRAFT ONLY: none of this wording is approved patient-facing or staff-facing text.
 Approval of real wording is an owner decision before any live use (holds: no live calls).
 
+Frozen CP0 v1r3 contract (Codex CP0 v1r2 R6): every stored op response `text` equals, byte for
+byte, the pinned synthetic text for its branch and callback state in the test-owned table
+`tests/m05/vb1_support.py::expected_text` (OP_BOOKED: the read-back confirmation sentence plus
+the callback sentence exactly when `callback` is set; PENDING_STAFF: the not-booked sentence plus
+the callback promise with the configured callback text, or the no-time promise when none is
+configured; F-fail (ii) DECLINED / ABANDONED and retryable (iv): no promise).
+
 CP0 skeleton: every function raises `NotImplementedError('VB1 skeleton')`.
 """
 

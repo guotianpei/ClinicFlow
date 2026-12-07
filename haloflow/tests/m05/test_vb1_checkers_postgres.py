@@ -227,11 +227,9 @@ def _enc(d: dict[str, Any]) -> str:
 
 
 def test_vb1_ctl_assert_op_response() -> None:
-    from haloflow.m05.vb_text import CONFLICT_RETRY_TEXT
-
     good = {"v": "vb1-r1", "kind": "OP_CONFLICT", "op_id": "o1", "client_op_id": "c1",
             "retryable": True, "session_after": "VERIFIED", "callback": None,
-            "text": CONFLICT_RETRY_TEXT}
+            "text": "That time was just taken. I can look for other times."}
     ok = {"kind": "OP_CONFLICT", "retryable": True, "session_after": "VERIFIED",
           "callback": None, "op_id": "o1", "client_op_id": "c1"}
     v.assert_op_response(_enc(good), **ok)  # type: ignore[arg-type]
@@ -252,7 +250,9 @@ def test_vb1_ctl_assert_op_response() -> None:
             "time_zone": v.NY, "provider_display": v.PROVIDER_DISPLAY,
             "location_display": v.LOCATION_DISPLAY}
     booked = {**good, "kind": "OP_BOOKED", "retryable": False,
-              "session_after": "BOOKED_VERIFIED", "text": "t", "confirmation": conf}
+              "session_after": "BOOKED_VERIFIED", "confirmation": conf,
+              "text": f"You're booked with {v.PROVIDER_DISPLAY} at {v.LOCATION_DISPLAY},"
+                      " Monday March 15 at 10:30."}
     bk = {**ok, "kind": "OP_BOOKED", "retryable": False, "session_after": "BOOKED_VERIFIED"}
     v.assert_op_response(_enc(booked), **bk, confirmation=conf)
     with pytest.raises(AssertionError, match="expected confirmation"):
@@ -333,44 +333,114 @@ def test_vb1_ctl_http_byte_return() -> None:
     assert bad != stored.encode("utf-8")  # ... different bytes: the assertion catches it
 
 
-#: v1r2 (Codex CP0 v1r1 R6): synthetic non-retryable texts that satisfy the oracle
-_NON_RETRYABLE_OK = {
-    "OP_UNRESOLVED": f"We're still confirming that time; staff will follow up {v.CALLBACK}.",
-    "OP_CONFLICT": f"That time was taken. A staff member will call you back {v.CALLBACK}.",
-    "OP_REJECTED": f"I couldn't book that time. A staff member will call you {v.CALLBACK}.",
-}
+#: v1r3 (Codex CP0 v1r2 R6): every pinned non-booked shape, spelled out literally here (not
+#: built from vb1_support's table), so the control also checks the table itself.
+#: (kind, retryable, session_after, callback, exact pinned text)
+_OTHER_CALLBACK = "by 5 pm today"
+_PINNED_SHAPES: list[tuple[str, bool, str, str | None, str]] = [
+    ("OP_UNRESOLVED", False, "PENDING_STAFF", v.CALLBACK,
+     "I couldn't confirm whether that time was booked. A staff member will call you back"
+     " within one business day."),
+    ("OP_UNRESOLVED", False, "PENDING_STAFF", _OTHER_CALLBACK,
+     "I couldn't confirm whether that time was booked. A staff member will call you back"
+     " by 5 pm today."),
+    ("OP_UNRESOLVED", False, "PENDING_STAFF", None,
+     "I couldn't confirm whether that time was booked. A staff member will call you back."),
+    ("OP_CONFLICT", False, "PENDING_STAFF", v.CALLBACK,
+     "I couldn't book that time. A staff member will call you back within one business day."),
+    ("OP_REJECTED", False, "PENDING_STAFF", v.CALLBACK,
+     "I couldn't book that time. A staff member will call you back within one business day."),
+    ("OP_CONFLICT", False, "DECLINED", None, "I couldn't book that time."),
+    ("OP_REJECTED", False, "ABANDONED", None, "I couldn't book that time."),
+    ("OP_CONFLICT", True, "VERIFIED", None,
+     "That time was just taken. I can look for other times."),
+    ("OP_REJECTED", True, "VERIFIED", None,
+     "I couldn't book that time. I can look for other times."),
+]
 
 
-@pytest.mark.parametrize("kind", list(_NON_RETRYABLE_OK))
-def test_vb1_ctl_non_retryable_text_semantics(kind: str) -> None:
-    """Live control for the R6 text oracle on NON-retryable responses (call sites pass no
-    `text`): Codex's counterexample (OP_UNRESOLVED 'Your appointment is confirmed and
-    booked.') and other booking claims are rejected; a missing callback promise, and a promise
-    with callback null, are rejected; synthetic texts without a claim pass."""
-    after = {"OP_UNRESOLVED": "PENDING_STAFF", "OP_CONFLICT": "PENDING_STAFF",
-             "OP_REJECTED": "PENDING_STAFF"}[kind]
-    good = {"v": "vb1-r1", "kind": kind, "op_id": "o1", "client_op_id": "c1",
-            "retryable": False, "session_after": after, "callback": v.CALLBACK,
-            "text": _NON_RETRYABLE_OK[kind]}
-    ok = {"kind": kind, "retryable": False, "session_after": after, "callback": v.CALLBACK,
-          "op_id": "o1", "client_op_id": "c1"}
-    v.assert_op_response(_enc(good), **ok)  # type: ignore[arg-type]
-    claims = ("Your appointment is confirmed and booked.", f"You're all set {v.CALLBACK}.",
-              f"You are booked; we'll call {v.CALLBACK}.", f"It is scheduled. {v.CALLBACK}",
-              f"Confirmed for Monday, staff will call {v.CALLBACK}.")
-    for claim in claims:
-        with pytest.raises(AssertionError, match="claims a booking"):
-            v.assert_op_response(_enc({**good, "text": claim}), **ok)  # type: ignore[arg-type]
-    with pytest.raises(AssertionError, match="promised but absent"):
-        v.assert_op_response(_enc({**good, "text": "Staff will follow up."}),
-                             **ok)  # type: ignore[arg-type]
-    closing = {**good, "session_after": "DECLINED", "callback": None,
-               "text": f"Okay, goodbye. We'll call {v.CALLBACK}."}
-    with pytest.raises(AssertionError, match="promises a callback with callback null"):
-        v.assert_op_response(_enc(closing), **{**ok, "session_after": "DECLINED",
-                                               "callback": None})  # type: ignore[arg-type]
-    unconfirmed = {**good, "text": f"Booking unconfirmed; staff will check {v.CALLBACK}."}
-    v.assert_op_response(_enc(unconfirmed), **ok)  # type: ignore[arg-type]  # 'unconfirmed'
+def _shape(kind: str, retryable: bool, after: str, callback: str | None,
+           text: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    data = {"v": "vb1-r1", "kind": kind, "op_id": "o1", "client_op_id": "c1",
+            "retryable": retryable, "session_after": after, "callback": callback, "text": text}
+    want = {"kind": kind, "retryable": retryable, "session_after": after, "callback": callback,
+            "op_id": "o1", "client_op_id": "c1"}
+    return data, want
+
+
+@pytest.mark.parametrize(("kind", "retryable", "after", "callback", "text"), _PINNED_SHAPES)
+def test_vb1_ctl_pinned_text_accepts_each_shape(kind: str, retryable: bool, after: str,
+                                                callback: str | None, text: str) -> None:
+    """v1r3 R6 positive: each pinned shape passes the full response assertion, including the
+    configured-callback interpolation (another clinic's callback text), the no-time variant
+    for a clinic without callback_text, and the negated 'couldn't confirm' wording (which the
+    v1r2 keyword oracle wrongly rejected)."""
+    data, want = _shape(kind, retryable, after, callback, text)
+    v.assert_op_response(_enc(data), **want)
+
+
+#: Wrong texts, each checked through the SAME full assertion the scenario rows use.
+#: (label, kind, retryable, session_after, callback, wrong text, expected failure)
+_WRONG_TEXT: list[tuple[str, str, bool, str, str | None, str, str]] = [
+    ("codex_false_schedule_claim", "OP_UNRESOLVED", False, "PENDING_STAFF", v.CALLBACK,
+     "We have scheduled your appointment. Staff will follow up within one business day.",
+     "expected text"),
+    ("codex_promise_with_callback_null", "OP_REJECTED", False, "DECLINED", None,
+     "A staff member will call you tomorrow.", "expected text"),
+    ("v1r1_confirmed_and_booked", "OP_UNRESOLVED", False, "PENDING_STAFF", v.CALLBACK,
+     "Your appointment is confirmed and booked.", "expected text"),
+    ("promise_on_abandoned", "OP_CONFLICT", False, "ABANDONED", None,
+     "I couldn't book that time. A staff member will call you back.", "expected text"),
+    ("default_callback_not_interpolated", "OP_UNRESOLVED", False, "PENDING_STAFF",
+     _OTHER_CALLBACK, "I couldn't confirm whether that time was booked. A staff member will"
+     " call you back within one business day.", "expected text"),
+    ("no_time_although_configured", "OP_REJECTED", False, "PENDING_STAFF", v.CALLBACK,
+     "I couldn't book that time. A staff member will call you back.", "expected text"),
+    ("callback_promise_missing", "OP_CONFLICT", False, "PENDING_STAFF", v.CALLBACK,
+     "I couldn't book that time.", "expected text"),
+    ("retry_text_promises", "OP_REJECTED", True, "VERIFIED", None,
+     "I couldn't book that time. A staff member will call you back.", "expected text"),
+    ("unpinned_callback_on_declined", "OP_REJECTED", False, "DECLINED", v.CALLBACK,
+     f"I couldn't book that time. A staff member will call you back {v.CALLBACK}.",
+     "no pinned synthetic text"),
+    ("unpinned_retryable_pending", "OP_CONFLICT", True, "PENDING_STAFF", None,
+     "That time was just taken. I can look for other times.", "no pinned synthetic text"),
+]
+
+
+@pytest.mark.parametrize(("label", "kind", "retryable", "after", "callback", "text", "match"),
+                         _WRONG_TEXT, ids=[w[0] for w in _WRONG_TEXT])
+def test_vb1_ctl_pinned_text_rejects_wrong_text(label: str, kind: str, retryable: bool,
+                                                after: str, callback: str | None, text: str,
+                                                match: str) -> None:
+    """v1r3 R6 negative: Codex's two v1r2 counterexamples (false 'scheduled' claim with a
+    callback; a callback promise with callback null on F-fail (ii)), the v1r1 counterexample,
+    a promise on a no-item branch, a callback not interpolated from the configuration, a
+    missing promise, and shapes the table does not pin are all rejected."""
+    data, want = _shape(kind, retryable, after, callback, text)
+    with pytest.raises(AssertionError, match=match):
+        v.assert_op_response(_enc(data), **want)
+
+
+def test_vb1_ctl_pinned_booked_text_and_callback() -> None:
+    """v1r3 R6 OP_BOOKED: the pinned confirmation sentence from the read-back confirmation
+    object (local wall time of start_local), plus the callback sentence exactly when callback
+    is set (F-ok with a committed pending item)."""
+    conf = {"appointment_ref": "A1", "start_local": "2027-11-07T01:30:00-05:00",
+            "time_zone": v.NY, "provider_display": "Dr. Readback Only",
+            "location_display": "Readback Suite 9"}
+    base = "You're booked with Dr. Readback Only at Readback Suite 9, Sunday November 7 at 01:30."
+    with_cb = f"{base} A staff member will also call you back {v.CALLBACK}."
+    for callback, good, bad in ((None, base, with_cb), (v.CALLBACK, with_cb, base)):
+        data, want = _shape("OP_BOOKED", False, "BOOKED_VERIFIED", callback, good)
+        v.assert_op_response(_enc({**data, "confirmation": conf}), **want, confirmation=conf)
+        with pytest.raises(AssertionError, match="expected text"):
+            v.assert_op_response(_enc({**data, "text": bad, "confirmation": conf}), **want,
+                                 confirmation=conf)
+    data, want = _shape("OP_BOOKED", False, "BOOKED_VERIFIED", None,
+                        base.replace("01:30", "06:30"))  # UTC wall time, not local
+    with pytest.raises(AssertionError, match="expected text"):
+        v.assert_op_response(_enc({**data, "confirmation": conf}), **want, confirmation=conf)
 
 
 def test_vb1_ctl_counters_detect_every_change(install: v.VB1Install) -> None:

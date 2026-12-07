@@ -461,14 +461,23 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
                     i += 1
             i += 1
         elif c == "$" and (m := re.match(r"\$([A-Za-z_]\w*)?\$", src[i:])):
-            # dollar-quoted text inside a body is nested CODE (dynamic SQL / DO blocks): it is
-            # scanned, not skipped, so an unqualified dynamic reference cannot hide in it
+            # v1r3 (Codex CP0 v1r2 R3): a dollar-quoted string is literal DATA (an argument,
+            # a message), skipped like '..'. The one executable nested context recognised
+            # explicitly is a DO block: `DO $t$..$t$` or `DO LANGUAGE x $t$..$t$`, whose body is
+            # scanned as code. (pg_proc.prosrc already lacks the outer CREATE FUNCTION
+            # delimiter.) Dynamic SQL in any quoting is caught separately by the EXECUTE rule.
             tag = m.group(0)
             j = src.find(tag, i + len(tag))
             inner = src[i + len(tag):(n if j < 0 else j)]
-            out.append(("other", "$"))
-            out.extend(_sql_tokens(inner))
-            out.append(("other", "$"))
+            in_do = (out[-1:] == [("ident", "do")]
+                     or (len(out) >= 3 and out[-3] == ("ident", "do")
+                         and out[-2] == ("ident", "language") and out[-1][0] == "ident"))
+            if in_do:
+                out.append(("other", "$"))
+                out.extend(_sql_tokens(inner))
+                out.append(("other", "$"))
+            else:
+                out.append(("other", "<literal>"))
             i = n if j < 0 else j + len(tag)
         elif c == '"':
             j, buf = i + 1, []
@@ -539,6 +548,13 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
     ("x := E'it''s m05_vb_items \\' still m05_vb_offers';", []),
     ("SELECT r.m05_vb_note FROM haloflow_t_x.m05_vb_items r;", []),  # column via alias: qual.
     ("SELECT 'x' || m05_vb_items.c FROM haloflow_t_x.m05_vb_items;", []),  # correlation name
+    # v1r3 (Codex CP0 v1r2 R3): dollar-quoted DATA is a literal, like '..'
+    ("PERFORM tenant.vb_item_fault($g$m05_vb_book_record$g$, 1);", []),
+    ("PERFORM tenant.vb_item_fault($$m05_vb_book_record$$, 1);", []),
+    ("RAISE EXCEPTION $m$VB_NOT_FOUND m05_vb_call_sessions$m$ USING ERRCODE = 'P0002';", []),
+    ("x := $a$ m05_vb_items $b$ m05_vb_offers $b$ still data $a$;", []),  # inner tag is data
+    ("SELECT 1 FROM t.m05_vb_items WHERE note = $$; m05_vb_offers$$;", []),
+    ("DO $q$BEGIN PERFORM 1 FROM t.m05_vb_items; END$q$;", []),  # qualified nested code
     # unsafe: unqualified relations (plain, quoted, mixed case) and helper calls
     ("SELECT 1 FROM m05_vb_items;", ["m05_vb_items"]),
     ('SELECT * FROM "m05_vb_items";', ["m05_vb_items"]),
@@ -546,6 +562,10 @@ def test_vb1_t30e_bodies_qualify_every_vb1_reference(install: v.VB1Install) -> N
     ("PERFORM vb_item_fault('m05_vb_book_record', 1);", ["vb_item_fault"]),
     ('PERFORM "vb_item_fault"(\'g\', 1);', ["vb_item_fault"]),
     ("DO $q$BEGIN PERFORM 1 FROM m05_vb_items; END$q$;", ["m05_vb_items"]),  # nested code
+    ("DO LANGUAGE plpgsql $$BEGIN PERFORM vb_item_fault('g', 1); END$$;", ["vb_item_fault"]),
+    ("PERFORM tenant.vb_item_fault($$g$$, 1); SELECT 1 FROM m05_vb_offers;",
+     ["m05_vb_offers"]),  # a literal does not swallow the code after it
+    ("EXECUTE $x$SELECT 1 FROM m05_vb_items$x$;", ["<dynamic EXECUTE>"]),
     ("EXECUTE format('SELECT 1 FROM %I.m05_vb_items', s);", ["<dynamic EXECUTE>"]),
     ("UPDATE m05_vb_operations SET s = 'm05_vb_items';", ["m05_vb_operations"]),
     ("/* c */ INSERT INTO\n  m05_vb_late_observations -- x\n VALUES (1);",
