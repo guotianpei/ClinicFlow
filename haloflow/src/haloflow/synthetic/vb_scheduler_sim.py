@@ -255,6 +255,10 @@ class VbSchedulerSim:
             slot = clinic.slots.get(slot_ref)
             if slot is None or visit.vendor_visit_type_id not in slot.visit_type_ids:
                 return BookRaw(BookRawKind.VALIDATION)
+            if patient_ref not in clinic.patients:
+                # R14 / Codex CP0 F1: a patient of another clinic (or none) is a validation
+                # refusal in this clinic's scheduler, and nothing is inserted anywhere
+                return BookRaw(BookRawKind.VALIDATION)
             if self._slot_index(clinic).get(slot_ref) is not None:
                 return BookRaw(BookRawKind.OCCUPIED)
             if self.contention is not None:

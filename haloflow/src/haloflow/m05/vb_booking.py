@@ -9,6 +9,8 @@ Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor impo
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -64,8 +66,23 @@ class Attribution(Enum):
 
 def classify_attribution(can_read_correlation: bool, s: SlotClass, lst: ListClass,
                          c: CorrClass) -> Attribution:
-    """The pure 14-row classifier (every one of the 168 inputs matches exactly one row)."""
-    raise NotImplementedError(SKELETON)
+    """The pure 14-row classifier (every one of the 168 inputs matches exactly one row).
+
+    FOUND needs a correlation reading that equals ours (rows 1 and 10); an ambiguous or
+    unreadable signal is UNDETERMINED, never ABSENT (v1r5 4.3).
+    """
+    S, L, C, A = SlotClass, ListClass, CorrClass, Attribution
+    if s is S.OCC_OURS_A:  # rows 1-3
+        return A.FOUND if can_read_correlation and c is C.EQ else A.UNDETERMINED
+    if s in (S.OPEN, S.OCC_OTHER):  # rows 5-8
+        return A.ABSENT if lst is L.L0 else A.UNDETERMINED
+    if s is S.NA:  # rows 10-14
+        if lst is L.L0:
+            return A.ABSENT
+        if lst is L.L1 and can_read_correlation and c is C.EQ:
+            return A.FOUND
+        return A.UNDETERMINED
+    return A.UNDETERMINED  # rows 4 (OCC_OURS_I) and 9 (NF, UNK)
 
 
 # --- normalisation (v1r5 section 4.2) --------------------------------------------------------
@@ -129,7 +146,24 @@ class LateDecision:
 def late_rule(op_state: OpTerminal, stored_ref: str | None, kind: ObsKind,
               ref: str | None, op_id: str) -> LateDecision:
     """One rule for every late observation; raises UnreachableLateInput on unreachable input."""
-    raise NotImplementedError(SKELETON)
+    if (op_state is OpTerminal.VERIFIED) != (stored_ref is not None) and \
+            op_state is not OpTerminal.UNRESOLVED:
+        raise UnreachableLateInput(f"{op_state.value} with stored_ref={stored_ref!r}")
+    verified = op_state is OpTerminal.VERIFIED
+    if kind is ObsKind.BOOKED:
+        if ref is None:
+            raise ValueError("a BOOKED observation carries an appointment_ref")
+        if ref == stored_ref:
+            return (LateDecision("LO1", Disposition.CONSISTENT, None, "") if verified
+                    else LateDecision("LO2", Disposition.KNOWN_UNRESOLVED, None, ""))
+        if verified:
+            return LateDecision("LO4", Disposition.DIVERGENT, "late_write_after_resolution", ref)
+        return LateDecision("LO3", Disposition.LATE_WRITE, "late_write_after_resolution", ref)
+    if kind in (ObsKind.CONFLICT, ObsKind.REJECTED):
+        if verified:
+            return LateDecision("LO5", Disposition.DIVERGENT, "late_result_contradiction", op_id)
+        return LateDecision("LO6", Disposition.NO_EFFECT, None, "")
+    return LateDecision("LO7", Disposition.NO_INFO, None, "")
 
 
 # --- canonical request (v1r5 section 3.2) ----------------------------------------------------
@@ -137,12 +171,16 @@ def late_rule(op_state: OpTerminal, stored_ref: str | None, kind: ObsKind,
 
 def canonical_bytes(elements: tuple[str, ...]) -> bytes:
     """JSON array of the 13 string elements; ensure_ascii, no whitespace, no newline."""
-    raise NotImplementedError(SKELETON)
+    if len(elements) != 13 or not all(isinstance(e, str) for e in elements):
+        raise ValueError("the canonical request is exactly 13 string elements")
+    if elements[0] != CANONICAL_VERSION:
+        raise ValueError(f"canonical version must be {CANONICAL_VERSION}")
+    return json.dumps(list(elements), ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 
 def canonical_digest(elements: tuple[str, ...]) -> str:
     """Lowercase hex SHA-256 of `canonical_bytes`."""
-    raise NotImplementedError(SKELETON)
+    return hashlib.sha256(canonical_bytes(elements)).hexdigest()
 
 
 # --- outcome metric (R12, T29) ------------------------------------------------------------------
