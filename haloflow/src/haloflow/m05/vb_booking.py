@@ -207,7 +207,7 @@ PAUSE_POINTS: Final = (
     "recovery_after_attribution",  # X25: R classified, finalization not yet called
     "late_between_claim_and_finish",  # T59 restart: LP-claim committed, LP-finish not yet
     "h1_committed",            # T50: H1 committed, H2 not yet called
-    "before_finalize_retry",   # T68 (Codex CP0 F3, v1r1 R1): F-ok / F-unres rolled back once, retry not yet
+    "before_finalize_retry",   # T68 (CP0 F3, v1r1 R1): F-ok/F-unres rolled back once, no retry
     "late_before_finish",      # T59 / F7: LP lease re-check passed after read, LP-finish not yet
 )
 #: Leases are taken from the command's `now` (the service clock), 30 s (v1r5 5.2).

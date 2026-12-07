@@ -443,9 +443,7 @@ def _sql_tokens(src: str) -> list[tuple[str, str]]:
                 src[i - 1].isalnum() or src[i - 1] == "_")):
             i += 2
             while i < n:
-                if src[i] == "\\":
-                    i += 2
-                elif src.startswith("''", i):
+                if src[i] == "\\" or src.startswith("''", i):
                     i += 2
                 elif src[i] == "'":
                     break
