@@ -304,7 +304,7 @@ def failure_sites(data: bytes) -> dict[str, str]:
                 kind = rest.strip() or kind
             kind = kind[:48]
             line = lines[-1] if lines else "?"
-            sites[_REPORT._node_id(case)] = f"L{line}:{kind}"
+            sites[_REPORT.defining_node_id(case)] = f"L{line}:{kind}"
     return sites
 
 
