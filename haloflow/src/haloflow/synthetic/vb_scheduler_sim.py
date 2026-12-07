@@ -212,7 +212,7 @@ class VbSchedulerSim:
                               criteria: PatientCriteria) -> list[Candidate] | Unknown:
         self.calls["search_patients"] += 1
         clinic = self._clinic(b)
-        return [Candidate(p.patient_ref) for p in clinic.patients.values()
+        return [Candidate(p.patient_ref, dob=p.dob) for p in clinic.patients.values()
                 if criteria.phone is not None and p.phone == criteria.phone]
 
     async def search_open_slots(self, b: ClinicBinding, visit: VisitBinding,

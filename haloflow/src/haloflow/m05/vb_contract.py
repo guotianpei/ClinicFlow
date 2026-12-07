@@ -74,10 +74,15 @@ class PatientCriteria:
 
 @dataclass(frozen=True)
 class Candidate:
-    """A lookup hint only (R3); never a verified identity."""
+    """A lookup hint only (R3); never a verified identity.
+
+    `dob` (CP2, additive; Codex ALIGN 74ddd8a8): the date of birth the EMR's patient search
+    returns with the record. A verification input only: never logged, never put in a response,
+    never stored raw (the orchestrator stores only a session-bound digest of it)."""
 
     patient_ref: str
     verified: bool = False
+    dob: str | None = None
 
 
 @dataclass(frozen=True)

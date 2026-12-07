@@ -1,8 +1,14 @@
-"""Voice booking V1 (VB1): booking logic. SYNTHETIC ONLY. CP0 SKELETON.
+"""Voice booking V1 (VB1): booking logic. SYNTHETIC ONLY.
 
 Governing: consolidated package v1r5 (sections 3 to 5) plus the v1r6 delta; Codex ALIGN for
-CP0 (relay 20261206T044448Z). At CP0 every behaviour raises `NotImplementedError('VB1
+CP0 (relay 20261206T044448Z). At CP0 every behaviour raised `NotImplementedError('VB1
 skeleton')`; the names, types and enumerations below are the contract the frozen tests bind to.
+CP1 implemented the attribution classifier, the late rule and the canonical digest. CP2
+(design + v1r1 delta, Codex ALIGN 74ddd8a8) implements open_session, identify, verify (the
+SYNTHETIC VERIFIER FIXTURE, not a verification policy), the authentication gate and the early
+NOT_VERIFIED guard of offers, the authentication gate of book, decline, handoff (H1, pause
+`h1_committed`, H2), end, and Sweepers.sweep_handoff. Everything else stays the skeleton until
+its checkpoint.
 
 Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor import.
 """
@@ -13,11 +19,22 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Final, Protocol
 
-from haloflow.m05.vb_contract import BookRaw, Capabilities, SchedulingAdapter
+from haloflow.m05 import vb_text
+from haloflow.m05.vb_commands import AUTH_REFUSALS
+from haloflow.m05.vb_contract import (
+    BookRaw,
+    Capabilities,
+    ClinicBinding,
+    DepartmentBinding,
+    PatientCriteria,
+    SchedulingAdapter,
+    Unknown,
+    VisitBinding,
+)
 
 __all__ = [
     "CANONICAL_VERSION", "RESPONSE_VERSION", "Attribution", "CorrClass", "Disposition",
@@ -280,6 +297,59 @@ def in_open_hours(instant: datetime, open_from: str, open_to: str, tz: str) -> b
     raise NotImplementedError(SKELETON)
 
 
+#: CP2: the request-path reply kinds and HTTP statuses (design 1(c); T01-T03 pin the first five)
+_UNAVAILABLE: Final = (503, "TEMPORARILY_UNAVAILABLE")
+_VERIFY_DIGEST_VERSION: Final = "vb1-v1"
+_US: Final = "\x1f"
+#: session statuses closed WITHOUT a staff item (no promise is ever due on them)
+_CLOSED_NO_ITEM: Final = ("DECLINED", "REFUSED", "ABANDONED")
+_GW_OPEN: Final = "m05_vb_session_open"
+_GW_VERIFY: Final = "m05_vb_verify_record"
+_GW_H1: Final = "m05_vb_handoff_request"
+_GW_H2: Final = "m05_vb_handoff_process"
+_GW_END: Final = "m05_vb_session_end"
+_GW_SWEEP_HANDOFF: Final = "m05_vb_sweep_handoff"
+#: a bound on one sweep pass (each iteration commits one candidate or stops)
+_SWEEP_MAX: Final = 1000
+
+
+def _iso(t: datetime) -> str:
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _reply(status: int, kind: str, **fields: Any) -> Reply:
+    body = json.dumps({"kind": kind, **fields}, ensure_ascii=True, separators=(",", ":"))
+    return Reply(status, kind, body)
+
+
+def _refusal(error: Exception) -> Reply:
+    """Map a gateway error to a reply by its EXACT (SQLSTATE, message) pair (Codex CP2 pin):
+    the five request-path refusals; anything else (connection loss with an unknown commit
+    outcome, item fault, malformed, unexpected) is TEMPORARILY_UNAVAILABLE with no promise and
+    no detail."""
+    pair = (str(getattr(error, "sqlstate", "")), str(getattr(error, "message", "")))
+    status, kind = AUTH_REFUSALS.get(pair, _UNAVAILABLE)
+    if kind == _UNAVAILABLE[1]:
+        return _reply(status, kind, text=vb_text.temporarily_unavailable_text())
+    return _reply(status, kind)
+
+
+def verify_digest(session_id: str, patient_ref: str, dob: str) -> str:
+    """SYNTHETIC VERIFIER FIXTURE (DOB equality against the single lookup candidate); not a
+    verification policy. Session-bound, so a digest cannot be replayed into another session."""
+    text = _US.join((_VERIFY_DIGEST_VERSION, session_id, patient_ref, dob))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _binding(scope: dict[str, Any]) -> ClinicBinding:
+    """The clinic binding read under the gateway's authentication and scope checks (2.1)."""
+    b = scope["binding"]
+    return ClinicBinding(
+        str(scope["clinic_id"]), str(b["practice_id"]),
+        tuple(DepartmentBinding(str(d), str(tz)) for d, tz in sorted(b["departments"].items())),
+        tuple(VisitBinding(str(vt), str(vv)) for vt, vv in sorted(b["visit_types"].items())))
+
+
 class VoiceBookingService:
     """The request orchestrator: several gateway calls per request, adapter calls between."""
 
@@ -291,32 +361,181 @@ class VoiceBookingService:
         self.clock = clock
         self.pause = pause
 
+    # --- helpers ------------------------------------------------------------------------------
+
+    def _now(self) -> str:
+        return _iso(self.clock())
+
+    async def _pause(self, name: str) -> None:
+        if self.pause is not None:
+            await self.pause(name)
+
+    async def _verify_record(self, auth: Auth, session_id: str,
+                             result: dict[str, Any]) -> dict[str, Any]:
+        return await self.gateways.call(_GW_VERIFY, {
+            "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+            "now": self._now(), "session_id": session_id, "result": result})
+
+    async def _lookup(self, auth: Auth, session_id: str) -> dict[str, Any]:
+        """LOOKUP: authentication, line and session scope, read-only. A refusal raises, so the
+        caller makes no adapter call (R1, R2)."""
+        return await self._verify_record(auth, session_id, {"kind": "LOOKUP"})
+
+    async def _settle(self, scope: dict[str, Any], *, after_h1: bool = True) -> Reply:
+        """After a committed reason (H1 effect): pause `h1_committed`, then H2 (one attempt).
+        A promise only when H2 reports the item committed or already confirmed. H2 rechecks
+        the pointer and the pending reasons under its own lock; `scope` is only a hint."""
+        if scope.get("active_op_id") is not None:
+            return _reply(200, "HANDOFF_QUEUED", text=vb_text.QUEUED_TEXT)  # finalizer's work
+        if after_h1:
+            await self._pause("h1_committed")
+        try:
+            h2 = await self.gateways.call(_GW_H2, {
+                "clinic_id": scope["clinic_id"], "now": self._now(),
+                "session_id": scope["session_id"], "worker_id": self.worker_id, "attempt": 1})
+        except Exception as error:  # noqa: BLE001 - mapped; the marker stays for SW handoff
+            return _refusal(error)
+        return self._state_reply(h2)
+
+    def _state_reply(self, state: dict[str, Any]) -> Reply:
+        """A reply from committed session state only: a staff promise exactly when every reason
+        has a committed item and no operation is active."""
+        status, pending = state.get("status"), list(state.get("pending") or [])
+        done = list(state.get("done") or [])
+        if state.get("active_op_id") is not None:
+            return _reply(200, "HANDOFF_QUEUED", text=vb_text.QUEUED_TEXT) if pending or done \
+                else _reply(409, "BOOKING_IN_PROGRESS")
+        if done and not pending:
+            cb = state.get("callback_text")
+            return _reply(200, "HANDOFF", callback=cb, text=vb_text.pending_text(cb))
+        if pending:  # committed reason without a confirmed item: no promise
+            return _reply(*_UNAVAILABLE, text=vb_text.temporarily_unavailable_text())
+        if status in _CLOSED_NO_ITEM:
+            return _reply(200, "SESSION_ENDED", text=vb_text.ENDED_TEXT)
+        if status == "VERIFIED":
+            return _reply(200, "VERIFIED", text=vb_text.VERIFIED_TEXT)
+        if status == "BOOKED_VERIFIED":
+            return _reply(200, "BOOKED")
+        return _reply(200, "VERIFY_REQUIRED", text=vb_text.VERIFY_PROMPT_TEXT)
+
+    async def _after_record(self, scope: dict[str, Any]) -> Reply:
+        if scope.get("pending"):
+            return await self._settle(scope)
+        return self._state_reply(scope)
+
+    # --- request methods ------------------------------------------------------------------------
+
     async def open_session(self, auth: Auth, provider_call_id: str,
                            body_clinic_id: str | None = None) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            out = await self.gateways.call(_GW_OPEN, {
+                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+                "now": self._now(), "provider_call_id": provider_call_id,
+                "body_clinic_id": body_clinic_id})
+        except Exception as error:  # noqa: BLE001 - mapped by exact code/message pair
+            return _refusal(error)
+        return _reply(200, "SESSION_OPEN", session_id=str(out["session_id"]))
 
     async def identify(self, auth: Auth, session_id: str, phone: str) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            scope = await self._lookup(auth, session_id)
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        if scope["status"] != "OPEN" or scope.get("pending"):
+            return await self._after_record(scope)  # no adapter call on a decided session
+        try:
+            found = await self.adapter.search_patients(_binding(scope),
+                                                       PatientCriteria(phone=phone))
+        except Exception:  # noqa: BLE001 - transport failure: fail closed, never "no candidate"
+            found = Unknown("transport")
+        if isinstance(found, Unknown):
+            return _reply(*_UNAVAILABLE, text=vb_text.temporarily_unavailable_text())
+        if len(found) == 1:
+            c = found[0]
+            digest = (None if c.dob is None
+                      else verify_digest(str(scope["session_id"]), c.patient_ref, c.dob))
+            result: dict[str, Any] = {"kind": "CANDIDATES", "patient_ref": c.patient_ref,
+                                      "verify_digest": digest}
+        else:
+            result = {"kind": "UNKNOWN_CALLER" if not found else "SHARED_PHONE"}
+        try:
+            scope = await self._verify_record(auth, session_id, result)
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        return await self._after_record(scope)
 
     async def verify(self, auth: Auth, session_id: str, verifier_input: dict[str, Any]) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            scope = await self._lookup(auth, session_id)
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        if scope["status"] != "OPEN" or scope.get("pending"):
+            return await self._after_record(scope)
+        # SYNTHETIC VERIFIER FIXTURE (DOB equality against the single lookup candidate); not
+        # a verification policy. Pure: no adapter call. The hint never leaves this method.
+        hint = scope.get("patient_ref")
+        result: dict[str, Any]
+        if verifier_input == {"declined": True}:
+            result = {"kind": "VERIFY_DECLINED"}
+        elif verifier_input == {"new_patient": True}:
+            result = {"kind": "NEW_PATIENT"}
+        elif set(verifier_input) == {"dob"} and isinstance(verifier_input["dob"], str) and hint:
+            result = {"kind": "DOB_CHECK", "digest": verify_digest(
+                str(scope["session_id"]), str(hint), verifier_input["dob"])}
+        else:
+            result = {"kind": "VERIFY_FAILED"}
+        try:
+            scope = await self._verify_record(auth, session_id, result)
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        return await self._after_record(scope)
 
     async def offers(self, auth: Auth, session_id: str, visit_type_id: str,
                      window_days: int = 14) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            scope = await self._lookup(auth, session_id)  # R1/R2/R14 gate from CP2 on
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        if scope["status"] != "VERIFIED":
+            return _reply(409, "NOT_VERIFIED", text=vb_text.NOT_VERIFIED_TEXT)
+        raise NotImplementedError(SKELETON)  # CP3: rules, search and offer minting
 
     async def book(self, auth: Auth, session_id: str, client_op_id: str, offer_handle: str,
                    fields: dict[str, str]) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            await self._lookup(auth, session_id)  # R1/R2/R14 gate from CP2 on
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        raise NotImplementedError(SKELETON)  # CP4: B1, L, book, B2, read-back, F
 
     async def decline(self, auth: Auth, session_id: str) -> Reply:
-        raise NotImplementedError(SKELETON)
+        return await self.end(auth, session_id, "declined")
 
     async def handoff(self, auth: Auth, session_id: str, reason: str) -> Reply:
-        raise NotImplementedError(SKELETON)
+        """H1 then (pause `h1_committed`) H2 (v1r5 5.2). H1 failure: nothing claimed; H2
+        failure or a connection loss: TEMPORARILY_UNAVAILABLE, the marker stays for SW."""
+        try:
+            scope = await self.gateways.call(_GW_H1, {
+                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+                "now": self._now(), "session_id": session_id, "reason": reason})
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        if not scope.get("recorded"):
+            return self._state_reply(scope)
+        return await self._settle(scope)
 
     async def end(self, auth: Auth, session_id: str, kind: str) -> Reply:
-        raise NotImplementedError(SKELETON)
+        try:
+            scope = await self.gateways.call(_GW_END, {
+                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+                "now": self._now(), "session_id": session_id, "kind": kind})
+        except Exception as error:  # noqa: BLE001
+            return _refusal(error)
+        if scope["status"] in _CLOSED_NO_ITEM:
+            return _reply(200, "SESSION_ENDED", text=vb_text.ENDED_TEXT)
+        if scope.get("pending") and scope.get("active_op_id") is None:
+            return await self._settle(scope, after_h1=False)  # E left it to H2 (T49)
+        return self._state_reply(scope)
 
 
 class RecoveryWorker:
@@ -351,7 +570,23 @@ class Sweepers:
         raise NotImplementedError(SKELETON)
 
     async def sweep_handoff(self) -> int:
-        raise NotImplementedError(SKELETON)
+        """SW handoff: null-target calls (this clinic only, FOR UPDATE SKIP LOCKED in the
+        gateway), attempt 1 per candidate, until none is eligible. Returns the number of
+        candidates whose H2 COMMITTED. A failing candidate ends the pass (its marker stays for
+        a later sweep), so a repeatedly failing candidate never loops."""
+        done: set[str] = set()
+        for _ in range(_SWEEP_MAX):
+            try:
+                out = await self.gateways.call(_GW_SWEEP_HANDOFF, {
+                    "clinic_id": self.clinic_id, "now": _iso(self.clock()), "session_id": None,
+                    "worker_id": self.worker_id, "attempt": 1})
+            except Exception:  # noqa: BLE001 - rolled back; retried by a later pass
+                break
+            sid = out.get("session_id")
+            if not out.get("processed") or sid is None or sid in done:
+                break
+            done.add(str(sid))
+        return len(done)
 
     async def sweep_late(self) -> int:
         raise NotImplementedError(SKELETON)

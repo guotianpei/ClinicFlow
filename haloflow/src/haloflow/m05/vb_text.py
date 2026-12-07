@@ -38,15 +38,28 @@ def confirmation_text(read_back: Appointment, time_zone: str) -> str:
     raise NotImplementedError(SKELETON)
 
 
+#: CP2 synthetic draft sentences (the same bytes the test-owned table pins for op responses)
+CALLBACK_SENTENCE: Final = "A staff member will call you back {callback}."
+NO_TIME_SENTENCE: Final = "A staff member will call you back."
+UNAVAILABLE_TEXT: Final = "Sorry, I can't complete that right now. Please try again shortly."
+VERIFY_PROMPT_TEXT: Final = "Please confirm your date of birth."
+NOT_VERIFIED_TEXT: Final = "I need to confirm who you are first."
+VERIFIED_TEXT: Final = "Thank you, you're confirmed."
+ENDED_TEXT: Final = "Thank you for calling. Goodbye."
+QUEUED_TEXT: Final = "I've noted your request."
+
+
 def pending_text(callback_text: str | None) -> str:
     """PENDING_STAFF: the configured callback time only when configured (T25), and only after
     the item has committed (the caller guarantees the order)."""
-    raise NotImplementedError(SKELETON)
+    if callback_text is None:
+        return NO_TIME_SENTENCE
+    return CALLBACK_SENTENCE.format(callback=callback_text)
 
 
 def temporarily_unavailable_text() -> str:
     """No promise, no time, no booking claim (v1r5 5.4)."""
-    raise NotImplementedError(SKELETON)
+    return UNAVAILABLE_TEXT
 
 
 def staff_item_text(reason: str, *, may_land_late: bool, appointment_ref: str | None) -> str:

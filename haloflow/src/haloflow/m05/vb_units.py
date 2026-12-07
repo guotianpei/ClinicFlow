@@ -20,7 +20,9 @@ CP0 (relay 20261206T044448Z); structure corrections C1..C4
   The runtime role holds no table privilege; the owner holds exact DML; the trigger function
   is closed to PUBLIC.
 - t221..t238: one typed SECURITY DEFINER gateway per unit (C1), EXECUTE to the runtime only.
-  At CP0 every body raises `P0001 'VB1 skeleton'`.
+  At CP0 every body raised `P0001 'VB1 skeleton'`. CP2 implements session_open, verify_record,
+  handoff_request (H1), handoff_process (H2), session_end (E) and sweep_handoff (SW handoff);
+  the other twelve bodies remain the skeleton until their checkpoints.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from haloflow.m01.provisioning.roles import RUNTIME_ROLE
 from haloflow.m01.provisioning.units import UnitDefinition, UnitDefinitions
 from haloflow.m05.av_acl_units import HX1_TARGET as BASELINE_TARGET
 from haloflow.m05.reminder_units import _definition, _profile
+from haloflow.m05.vb_commands import COMMAND_KEYS
 
 SCHEMA_MIGRATION_ID: Final = "t220_m05_vb1_schema"
 VB1_TARGET: Final = 238
@@ -106,6 +109,9 @@ CREATE TABLE {schema}.m05_vb_call_sessions (
     line_id text NOT NULL REFERENCES {schema}.m05_vb_lines (line_id),
     status varchar(16) NOT NULL CHECK (status IN (__STATUSES__)),
     patient_ref text,
+    -- CP2 (Codex ALIGN 74ddd8a8): session-bound digest of the single lookup candidate's DOB;
+    -- unverified data, owner-only, never returned or logged (SYNTHETIC VERIFIER FIXTURE)
+    verify_digest char(64) CHECK (verify_digest ~ '^[0-9a-f]{64}$'),
     active_op_id uuid,
     last_op_id uuid,
     failures integer NOT NULL DEFAULT 0 CHECK (failures BETWEEN 0 AND 3),
@@ -309,7 +315,373 @@ _SKELETON_BODY: Final = (
     f"    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '{SKELETON_MESSAGE}';\n"
     "END;\n")
 
-GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _SKELETON_BODY)
+# --- CP2 gateway bodies (design claude_vb1-cp2-design + v1r1 delta; Codex ALIGN 74ddd8a8) -----
+#
+# Conventions shared by every CP2 body:
+# - every VB1 relation and helper is `{schema}`-qualified (T30e static + dynamic shadows);
+#   built-ins resolve through the pinned path (pg_catalog first); no dynamic SQL;
+# - a command whose top-level keys differ from `vb_commands.COMMAND_KEYS` is refused P0001
+#   VB_COMMAND_MALFORMED before anything is read (T30c's `{}` probe reaches the body);
+# - REQUEST_PATH: credential (token hash valid at `now`) -> line known -> line in the
+#   credential's set -> (session_open) body clinic -> session of the line's clinic. Each auth
+#   refusal is a distinct P0002 message; foreign, unknown and malformed session ids are the one
+#   scope refusal P0002 VB_NOT_FOUND. A refusal raises, so nothing persists;
+# - the session row is locked FOR UPDATE first (lock order session -> op -> obs, v1r5 5.1);
+# - every timestamp written is the command's `now` (deterministic; shadow equivalence);
+# - the internal scope output (2.1) is never forwarded in a reply (the orchestrator filters).
+
+_REQUEST_DECLARE: Final = r"""
+DECLARE
+    v_keys text[];
+    v_now timestamptz;
+    v_lines text[];
+    v_line text;
+    v_clinic text;
+    v_txt text;
+    v_sid uuid;
+    v_s record;
+    v_b record;
+    v_result jsonb;
+    v_kind text;
+    v_reason text;
+    v_digest text;
+    v_n integer := 0;
+    v_recorded boolean := false;
+    v_verified boolean := false;
+    v_created boolean := false;
+"""
+
+_WORKER_DECLARE: Final = r"""
+DECLARE
+    v_keys text[];
+    v_now timestamptz;
+    v_clinic text;
+    v_txt text;
+    v_sid uuid;
+    v_s record;
+    v_cb text;
+    v_attempt integer;
+    v_n integer := 0;
+    v_processed boolean := false;
+"""
+
+
+def _keys_check(gateway: str) -> str:
+    want = ", ".join(f"'{k}'" for k in sorted(COMMAND_KEYS[gateway]))
+    return r"""
+    IF pg_catalog.jsonb_typeof(p_command) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_keys
+      FROM pg_catalog.jsonb_object_keys(p_command) AS k;
+    IF v_keys IS DISTINCT FROM ARRAY[""" + want + r"""]::text[]
+       OR (p_command ->> 'now') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    v_now := (p_command ->> 'now')::timestamptz;
+"""
+
+
+_AUTH: Final = r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'auth') IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    SELECT c.line_ids INTO v_lines FROM {schema}.m05_vb_integrations AS c
+     WHERE c.token_sha256 = (p_command -> 'auth' ->> 'token_sha256')
+       AND c.valid_from <= v_now AND (c.valid_until IS NULL OR v_now < c.valid_until);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_UNAUTHENTICATED';
+    END IF;
+    v_line := p_command -> 'auth' ->> 'line_id';
+    SELECT l.clinic_id INTO v_clinic FROM {schema}.m05_vb_lines AS l WHERE l.line_id = v_line;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_UNKNOWN_LINE';
+    END IF;
+    IF NOT (v_line = ANY (v_lines)) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_LINE_NOT_PERMITTED';
+    END IF;
+"""
+
+_UUID_RE: Final = "'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'"
+
+_SESSION_ID: Final = r"""
+    v_txt := p_command ->> 'session_id';
+    IF v_txt IS NULL OR v_txt !~ """ + _UUID_RE + r""" THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    v_sid := v_txt::uuid;
+"""
+
+#: request path: the session of the authenticated line's clinic, locked
+_LOCK_SESSION: Final = _SESSION_ID + r"""
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+"""
+
+#: 2.1 internal scope (additive output): never forwarded in a reply, never logged
+_SCOPE: Final = r"""
+    SELECT * INTO v_b FROM {schema}.m05_vb_clinic_bindings AS b WHERE b.clinic_id = v_s.clinic_id;
+    v_result := pg_catalog.jsonb_build_object(
+        'session_id', v_s.session_id::text, 'clinic_id', v_s.clinic_id, 'status', v_s.status,
+        'patient_ref', v_s.patient_ref, 'active_op_id', v_s.active_op_id::text,
+        'pending', pg_catalog.to_jsonb(ARRAY(
+            SELECT r FROM pg_catalog.unnest(v_s.handoff_reasons) AS r
+            EXCEPT SELECT d FROM pg_catalog.unnest(v_s.handoff_done) AS d ORDER BY 1)),
+        'done', pg_catalog.to_jsonb(v_s.handoff_done),
+        'binding', pg_catalog.jsonb_build_object('practice_id', v_b.practice_id,
+                                                 'profile', v_b.profile) || v_b.binding,
+        'rules', v_b.rules, 'callback_text', v_b.callback_text);
+"""
+
+#: H1 effect: add one reason (never erased, R9), on the locked session row
+_ADD_REASON: Final = r"""
+    UPDATE {schema}.m05_vb_call_sessions AS s
+       SET handoff_reasons = CASE WHEN v_reason = ANY (s.handoff_reasons) THEN s.handoff_reasons
+                                  ELSE pg_catalog.array_append(s.handoff_reasons, v_reason) END,
+           last_activity_at = v_now
+     WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+    v_recorded := true;
+"""
+
+_SESSION_OPEN_BODY: Final = "".join((_REQUEST_DECLARE, "BEGIN", _keys_check("m05_vb_session_open"),
+                                     _AUTH, r"""
+    IF (p_command ->> 'body_clinic_id') IS NOT NULL
+       AND (p_command ->> 'body_clinic_id') IS DISTINCT FROM v_clinic THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_CLINIC_MISMATCH';
+    END IF;
+    v_txt := p_command ->> 'provider_call_id';
+    IF v_txt IS NULL OR pg_catalog.char_length(v_txt) NOT BETWEEN 1 AND 128 THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    INSERT INTO {schema}.m05_vb_call_sessions AS s (session_id, clinic_id, provider_call_id,
+        line_id, status, opened_at, last_activity_at)
+    VALUES (pg_catalog.gen_random_uuid(), v_clinic, v_txt, v_line, 'OPEN', v_now, v_now)
+    ON CONFLICT (clinic_id, provider_call_id) DO NOTHING
+    RETURNING * INTO v_s;
+    v_created := FOUND;
+    IF NOT v_created THEN  -- the same call opened again: its existing session (idempotent)
+        SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+         WHERE s.clinic_id = v_clinic AND s.provider_call_id = v_txt FOR UPDATE;
+    END IF;
+""", _SCOPE, r"""
+    RETURN v_result || pg_catalog.jsonb_build_object('created', v_created);
+END;
+"""))
+
+#: verify_record result kinds (vb_commands amendment, CP2): LOOKUP (read-only scope check),
+#: CANDIDATES (single candidate hint + verify digest, unverified), DOB_CHECK (SYNTHETIC VERIFIER
+#: FIXTURE: digest equality, verifies the stored hint), the trusted internal VERIFIED, and the
+#: five reason-committing kinds (H1 effect only: no item, no finalisation here).
+_REASON_OF_KIND: Final = (("UNKNOWN_CALLER", "unknown_caller"), ("SHARED_PHONE", "shared_phone"),
+                          ("VERIFY_FAILED", "verification_failed"),
+                          ("VERIFY_DECLINED", "verification_declined"),
+                          ("NEW_PATIENT", "new_patient"))
+_HEX64_RE: Final = "'^[0-9a-f]{64}$'"
+
+_VERIFY_RECORD_BODY: Final = "".join((_REQUEST_DECLARE, "BEGIN",
+                                      _keys_check("m05_vb_verify_record"), _AUTH, _LOCK_SESSION,
+                                      r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'result') IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    v_kind := p_command -> 'result' ->> 'kind';
+    v_reason := CASE v_kind """ + " ".join(f"WHEN '{k}' THEN '{r}'" for k, r in _REASON_OF_KIND)
+                                      + r""" END;
+    IF v_kind = 'LOOKUP' THEN
+        NULL;  -- read-only: the lock is taken, nothing is written (not even last_activity_at)
+    ELSIF v_kind = 'CANDIDATES' THEN
+        v_txt := p_command -> 'result' ->> 'patient_ref';
+        v_digest := p_command -> 'result' ->> 'verify_digest';
+        IF v_txt IS NULL OR pg_catalog.char_length(v_txt) NOT BETWEEN 1 AND 128
+           OR (v_digest IS NOT NULL AND v_digest !~ """ + _HEX64_RE + r""") THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+        END IF;
+        IF v_s.status = 'OPEN' THEN  -- an UNVERIFIED hint; never a verified identity
+            UPDATE {schema}.m05_vb_call_sessions AS s
+               SET patient_ref = v_txt, verify_digest = v_digest, last_activity_at = v_now
+             WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+            v_recorded := true;
+        END IF;
+    ELSIF v_kind = 'DOB_CHECK' THEN
+        v_digest := p_command -> 'result' ->> 'digest';
+        IF v_digest IS NULL OR v_digest !~ """ + _HEX64_RE + r""" THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+        END IF;
+        IF v_s.status = 'OPEN' THEN
+            IF v_s.patient_ref IS NOT NULL AND v_s.verify_digest IS NOT NULL
+               AND v_s.verify_digest = v_digest THEN
+                UPDATE {schema}.m05_vb_call_sessions AS s
+                   SET status = 'VERIFIED', verify_digest = NULL, last_activity_at = v_now
+                 WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+                v_recorded := true;
+                v_verified := true;
+            ELSE
+                v_reason := 'verification_failed';
+""" + _ADD_REASON + r"""
+            END IF;
+        END IF;
+    ELSIF v_kind = 'VERIFIED' THEN  -- trusted internal result (direct-gateway contract)
+        v_txt := p_command -> 'result' ->> 'patient_ref';
+        IF v_txt IS NULL OR pg_catalog.char_length(v_txt) NOT BETWEEN 1 AND 128 THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+        END IF;
+        IF v_s.status = 'OPEN' THEN
+            UPDATE {schema}.m05_vb_call_sessions AS s
+               SET status = 'VERIFIED', patient_ref = v_txt, verify_digest = NULL,
+                   last_activity_at = v_now
+             WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+            v_recorded := true;
+            v_verified := true;
+        END IF;
+    ELSIF v_reason IS NOT NULL THEN
+        IF v_s.status = 'OPEN' THEN
+""" + _ADD_REASON + r"""
+        END IF;
+    ELSE
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+""", _SCOPE, r"""
+    RETURN v_result || pg_catalog.jsonb_build_object('result', v_kind, 'recorded', v_recorded,
+                                                     'verified', v_verified);
+END;
+"""))
+
+_HANDOFF_REQUEST_BODY: Final = "".join((_REQUEST_DECLARE, "BEGIN",
+                                        _keys_check("m05_vb_handoff_request"), _AUTH,
+                                        _LOCK_SESSION, r"""
+    v_reason := p_command ->> 'reason';
+    IF v_reason IS NULL OR NOT (v_reason = ANY (ARRAY[""" + _in(HANDOFF_REASONS) + r"""])) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    -- H1: commit the reason only. A session closed without staff stays closed (no reopen).
+    IF v_s.status NOT IN ('DECLINED', 'REFUSED', 'ABANDONED') THEN
+""" + _ADD_REASON + r"""
+    END IF;
+""", _SCOPE, r"""
+    RETURN v_result || pg_catalog.jsonb_build_object('recorded', v_recorded);
+END;
+"""))
+
+_SESSION_END_BODY: Final = "".join((_REQUEST_DECLARE, "BEGIN", _keys_check("m05_vb_session_end"),
+                                    _AUTH, _LOCK_SESSION, r"""
+    v_kind := p_command ->> 'kind';
+    IF v_kind IS NULL OR v_kind NOT IN ('done', 'declined', 'disconnect') THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    -- E (v1r5 5.2): terminal no-op; BOOKING records the request for the finalizer; OPEN or
+    -- VERIFIED with a pending reason is a no-op (H2 or SW handoff finalises); otherwise close.
+    IF v_s.status = 'BOOKING' THEN
+        UPDATE {schema}.m05_vb_call_sessions AS s
+           SET end_requested = COALESCE(s.end_requested, v_kind),
+               end_requested_at = COALESCE(s.end_requested_at, v_now), last_activity_at = v_now
+         WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+        v_recorded := true;
+    ELSIF v_s.status IN ('OPEN', 'VERIFIED') AND v_s.handoff_reasons <@ v_s.handoff_done THEN
+        UPDATE {schema}.m05_vb_call_sessions AS s
+           SET status = CASE WHEN v_kind = 'disconnect' THEN 'ABANDONED' ELSE 'DECLINED' END,
+               outcome_mode = 'SIMULATED', finalized_at = v_now, last_activity_at = v_now
+         WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+        v_recorded := true;
+    END IF;
+""", _SCOPE, r"""
+    RETURN v_result || pg_catalog.jsonb_build_object('recorded', v_recorded);
+END;
+"""))
+
+
+def _h2(gateway: str) -> str:
+    """H2 on the locked session `v_s`: rechecked under the lock (pointer null, reasons
+    pending); then the item seam, the deduplicated item inserts, the done reasons and the
+    finalisation of OPEN / VERIFIED only, all in this one transaction (an item fault rolls all
+    of it back and the committed marker stays)."""
+    return r"""
+    IF v_s.active_op_id IS NULL AND NOT (v_s.handoff_reasons <@ v_s.handoff_done) THEN
+        SELECT b.callback_text INTO v_cb FROM {schema}.m05_vb_clinic_bindings AS b
+         WHERE b.clinic_id = v_s.clinic_id;
+        PERFORM {schema}.vb_item_fault('""" + gateway + r"""', v_attempt);
+        INSERT INTO {schema}.m05_vb_items AS i (item_id, clinic_id, session_id, reason,
+            discriminator, callback_text, created_at)
+        SELECT pg_catalog.gen_random_uuid(), v_s.clinic_id, v_s.session_id, r, '', v_cb, v_now
+          FROM pg_catalog.unnest(v_s.handoff_reasons) AS r
+         WHERE NOT (r = ANY (v_s.handoff_done))
+        ON CONFLICT (session_id, reason, discriminator) DO NOTHING;
+        GET DIAGNOSTICS v_n = ROW_COUNT;
+        UPDATE {schema}.m05_vb_call_sessions AS s
+           SET handoff_done = s.handoff_reasons,
+               status = CASE WHEN s.status IN ('OPEN', 'VERIFIED') THEN 'PENDING_STAFF'
+                             ELSE s.status END,
+               outcome_mode = CASE WHEN s.status IN ('OPEN', 'VERIFIED') THEN 'SIMULATED'
+                                   ELSE s.outcome_mode END,
+               finalized_at = CASE WHEN s.status IN ('OPEN', 'VERIFIED') THEN v_now
+                                   ELSE s.finalized_at END
+         WHERE s.session_id = v_s.session_id RETURNING * INTO v_s;
+        v_processed := true;
+    ELSE
+        SELECT b.callback_text INTO v_cb FROM {schema}.m05_vb_clinic_bindings AS b
+         WHERE b.clinic_id = v_s.clinic_id;
+    END IF;
+    RETURN pg_catalog.jsonb_build_object(
+        'session_id', v_s.session_id::text, 'status', v_s.status, 'processed', v_processed,
+        'items', v_n, 'active_op_id', v_s.active_op_id::text,
+        'pending', pg_catalog.to_jsonb(ARRAY(
+            SELECT r FROM pg_catalog.unnest(v_s.handoff_reasons) AS r
+            EXCEPT SELECT d FROM pg_catalog.unnest(v_s.handoff_done) AS d ORDER BY 1)),
+        'done', pg_catalog.to_jsonb(v_s.handoff_done), 'callback_text', v_cb);
+END;
+"""
+
+
+_WORKER_HEAD: Final = r"""
+    v_clinic := p_command ->> 'clinic_id';
+    v_attempt := (p_command ->> 'attempt')::integer;
+    IF v_clinic IS NULL OR (p_command ->> 'worker_id') IS NULL OR v_attempt IS NULL
+       OR v_attempt < 1 THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+"""
+
+_WORKER_LOCK: Final = _SESSION_ID + r"""
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+"""
+
+_HANDOFF_PROCESS_BODY: Final = "".join((_WORKER_DECLARE, "BEGIN",
+                                        _keys_check("m05_vb_handoff_process"), _WORKER_HEAD,
+                                        _WORKER_LOCK, _h2("m05_vb_handoff_process")))
+
+_SWEEP_HANDOFF_BODY: Final = "".join((_WORKER_DECLARE, "BEGIN",
+                                      _keys_check("m05_vb_sweep_handoff"), _WORKER_HEAD, r"""
+    IF (p_command ->> 'session_id') IS NULL THEN
+        -- null target: the next eligible candidate of THIS clinic only (R14)
+        SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+         WHERE s.clinic_id = v_clinic AND s.active_op_id IS NULL
+           AND NOT (s.handoff_reasons <@ s.handoff_done)
+         ORDER BY s.last_activity_at, s.session_id
+         LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('session_id', NULL, 'processed', false,
+                                                 'items', 0);
+        END IF;
+    ELSE""", _WORKER_LOCK.replace("\n", "\n    "), r"""
+    END IF;
+""", _h2("m05_vb_sweep_handoff")))
+
+_CP2_BODIES: Final = {
+    "m05_vb_session_open": _SESSION_OPEN_BODY,
+    "m05_vb_verify_record": _VERIFY_RECORD_BODY,
+    "m05_vb_handoff_request": _HANDOFF_REQUEST_BODY,
+    "m05_vb_handoff_process": _HANDOFF_PROCESS_BODY,
+    "m05_vb_session_end": _SESSION_END_BODY,
+    "m05_vb_sweep_handoff": _SWEEP_HANDOFF_BODY,
+}
+
+GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _CP2_BODIES.get(name, _SKELETON_BODY))
                         for i, (name, _tx) in enumerate(GATEWAY_NAMES))
 assert not re.search(r"__[A-Z_]+__", T220_SQL)
 

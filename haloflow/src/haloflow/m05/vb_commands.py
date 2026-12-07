@@ -34,6 +34,16 @@ from typing import Final
 
 NOT_FOUND_SQLSTATE: Final = "P0002"
 NOT_FOUND_MESSAGE: Final = "VB_NOT_FOUND"
+#: CP2: request-path authentication refusals, raised in this order, each matched by its exact
+#: (SQLSTATE, message) pair (Codex CP2 design review, pin 3)
+AUTH_REFUSALS: Final = MappingProxyType({
+    ("P0002", "VB_UNAUTHENTICATED"): (401, "UNAUTHENTICATED"),
+    ("P0002", "VB_UNKNOWN_LINE"): (401, "UNKNOWN_LINE"),
+    ("P0002", "VB_LINE_NOT_PERMITTED"): (403, "LINE_NOT_PERMITTED"),
+    ("P0002", "VB_CLINIC_MISMATCH"): (403, "CLINIC_MISMATCH"),
+    ("P0002", "VB_NOT_FOUND"): (404, "SESSION_NOT_FOUND"),
+})
+MALFORMED_MESSAGE: Final = "VB_COMMAND_MALFORMED"
 ITEM_FAULT_MESSAGE: Final = "VB_ITEM_FAULT"
 STALE_LEASE_SQLSTATE: Final = "P0003"
 STALE_LEASE_MESSAGE: Final = "VB_STALE_LEASE"
@@ -46,6 +56,20 @@ COMMAND_KEYS: Final = MappingProxyType({
     "m05_vb_session_open": ("auth", "now", "provider_call_id", "body_clinic_id"),
     # result.kind in CANDIDATES | UNKNOWN_CALLER | SHARED_PHONE | VERIFIED | VERIFY_FAILED |
     # VERIFY_DECLINED | NEW_PATIENT; patient_ref set for VERIFIED only
+    # CP2 AMENDMENT (Codex ALIGN 74ddd8a8; keys unchanged, result kinds additive):
+    # - LOOKUP {kind}: the read-only scope check before any adapter call; takes the session
+    #   lock, writes nothing (not even last_activity_at);
+    # - CANDIDATES {kind, patient_ref, verify_digest}: the SINGLE lookup candidate, stored as an
+    #   UNVERIFIED hint with verify_digest = sha256("vb1-v1" US session_id US patient_ref US dob)
+    #   (US = 0x1f; null when the search returned no DOB);
+    # - DOB_CHECK {kind, digest}: SYNTHETIC VERIFIER FIXTURE, not a verification policy; the
+    #   gateway compares digests under the lock: equal on an OPEN session with a hint -> VERIFIED
+    #   (patient_ref = the hint), otherwise verification_failed is committed;
+    # - VERIFIED {kind, patient_ref}: the trusted internal result (direct-gateway contract); the
+    #   HTTP verifier never produces it from untrusted input.
+    # Reason kinds commit the handoff reason only (H1 effect); items and PENDING_STAFF are H2's.
+    # The result carries the internal scope (clinic, binding, rules, callback_text, status,
+    # patient_ref, pending, done, active_op_id); it is never forwarded in a reply or logged.
     "m05_vb_verify_record": ("auth", "now", "session_id", "result"),
     # offers: [{handle_sha256, slot_ref, provider_id, department_id, location_id, start_utc,
     # end_utc, time_zone}] minted for the session's verified patient
@@ -85,6 +109,7 @@ ITEM_INSERTING: Final = ("m05_vb_book_record", "m05_vb_book_finalize_ok",
                          "m05_vb_late_finish", "m05_vb_sweep_abandon", "m05_vb_sweep_handoff")
 assert all("attempt" in COMMAND_KEYS[g] for g in ITEM_INSERTING)
 
-__all__ = ["COMMAND_KEYS", "ITEM_FAULT_MESSAGE", "ITEM_INSERTING", "NOT_FOUND_MESSAGE",
+__all__ = ["AUTH_REFUSALS", "COMMAND_KEYS", "ITEM_FAULT_MESSAGE", "ITEM_INSERTING",
+           "MALFORMED_MESSAGE", "NOT_FOUND_MESSAGE",
            "NOT_FOUND_SQLSTATE", "REQUEST_PATH", "STALE_LEASE_MESSAGE",
            "STALE_LEASE_SQLSTATE"]
