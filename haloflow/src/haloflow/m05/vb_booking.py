@@ -207,15 +207,16 @@ PAUSE_POINTS: Final = (
     "recovery_after_attribution",  # X25: R classified, finalization not yet called
     "late_between_claim_and_finish",  # T59 restart: LP-claim committed, LP-finish not yet
     "h1_committed",            # T50: H1 committed, H2 not yet called
-    "before_finalize_retry",   # T68 F-unres (Codex CP0 F3): F-unres rolled back once, retry not yet
+    "before_finalize_retry",   # T68 (Codex CP0 F3, v1r1 R1): F-ok / F-unres rolled back once, retry not yet
     "late_before_finish",      # T59 / F7: LP lease re-check passed after read, LP-finish not yet
 )
 #: Leases are taken from the command's `now` (the service clock), 30 s (v1r5 5.2).
 LEASE_SECONDS: Final = 30
 #: Late observation retry backoff after the third failed attempt (Codex CP0 F7): delay before
 #: attempt n (n >= 4) is min(BASE * 2 ** (n - 4), CAP) seconds. An observation with `attempts`
-#: = a is eligible for LP-claim when its lease is free or `now >= lease_until +
-#: late_backoff_seconds(a + 1)`. Observations are never dropped.
+#: = a is eligible for LP-claim when its lease is free or `now > lease_until +
+#: late_backoff_seconds(a + 1)` (strict, as v1r5 LP-claim `lease_until < now`; v1r2, Codex CP0
+#: v1r1 R2). Observations are never dropped.
 LATE_BACKOFF_BASE_SECONDS: Final = 60
 LATE_BACKOFF_CAP_SECONDS: Final = 900
 #: Health metric: PENDING late observations older than this are counted as aged (F7).

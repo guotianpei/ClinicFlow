@@ -74,10 +74,12 @@ COMMAND_KEYS: Final = MappingProxyType({
 })
 
 #: gateways whose transaction may insert an item (each calls `vb_item_fault` first)
-#: (handoff items are created by H2 `handoff_process`, never by verify_record / H1)
-ITEM_INSERTING: Final = ("m05_vb_book_record", "m05_vb_book_finalize_unresolved",
-                         "m05_vb_handoff_process", "m05_vb_late_finish",
-                         "m05_vb_sweep_abandon", "m05_vb_sweep_handoff")
+#: (handoff items are created by H2 `handoff_process`, never by verify_record / H1; F-ok
+#: inserts items for all pending reasons, v1r5 5.2 - added in v1r2, Codex CP0 v1r1 R1;
+#: sweep_abandon inserts none by its precondition but keeps the seam call)
+ITEM_INSERTING: Final = ("m05_vb_book_record", "m05_vb_book_finalize_ok",
+                         "m05_vb_book_finalize_unresolved", "m05_vb_handoff_process",
+                         "m05_vb_late_finish", "m05_vb_sweep_abandon", "m05_vb_sweep_handoff")
 assert all("attempt" in COMMAND_KEYS[g] for g in ITEM_INSERTING)
 
 __all__ = ["COMMAND_KEYS", "ITEM_FAULT_MESSAGE", "ITEM_INSERTING", "NOT_FOUND_MESSAGE",

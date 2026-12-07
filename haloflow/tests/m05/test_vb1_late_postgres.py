@@ -307,50 +307,157 @@ def test_vb1_t59_lp_finish_fault_or_restart_then_processed_once(
 # --- SW late lifecycle (v1r5 5.2 SW late; Codex CP0 F7) ------------------------------------------
 
 
+#: v1r2 (Codex CP0 v1r1 R2): the schedule is driven from the RECORDED lease_until, never from
+#: elapsed sweep time. Frozen eligibility rule (vb_booking.LATE_BACKOFF_*): an observation with
+#: `attempts` = a whose failed LP-finish left lease_until = L is claimable iff
+#: now > L + backoff(a + 1), strict (v1r5 LP-claim: lease_until < now), where backoff(n) = 0
+#: for n <= 3, else min(60 * 2 ** (n - 4), 900). A claim sets lease_until = now + 30 s.
+_LATE_TARGET_ATTEMPTS = 11      # crosses the cap (attempt 8 onwards waits 900 s)
+
+
+def _ref_backoff(n: int) -> int:
+    return 0 if n <= 3 else min(60 * 2 ** (n - 4), 900)
+
+
+async def _drive_late_schedule(sweep: Any, read: Any, set_now: Any, now: Any,
+                               target: int = _LATE_TARGET_ATTEMPTS) -> list[tuple[str, int]]:
+    """The integration oracle, shared by the PG row and the live control. `read()` returns
+    (status, attempts, lease_until). Each step asserts at its own instant: one second before
+    the eligible instant and AT it (strict rule: neither claims), then one second after (exactly
+    one new attempt, lease_until = now + 30 s). Returns the (instant label, attempts) trail."""
+    from datetime import timedelta
+
+    trail: list[tuple[str, int]] = []
+    await sweep()                                   # attempt 1 (fresh observation)
+    status, a, lease = read()
+    assert (status, a) == ("PENDING", 1), f"first sweep: {(status, a)}"
+    assert lease == now() + timedelta(seconds=30), f"attempt 1 lease_until {lease}"
+    trail.append(("first", a))
+    while a < target:
+        eligible = lease + timedelta(seconds=_ref_backoff(a + 1))
+        for label, at in (("before", eligible - timedelta(seconds=1)), ("at", eligible)):
+            set_now(at)
+            await sweep()
+            s2, a2, l2 = read()
+            assert (s2, a2, l2) == ("PENDING", a, lease), (
+                f"attempt {a + 1} claimed {label} its eligible instant L+{_ref_backoff(a + 1)}s:"
+                f" {(s2, a2)}")
+            trail.append((label, a2))
+        set_now(eligible + timedelta(seconds=1))
+        await sweep()
+        s2, a2, l2 = read()
+        assert (s2, a2) == ("PENDING", a + 1), (
+            f"attempt {a + 1} not claimed 1 s after L+{_ref_backoff(a + 1)}s: {(s2, a2)}")
+        assert l2 == now() + timedelta(seconds=30), f"attempt {a + 1} lease_until {l2}"
+        trail.append(("after", a2))
+        a, lease = a2, l2
+    return trail
+
+
 def test_vb1_sw_late_backoff_after_three_attempts_and_never_dropped(install: v.VB1Install,
                                                                      sim: Any,
                                                                      clock: v.FakeClock) -> None:
-    """With LP-finish failing on every sweep: attempts 1-3 retry as soon as the lease expires;
-    attempt 4 waits for the 60 s backoff (eligible at lease_until + 60 s) and attempt 5 for
-    120 s; the observation is never dropped (still PENDING after many attempts, capped
-    backoff); after the fault clears it is processed exactly once."""
-    from haloflow.m05.vb_booking import LATE_BACKOFF_CAP_SECONDS
+    """With LP-finish failing on every sweep, the lease-driven oracle above walks attempts 1 to
+    11 (just-before / at / after each eligible instant; attempts 2-3 at lease expiry, 4 at
+    L+60 s, 5 at L+120 s, ..., 8-11 at the 900 s cap); the observation is never dropped. After
+    the fault clears, one sweep past the next eligible instant processes it exactly once."""
+    from datetime import timedelta
 
     sweeper = v.sweepers(install, sim, clock, "s1")
 
-    async def go() -> tuple[str, str, list[int]]:
+    async def go() -> tuple[str, str]:
         sid, op = await _failed_op_with_booked_obs(install, sim, clock)
         v.set_hook(install, "m05_vb_late_finish", 1)
-        seen: list[int] = []
-        for _ in range(3):
-            await sweeper.sweep_late()
-            seen.append(_obs_lease(install, op)[0][1])
-            _expire(clock)
-        await sweeper.sweep_late()          # +31 s after attempt 3: inside the 60 s backoff
-        seen.append(_obs_lease(install, op)[0][1])
-        clock.advance(seconds=30)           # lease_until + 61 s: attempt 4
-        await sweeper.sweep_late()
-        seen.append(_obs_lease(install, op)[0][1])
-        clock.advance(seconds=31 + 60)      # lease_until + 91 s < + 120 s: still backed off
-        await sweeper.sweep_late()
-        seen.append(_obs_lease(install, op)[0][1])
-        clock.advance(seconds=30)           # lease_until + 121 s: attempt 5
-        await sweeper.sweep_late()
-        seen.append(_obs_lease(install, op)[0][1])
-        for _ in range(6):                  # many more attempts at the cap: never dropped
-            clock.advance(seconds=31 + LATE_BACKOFF_CAP_SECONDS)
-            await sweeper.sweep_late()
-        assert _obs_lease(install, op)[0][:2] == ("PENDING", 11)
-        v.set_hook(install, "m05_vb_late_finish", 0)
-        clock.advance(seconds=31 + LATE_BACKOFF_CAP_SECONDS)
-        await sweeper.sweep_late()
-        return sid, op, seen
 
-    sid, op, seen = run(go())
-    assert seen == [1, 2, 3, 3, 4, 4, 5], seen
+        def read() -> tuple[str, int, Any]:
+            rows = v.q(install, "SELECT status, attempts, lease_until FROM"
+                       " {schema}.m05_vb_late_observations WHERE op_id = %s", (op,))
+            assert len(rows) == 1, rows
+            return rows[0][0], rows[0][1], rows[0][2]
+
+        def set_now(at: Any) -> None:
+            clock.now = at
+
+        await _drive_late_schedule(sweeper.sweep_late, read, set_now, clock)
+        _status, a, lease = read()
+        v.set_hook(install, "m05_vb_late_finish", 0)
+        clock.now = lease + timedelta(seconds=_ref_backoff(a + 1) + 1)
+        await sweeper.sweep_late()
+        return sid, op
+
+    sid, op = run(go())
     assert [(o["status"], o["attempts"], o["disposition"]) for o in _obs(install, op)] == [
-        ("PROCESSED", 12, "LATE_WRITE")]
+        ("PROCESSED", _LATE_TARGET_ATTEMPTS + 1, "LATE_WRITE")]
     assert sorted(v.items(install, sid)).count(("late_write_after_resolution", "APPT-LATE-1")) == 1
+
+
+class _RefLateObs:
+    """In-memory model for the live schedule control. `rule(a, lease, claimed_at, now)` decides
+    claimability; the correct rule is the frozen one above."""
+
+    def __init__(self, clock: v.FakeClock, rule: Any, drop_after: int | None = None) -> None:
+        self.clock, self.rule, self.drop_after = clock, rule, drop_after
+        self.status, self.attempts, self.lease, self.claimed_at = "PENDING", 0, None, None
+
+    async def sweep(self) -> None:
+        from datetime import timedelta
+
+        now = self.clock()
+        if self.status != "PENDING":
+            return
+        if self.drop_after is not None and self.attempts >= self.drop_after:
+            self.status = "DROPPED"
+            return
+        if self.lease is None or self.rule(self.attempts, self.lease, self.claimed_at, now):
+            self.attempts += 1
+            self.lease, self.claimed_at = now + timedelta(seconds=30), now
+            # LP-finish faulted: rolls back, lease stays held
+
+    def read(self) -> tuple[str, int, Any]:
+        return self.status, self.attempts, self.lease
+
+
+def test_vb1_sw_late_backoff_schedule_control() -> None:
+    """Live control for the oracle above (Codex CP0 v1r1 R2): the frozen rule passes; each
+    defective rule is rejected AT the step it breaks."""
+    from datetime import timedelta
+
+    def drive(rule: Any, drop_after: int | None = None) -> list[tuple[str, int]]:
+        clock = v.FakeClock()
+        obs = _RefLateObs(clock, rule, drop_after)
+
+        def set_now(at: Any) -> None:
+            clock.now = at
+
+        return asyncio.run(_drive_late_schedule(obs.sweep, obs.read, set_now, clock))
+
+    def correct(a: int, lease: Any, _c: Any, now: Any) -> bool:
+        return bool(now > lease + timedelta(seconds=_ref_backoff(a + 1)))
+
+    trail = drive(correct)
+    assert trail[-1] == ("after", _LATE_TARGET_ATTEMPTS) and len(trail) == 1 + 3 * 10
+
+    bad = {
+        "no backoff": (lambda a, lease, _c, now: now > lease, "attempt 4 claimed before"),
+        "inclusive boundary": (lambda a, lease, _c, now:
+                               now >= lease + timedelta(seconds=_ref_backoff(a + 1)),
+                               "attempt 2 claimed at"),
+        "from claim time (v1r1 arithmetic)": (
+            lambda a, _l, claimed, now: now > claimed + timedelta(seconds=_ref_backoff(a + 1)),
+            "attempt 2 claimed before"),
+        "uncapped": (lambda a, lease, _c, now:
+                     now > lease + timedelta(seconds=60 * 2 ** max(a - 3, 0) if a >= 3 else 0),
+                     "attempt 8 not claimed"),
+        "backoff from attempt 1": (lambda a, lease, _c, now:
+                                   now > lease + timedelta(seconds=60 * a),
+                                   "attempt 2 not claimed"),
+    }
+    for name, (rule, msg) in bad.items():
+        with pytest.raises(AssertionError, match=msg):
+            drive(rule)
+            pytest.fail(f"defective rule passed: {name}")
+    with pytest.raises(AssertionError, match="attempt 6 claimed before|not claimed"):
+        drive(correct, drop_after=5)
 
 
 def test_vb1_sw_late_aged_pending_health_metric(install: v.VB1Install, sim: Any,

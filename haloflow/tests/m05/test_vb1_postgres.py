@@ -872,6 +872,8 @@ def test_vb1_t52a_t68_item_fault_retried_in_place_persists_once(
                 assert body(pre)["kind"] == "OP_REJECTED" and body(pre)["retryable"], pre
         v.assert_session(install, sid, status="VERIFIED", failures=2 if branch == "iii" else 0)
         before = int(v.session_row(install, sid)["failures"])
+        book_before = sim.calls["book"]  # v1r2 (Codex R1): pre-final counter, delta oracle
+        assert book_before == (2 if branch == "iii" else 0), book_before
         o = await offer(svc, sid)
         task = await _held_book(svc, p, sid, o, cop="op-final")
         try:
@@ -893,16 +895,21 @@ def test_vb1_t52a_t68_item_fault_retried_in_place_persists_once(
         finally:
             await v.settle(task)
         terminal_at = v.op_row(install, op)["terminal_at"]
+        book_after_final = sim.calls["book"]
         replay = await book(other, sid, o, cop="op-final")
         return {"sid": sid, "op": op, "before": before, "mid": mid, "reply": reply,
-                "replay": replay, "terminal_at": terminal_at}
+                "replay": replay, "terminal_at": terminal_at, "book_before": book_before,
+                "book_after_final": book_after_final}
 
     r = run(go())
     sid, op, before, mid = r["sid"], r["op"], r["before"], r["mid"]
+    book_before = r["book_before"]
     assert mid["op"] == ("INTENT", None, None), f"after the faulted attempt: {mid['op']}"
     assert mid["row"]["failures"] == before, "failures changed by a rolled-back attempt"
     assert mid["row"]["active_op_id"] == op and mid["row"]["status"] == "BOOKING"
-    assert mid["items"] == set() and mid["book"] == 1
+    assert mid["items"] == set()
+    assert mid["book"] == book_before + 1, ("one book call by the held attempt", mid["book"])
+    assert r["book_after_final"] == book_before + 1, "the in-place retry re-called book"
     kind = "OP_CONFLICT" if result == "conflict" else "OP_REJECTED"
     v.assert_op_response(r["reply"].body, kind=kind, retryable=False,
                          session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
@@ -913,6 +920,7 @@ def test_vb1_t52a_t68_item_fault_retried_in_place_persists_once(
     assert final["terminal_at"] == r["terminal_at"] is not None  # stable across the replay
     v.assert_session(install, sid, status="PENDING_STAFF", failures=before + 1)
     v.assert_items(install, sid, {(want_reason, "")})
+    assert sim.calls["book"] == book_before + 1, "the replay re-called book"
     assert sim.calls["book"] == (3 if branch == "iii" else 1)
     assert v.q(install, "SELECT count(*) FROM {schema}.m05_vb_late_observations") == [(0,)]
 
@@ -956,6 +964,61 @@ def test_vb1_t68_f_unres_item_fault_never_increments_failures(install: v.VB1Inst
     assert v.stored_response(install, r["op"]) == r["reply"].body
     v.assert_session(install, r["sid"], status="PENDING_STAFF", failures=0)
     v.assert_items(install, r["sid"], {("write_unconfirmed_readback", "")})
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_vb1_t68_f_ok_item_fault_retried_in_place(install: v.VB1Install, sim: Any,
+                                                  clock: v.FakeClock, profile: str) -> None:
+    """v1r2 (Codex CP0 v1r1 R1): F-ok inserts items for pending reasons, so it is on the
+    item-fault seam too. H1 staff_request commits while the booking is held after L; F-ok's
+    item insert is faulted on attempt 1. Held at before_finalize_retry another connection
+    sees op WRITTEN, no response, pointer kept, no items, one book call. After release:
+    BOOKED_VERIFIED once, items {staff_request}, pointer null, failures 0, replay identical
+    and no further book call."""
+    p = v.Pauses()
+    svc = v.service(install, sim, clock, pause=p)
+    other = v.service(install, sim, clock, "w2")
+
+    async def go() -> dict[str, Any]:
+        sid = await verified(svc)
+        o = await offer(svc, sid)
+        task = await _held_book(svc, p, sid, o)
+        try:
+            op = v.op_id_of(install, sid, "op-1")
+            h1 = await other.handoff(v.auth(), sid, "staff_request")
+            assert h1.status == 200, h1
+            v.assert_session(install, sid, status="BOOKING",
+                             pending=frozenset({"staff_request"}))
+            v.set_hook(install, "m05_vb_book_finalize_ok", 1)
+            p.hold("before_finalize_retry")
+            p.release("after_lease_check")
+            await asyncio.wait_for(p.reached("before_finalize_retry"), 20)
+            mid = {"op": _op_state(install, op), "row": v.session_row(install, sid),
+                   "items": v.items(install, sid), "book": sim.calls["book"]}
+            p.release("before_finalize_retry")
+            reply = await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
+        book_after = sim.calls["book"]
+        replay = await book(other, sid, o)
+        return {"sid": sid, "op": op, "mid": mid, "reply": reply, "replay": replay,
+                "book_after": book_after}
+
+    r = run(go())
+    assert r["mid"]["op"] == ("WRITTEN", None, None), r["mid"]["op"]
+    assert r["mid"]["row"]["active_op_id"] == r["op"] and r["mid"]["row"]["status"] == "BOOKING"
+    assert r["mid"]["row"]["failures"] == 0
+    assert r["mid"]["items"] == set() and r["mid"]["book"] == 1
+    v.assert_op_response(r["reply"].body, kind="OP_BOOKED", retryable=False,
+                         session_after="BOOKED_VERIFIED", callback=v.CALLBACK, op_id=r["op"],
+                         client_op_id="op-1",
+                         confirmation=_confirmation(sim, "2027-03-15T10:30:00-04:00"))
+    assert v.op_row(install, r["op"])["state"] == "VERIFIED"
+    assert v.stored_response(install, r["op"]) == r["reply"].body == r["replay"].body
+    assert r["book_after"] == 1 and sim.calls["book"] == 1, "F-ok retry or replay re-called book"
+    v.assert_session(install, r["sid"], status="BOOKED_VERIFIED", failures=0)
+    assert v.session_row(install, r["sid"])["active_op_id"] is None
+    v.assert_items(install, r["sid"], {("staff_request", "")})
 
 
 # --- T27 (service level) / T33': isolation and no holds -----------------------------------------

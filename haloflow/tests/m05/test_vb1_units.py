@@ -451,6 +451,50 @@ def test_vb1_late_backoff_control() -> None:
         _check_backoff(lambda n: 60 * n)  # backs off from the first attempt
 
 
+# --- item-inserting seam inventory (v1r5 5.2; Codex CP0 v1r1 R1) ------------------------------
+
+#: written independently from the v1r5 section 5.2 transaction table, NOT from ITEM_INSERTING:
+#: B2 (F-fail i/iii), F-ok (pending reasons), F-unres (write_unconfirmed_* + pending), H2,
+#: LP-finish (LO rule item), SW handoff (= H2). SW abandon inserts nothing by its precondition
+#: (no pending reasons) but carries `attempt` and calls the seam; it is a tolerated superset.
+_ITEM_INSERTERS_BY_CONTRACT = frozenset({
+    "m05_vb_book_record", "m05_vb_book_finalize_ok", "m05_vb_book_finalize_unresolved",
+    "m05_vb_handoff_process", "m05_vb_late_finish", "m05_vb_sweep_handoff"})
+_SEAM_SUPERSET_ALLOWED = frozenset({"m05_vb_sweep_abandon"})
+
+
+def _check_item_inventory(inserting: tuple[str, ...], keys: dict[str, tuple[str, ...]]) -> None:
+    got = set(inserting)
+    missing = _ITEM_INSERTERS_BY_CONTRACT - got
+    assert not missing, f"item-inserting inventory misses {sorted(missing)}"
+    extra = got - _ITEM_INSERTERS_BY_CONTRACT - _SEAM_SUPERSET_ALLOWED
+    assert not extra, f"item-inserting inventory names non-inserting gateways {sorted(extra)}"
+    lacking = sorted(g for g in got if "attempt" not in keys[g])
+    assert not lacking, f"item-inserting gateways lack the attempt key {lacking}"
+    carrying = {g for g, k in keys.items() if "attempt" in k}
+    assert carrying == got, f"attempt-carrying gateways {sorted(carrying ^ got)} differ"
+
+
+def test_vb1_item_inserting_inventory() -> None:
+    from haloflow.m05.vb_commands import COMMAND_KEYS, ITEM_INSERTING
+
+    _check_item_inventory(ITEM_INSERTING, dict(COMMAND_KEYS))
+
+
+def test_vb1_item_inserting_inventory_control() -> None:
+    from haloflow.m05.vb_commands import COMMAND_KEYS, ITEM_INSERTING
+
+    keys = dict(COMMAND_KEYS)
+    v1r1 = tuple(g for g in ITEM_INSERTING if g != "m05_vb_book_finalize_ok")  # the R1 defect
+    with pytest.raises(AssertionError, match="misses.*m05_vb_book_finalize_ok"):
+        _check_item_inventory(v1r1, keys)
+    with pytest.raises(AssertionError, match="non-inserting.*m05_vb_late_receive"):
+        _check_item_inventory((*ITEM_INSERTING, "m05_vb_late_receive"), keys)
+    no_attempt = {**keys, "m05_vb_book_finalize_ok": ("clinic_id", "now", "op_id")}
+    with pytest.raises(AssertionError, match="lack the attempt key"):
+        _check_item_inventory(ITEM_INSERTING, no_attempt)
+
+
 # --- T08: the confirmation formatter reads the READ-BACK only (R10; Codex CP0 F7) -------------
 
 _READ_BACK = Appointment(
