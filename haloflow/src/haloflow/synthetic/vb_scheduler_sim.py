@@ -70,6 +70,50 @@ class AckLost(ConnectionError):
     """`ack_lost_after_commit`: the EMR committed, the caller never sees the result."""
 
 
+class SlotContention:
+    """Test seam (v1r2, Codex CP0 v1r1 R4): observable points inside `book`, keyed by op_ref.
+
+    - "entry": the call is inside `book` (counted), before the slot guard.
+    - "boundary": inside the slot guard, AFTER the occupancy check passed and BEFORE the
+      appointment is written - the check/write boundary two contenders must never share.
+
+    Every point records arrival (`reached`) and, while `hold(point)` is in force, blocks the
+    caller until `release(point, key)` or `release_all()`."""
+
+    def __init__(self) -> None:
+        self._arrived: dict[tuple[str, str], asyncio.Event] = {}
+        self._gates: dict[tuple[str, str], asyncio.Event] = {}
+        self._held: set[str] = set()
+        self.order: list[tuple[str, str]] = []
+
+    def _event(self, table: dict[tuple[str, str], asyncio.Event],
+               k: tuple[str, str]) -> asyncio.Event:
+        return table.setdefault(k, asyncio.Event())
+
+    def hold(self, point: str) -> None:
+        self._held.add(point)
+
+    def release(self, point: str, key: str) -> None:
+        self._event(self._gates, (point, key)).set()
+
+    def release_all(self) -> None:
+        self._held.clear()
+        for gate in self._gates.values():
+            gate.set()
+
+    def has_reached(self, point: str, key: str) -> bool:
+        return self._event(self._arrived, (point, key)).is_set()
+
+    async def reached(self, point: str, key: str) -> None:
+        await self._event(self._arrived, (point, key)).wait()
+
+    async def point(self, point: str, key: str) -> None:
+        self.order.append((point, key))
+        self._event(self._arrived, (point, key)).set()
+        if point in self._held:
+            await self._event(self._gates, (point, key)).wait()
+
+
 @dataclass
 class SimPatient:
     patient_ref: str
@@ -101,6 +145,12 @@ class VbSchedulerSim:
         self._lock = asyncio.Lock()
         self._seq = itertools.count(1)
         self.delay_gate: asyncio.Event | None = None  # `delay_commit`: book waits on it
+        self.contention: SlotContention | None = None  # R4 test seam (None: no effect)
+
+    def _slot_guard(self) -> asyncio.Lock:
+        """The one lock that makes the occupancy check and the write atomic (overridden only
+        by the unsafe control double in the tests)."""
+        return self._lock
 
     # --- test controls ------------------------------------------------------------------------
 
@@ -199,12 +249,16 @@ class VbSchedulerSim:
             return BookRaw(BookRawKind.VALIDATION)
         if self._fire("delay_commit") and self.delay_gate is not None:
             await self.delay_gate.wait()
-        async with self._lock:
+        if self.contention is not None:
+            await self.contention.point("entry", op_ref)
+        async with self._slot_guard():
             slot = clinic.slots.get(slot_ref)
             if slot is None or visit.vendor_visit_type_id not in slot.visit_type_ids:
                 return BookRaw(BookRawKind.VALIDATION)
             if self._slot_index(clinic).get(slot_ref) is not None:
                 return BookRaw(BookRawKind.OCCUPIED)
+            if self.contention is not None:
+                await self.contention.point("boundary", op_ref)
             corr = op_ref if self._caps.can_send_correlation else None
             appt = self._insert(clinic, slot, patient_ref, corr, "active")
         if self._fire("ack_lost_after_commit"):

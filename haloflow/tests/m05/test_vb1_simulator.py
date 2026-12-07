@@ -8,8 +8,8 @@ controls).
 
 CP0 classification:
 - `test_vb1_sim_t27_book_refuses_a_patient_of_another_clinic` is an EXPECTED BEHAVIOURAL RED
-  (a): it reproduces the reported defect and goes GREEN when the simulator is corrected at its
-  implementation checkpoint (CP4, where book is first exercised end to end).
+  (a): it reproduces the reported defect and goes GREEN when the simulator is corrected at
+  CP1 (the R14 adapter allocation; v1r2 corrects the earlier "CP4", Codex CP0 v1r1 review).
 - every other row is a (d) positive control and passes at CP0.
 No database is used.
 """
@@ -161,3 +161,82 @@ def test_vb1_sim_occupied_slot_and_correlation_by_profile() -> None:
         assert isinstance(got, Appointment)
         assert (got.correlation_ref == "ab" * 16) is readable, (profile, got.correlation_ref)
         assert got.end_utc - got.start_utc == timedelta(minutes=30)
+
+
+# --- R4 slot contention seam and its deciding driver (Codex CP0 v1r1 R4) ---------------------
+
+
+async def _contend(sim: Any, winner: str) -> tuple[Any, Any, Any]:
+    from haloflow.synthetic.vb_scheduler_sim import SlotContention
+
+    c = SlotContention()
+    sim.contention = c
+    c.hold("entry")
+    c.hold("boundary")
+    a, ra, rb = v.binding(v.CLINIC_A), "aa" * 16, "bb" * 16
+    ta = asyncio.create_task(sim.book(a, "SLOT-NY-0001", "P1", VT, ra))
+    tb = asyncio.create_task(sim.book(a, "SLOT-NY-0001", "P2", VT, rb))
+    try:
+        win, lose = (ra, rb) if winner == "first" else (rb, ra)
+        await v.drive_slot_contention(c, win, lose, timeout=5)
+        return await asyncio.wait_for(ta, 5), await asyncio.wait_for(tb, 5), c
+    finally:
+        c.release_all()
+        for t in (ta, tb):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(ta, tb, return_exceptions=True)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("winner", ["first", "second"])
+def test_vb1_sim_slot_contention_one_appointment(profile: str, winner: str) -> None:
+    """(d) control at CP0: the real simulator under the R4 driver - the forced winner books,
+    the loser is OCCUPIED, one appointment; only the winner reached the boundary."""
+    sim = v.simulator(profile)
+    ra, rb, c = run(_contend(sim, winner))
+    kinds = {"first": (ra.kind, rb.kind), "second": (rb.kind, ra.kind)}[winner]
+    assert kinds == (BookRawKind.SUCCESS, BookRawKind.OCCUPIED), kinds
+    assert len(sim.active_appointments(v.CLINIC_A)) == 1
+    assert [p for p, _k in c.order].count("boundary") == 1
+
+
+def test_vb1_sim_slot_contention_driver_rejects_an_unguarded_simulator() -> None:
+    """Live control (R4): a double whose occupancy check and write are NOT under one guard
+    lets both contenders reach the check/write boundary; the deciding driver rejects it, and
+    without the driver the same double books the slot twice. Cleanup is bounded."""
+    import contextlib
+
+    from haloflow.synthetic.vb_scheduler_sim import SlotContention, VbSchedulerSim
+
+    class Unguarded(VbSchedulerSim):
+        def _slot_guard(self) -> Any:
+            return contextlib.nullcontext()
+
+    base = v.simulator("athena-sim")
+    sim = Unguarded(base.profile, base.clinics)
+    with pytest.raises(AssertionError, match="both contenders reached the slot check/write"):
+        run(_contend(sim, "first"))
+    # generic-sim mints distinct appointment refs (athena-sim reuses the slot_ref as the key)
+    gen = v.simulator("generic-sim")
+    sim2 = Unguarded(gen.profile, gen.clinics)
+    refs = ("aa" * 16, "bb" * 16)
+
+    async def free_race() -> list[Any]:
+        c = SlotContention()
+        sim2.contention = c
+        c.hold("boundary")
+        a = v.binding(v.CLINIC_A)
+        ts = [asyncio.create_task(sim2.book(a, "SLOT-NY-0001", p, VT, r))
+              for p, r in zip(("P1", "P2"), refs, strict=True)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(c.reached("boundary", r) for r in refs)), 5)
+        finally:
+            c.release_all()
+        return list(await asyncio.gather(*ts, return_exceptions=True))
+
+    out = run(free_race())
+    # both passed the occupancy check; the second write hits the simulated unique index
+    # (`_insert` invariant) instead of being answered OCCUPIED - the interleaving R4 forbids
+    errors = [o for o in out if isinstance(o, RuntimeError)]
+    assert len(errors) == 1 and "unique active booking" in str(errors[0]), out

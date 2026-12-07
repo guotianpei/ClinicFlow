@@ -468,33 +468,46 @@ def test_vb1_t15g_generic_occupied_is_unknown_then_staff(install: v.VB1Install, 
 @pytest.mark.parametrize("winner", ["first", "second"])
 def test_vb1_t16_two_calls_one_slot(install: v.VB1Install, sim: Any, clock: v.FakeClock,
                                     profile: str, winner: str) -> None:
-    """Codex CP0 F5: both calls are IN FLIGHT at once, each held at after_lease_check (B1
-    committed, lease checked, book not yet sent: proven by `reached`); they are then released
-    in the forced order. The loser then makes the separate offers request (v1r6 A2) and the
-    taken slot is absent."""
-    p1, p2 = v.Pauses(), v.Pauses()
-    s1 = v.service(install, sim, clock, "w1", pause=p1)
-    s2 = v.service(install, sim, clock, "w2", pause=p2)
+    """v1r2 (Codex CP0 v1r1 R4): the two `book` calls contend AT the simulator's slot
+    check/write boundary (SlotContention seam, keyed by each op's op_ref). Both calls are
+    proven inside `book` (2 book calls counted) before either moves; the forced winner is held
+    at the boundary while the loser is released and must not reach it
+    (`drive_slot_contention`); then the winner writes. Both orders. The loser then makes the
+    separate offers request (v1r6 A2) and the taken slot is absent."""
+    from haloflow.synthetic.vb_scheduler_sim import SlotContention
+
+    s1 = v.service(install, sim, clock, "w1")
+    s2 = v.service(install, sim, clock, "w2")
+    c = SlotContention()
+    sim.contention = c
+    c.hold("entry")
+    c.hold("boundary")
 
     async def go() -> tuple[Any, Any, str, str, list[dict[str, Any]]]:
         a_sid, b_sid = await verified(s1), await verified(s2)
         oa, ob = await offer(s1, a_sid), await offer(s2, b_sid)
-        p1.hold("after_lease_check")
-        p2.hold("after_lease_check")
         ta = asyncio.create_task(book(s1, a_sid, oa))
         tb = asyncio.create_task(book(s2, b_sid, ob))
         try:
-            await asyncio.wait_for(asyncio.gather(p1.reached("after_lease_check"),
-                                                  p2.reached("after_lease_check")), 20)
-            assert sim.calls["book"] == 0, "a contender booked before both reached the boundary"
-            (pw, tw, w_sid), (pl, tl, l_sid) = (
-                ((p1, ta, a_sid), (p2, tb, b_sid)) if winner == "first"
-                else ((p2, tb, b_sid), (p1, ta, a_sid)))
-            pw.release("after_lease_check")
+            async def op_ref(sid: str) -> str:
+                while True:  # B1 commits before book is entered; bounded by wait_for
+                    rows = v.q(install, "SELECT op_ref FROM {schema}.m05_vb_operations WHERE"
+                               " session_id = %s AND client_op_id = 'op-1'", (sid,))
+                    if rows:
+                        return str(rows[0][0])
+                    await asyncio.sleep(0.01)
+
+            ref = {sid: await asyncio.wait_for(op_ref(sid), 20) for sid in (a_sid, b_sid)}
+            await asyncio.wait_for(asyncio.gather(c.reached("entry", ref[a_sid]),
+                                                  c.reached("entry", ref[b_sid])), 20)
+            assert sim.calls["book"] == 2, "both contenders must be inside book"
+            (tw, w_sid), (tl, l_sid) = (((ta, a_sid), (tb, b_sid)) if winner == "first"
+                                        else ((tb, b_sid), (ta, a_sid)))
+            await v.drive_slot_contention(c, ref[w_sid], ref[l_sid])
             r_win = await asyncio.wait_for(tw, 20)
-            pl.release("after_lease_check")
             r_lose = await asyncio.wait_for(tl, 20)
         finally:
+            c.release_all()
             await v.settle(ta, tb)
         loser_svc = s1 if l_sid == a_sid else s2
         fresh = list(body(await loser_svc.offers(v.auth(), l_sid, "VT-1"))["offers"]) \

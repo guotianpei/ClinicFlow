@@ -6,6 +6,7 @@ SYNTHETIC ONLY: every phone, name, DOB, patient, credential and slot below is in
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Iterator
@@ -319,6 +320,34 @@ class DbGateways:
             raise GatewayError(out.get("sqlstate"), out.get("message"))
         value = out["value"]
         return value if isinstance(value, dict) else {"value": value}
+
+
+#: bounded absence window for the R4 contention proof: the loser's path from "entry" to
+#: "boundary" is pure in-process simulator code (no I/O), so an unsafe guard reaches the
+#: boundary within a few event-loop turns; 0.5 s is a generous bound, not a timing race.
+CONTENTION_ABSENCE_SECONDS = 0.5
+
+
+async def drive_slot_contention(c: Any, win: str, lose: str, timeout: float = 20) -> None:
+    """The R4 deciding sequence (Codex CP0 v1r1 R4), shared by T16 and its simulator control.
+    Precondition: `c.hold("entry")` and `c.hold("boundary")` were set and both book calls
+    started. (1) BOTH contenders are proven inside `book` before either moves; (2) the winner
+    is released to the check/write boundary and HELD there (it holds the slot guard); (3) the
+    loser is released and must NOT reach the boundary while the winner is held there; (4) the
+    winner is released to write. The caller awaits both calls and calls `c.release_all()` in
+    `finally` (bounded cleanup)."""
+    await asyncio.wait_for(asyncio.gather(c.reached("entry", win), c.reached("entry", lose)),
+                           timeout)
+    c.release("entry", win)
+    await asyncio.wait_for(c.reached("boundary", win), timeout)
+    c.release("entry", lose)
+    try:
+        await asyncio.wait_for(c.reached("boundary", lose), CONTENTION_ABSENCE_SECONDS)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("both contenders reached the slot check/write boundary at once")
+    c.release("boundary", win)
 
 
 class FakeClock:

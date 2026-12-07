@@ -171,6 +171,8 @@ class SchedulingAdapter(Protocol):
 
     async def book(self, b: ClinicBinding, slot_ref: str, patient_ref: str, visit: VisitBinding,
                    op_ref: str) -> BookRaw: ...
+    # `op_ref` is exactly the operation's stored `m05_vb_operations.op_ref` (32 hex); tests key
+    # the R4 contention seam on it (frozen in CP0 v1r2).
 
     async def get_appointment(self, b: ClinicBinding,
                               appointment_ref: str) -> Appointment | NotFound | Unknown: ...
