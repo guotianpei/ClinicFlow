@@ -158,6 +158,23 @@ def test_vb1_cp2r1_h2_fault_after_close_then_sweep(install: v.VB1Install, sim: A
     assert _closed_row(install, sid) == closed
 
 
+def test_vb1_cp2r1_end_on_closed_session_settles_a_pending_reason(install: v.VB1Install,
+                                                                  svc: Any) -> None:
+    async def go() -> tuple[str, Any]:
+        sid = await verified(svc)
+        await svc.end(v.auth(), sid, "done")
+        v.set_hook(install, "m05_vb_handoff_process", 1)
+        failed = await svc.handoff(v.auth(), sid, "staff_request")
+        assert body(failed)["kind"] == "TEMPORARILY_UNAVAILABLE", failed
+        v.set_hook(install, "m05_vb_handoff_process", 0)
+        return sid, await svc.end(v.auth(), sid, "done")  # a repeated E: H2 now, not ENDED
+
+    sid, again = run(go())
+    assert body(again)["kind"] == "HANDOFF", again
+    v.assert_session(install, sid, status="DECLINED")
+    v.assert_items(install, sid, {("staff_request", "")})
+
+
 def test_vb1_cp2r1_crash_at_h1_committed_after_close_then_sweep(install: v.VB1Install,
                                                                 sim: Any,
                                                                 clock: v.FakeClock) -> None:
