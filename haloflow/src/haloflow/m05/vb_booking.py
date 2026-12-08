@@ -531,11 +531,11 @@ class VoiceBookingService:
                 "now": self._now(), "session_id": session_id, "kind": kind})
         except Exception as error:  # noqa: BLE001
             return _refusal(error)
-        if scope["status"] in _CLOSED_NO_ITEM:
-            return _reply(200, "SESSION_ENDED", text=vb_text.ENDED_TEXT)
         if scope.get("pending") and scope.get("active_op_id") is None:
-            return await self._settle(scope, after_h1=False)  # E left it to H2 (T49)
-        return self._state_reply(scope)
+            # E left it to H2 (T49), or a reason H1 committed on a closed session is still
+            # without its item: H2 now, never a bare SESSION_ENDED over a pending request
+            return await self._settle(scope, after_h1=False)
+        return self._state_reply(scope)  # closed, nothing pending: SESSION_ENDED or HANDOFF
 
 
 class RecoveryWorker:

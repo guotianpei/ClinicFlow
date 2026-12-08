@@ -556,10 +556,11 @@ _HANDOFF_REQUEST_BODY: Final = "".join((_REQUEST_DECLARE, "BEGIN",
     IF v_reason IS NULL OR NOT (v_reason = ANY (ARRAY[""" + _in(HANDOFF_REASONS) + r"""])) THEN
         RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
     END IF;
-    -- H1: commit the reason only. A session closed without staff stays closed (no reopen).
-    IF v_s.status NOT IN ('DECLINED', 'REFUSED', 'ABANDONED') THEN
+    -- H1 (v1r5 5.2: precondition ANY session state; R9; Codex CP2 F1): commit the reason only,
+    -- in every state. The status, outcome and finalized_at are never touched here, so a
+    -- terminal outcome (DECLINED, REFUSED, ABANDONED, ...) stays as it is; H2 / SW handoff
+    -- create the deduplicated item and leave a terminal status unchanged.
 """ + _ADD_REASON + r"""
-    END IF;
 """, _SCOPE, r"""
     RETURN v_result || pg_catalog.jsonb_build_object('recorded', v_recorded);
 END;
