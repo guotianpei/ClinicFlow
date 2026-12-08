@@ -258,4 +258,3 @@ def test_vb1_cp2r1_stale_hint_never_verifies(install: v.VB1Install, world: w.Wor
     assert rows[0][0] == "P2" and rows[0][1] == "OPEN", rows
     assert "verification_failed" in rows[0][2], rows
     assert json.dumps(stale).find(_D1) == -1 and json.dumps(stale).find(_D2) == -1  # never out
-

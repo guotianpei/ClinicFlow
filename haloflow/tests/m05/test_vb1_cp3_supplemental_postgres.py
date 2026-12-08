@@ -34,8 +34,6 @@ import vb1_support as v
 import vb1_world as w
 from psycopg import sql
 
-from haloflow.m05.vb_booking import rule_allows
-
 install, sim, clock, svc = base.install, base.sim, base.clock, base.svc
 body, run, verified = base.body, base.run, base.verified
 
@@ -155,6 +153,10 @@ _RULESETS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
 
 
 def _python(rules: dict[str, Any], binding: dict[str, Any], start: datetime) -> bool:
+    # imported here, not at module level, so the file collects on the pre-CP3 source and its
+    # database rows run there (Codex CP3 F1: a baseline must execute test bodies)
+    from haloflow.m05.vb_booking import rule_allows
+
     return rule_allows(rules, dict(binding["departments"]), "PR-1", "D-NY", "L-1", start, _NOW)
 
 
@@ -363,11 +365,21 @@ def test_vb1_cp3_book_intent_offer_state_is_checked(install: v.VB1Install, world
 
 @pytest.mark.parametrize("patch", [
     "jsonb_set(rules, '{eligible_providers}', '[\"PR-2\"]')",
+    "jsonb_set(rules, '{departments}', '[\"D-AZ\"]')",
+    "jsonb_set(rules, '{locations}', '[\"L-9\"]')",
     "jsonb_set(rules, '{lead_time_minutes}', '600')",
+    "jsonb_set(rules, '{horizon_days}', '0')",
     "jsonb_set(rules, '{open_hours,D-NY}', '[\"12:00\",\"17:00\"]')",
-    "rules - 'locations'"], ids=["provider", "lead", "hours", "malformed"])
+    "jsonb_set(rules, '{open_hours,D-NY}', '[\"08:00\",\"10:30\"]')",
+    "rules - 'locations'"],
+    ids=["provider", "department", "location", "lead", "horizon", "hours", "hours-close",
+         "malformed"])
 def test_vb1_cp3_book_intent_current_rules_decide(install: v.VB1Install, world: w.World,
                                                   patch: str) -> None:
+    """One row per rule clause at B1 (Codex CP3 F1). The world's 'ver' offer is SLOT-NY-0001:
+    PR-1, D-NY, L-1, 2027-03-15T14:30Z = 10:30 EDT, 90 min after the world clock. Each patch
+    makes exactly one clause false for it ('hours-close': the half-open end 10:30 excludes
+    10:30); the valid control (same offer, unpatched rules) reaches the CP4 skeleton."""
     v.admin(install, f"UPDATE {{schema}}.m05_vb_clinic_bindings SET rules = {patch}"
             f" WHERE clinic_id = '{v.CLINIC_A}'")
     before = _snap(install)
@@ -401,3 +413,41 @@ def test_vb1_cp3_offer_mint_refusals_write_nothing(install: v.VB1Install, world:
     assert w.assert_success(v.gw(install, "offer_mint", not_verified))["outcome"] == \
         "NOT_VERIFIED"
     assert _snap(install) == hinted
+
+
+# --- 5. availability Unknown is never "no slots" (Codex CP3 F1) --------------------------------
+
+
+@pytest.mark.parametrize("answer", ["unknown", "transport", "empty-control"])
+def test_vb1_cp3_offers_unknown_is_unavailable_not_empty(install: v.VB1Install, svc: Any,
+                                                          sim: Any, answer: str) -> None:
+    """An adapter Unknown, or a transport failure, is TEMPORARILY_UNAVAILABLE with no offer
+    minted; only a genuine empty search is OFFERS []. The adapter double replaces the simulator
+    search for one call; the session is a real VERIFIED session in the database."""
+    from haloflow.m05.vb_contract import Unknown
+
+    async def double(*a: Any, **kw: Any) -> Any:
+        sim.calls["search_open_slots"] += 1
+        if answer == "unknown":
+            return Unknown("probe")
+        if answer == "transport":
+            raise ConnectionError("probe transport failure")
+        return []
+
+    async def go() -> tuple[str, Any]:
+        sid = await verified(svc)
+        orig = sim.search_open_slots
+        sim.search_open_slots = double
+        try:
+            return sid, await svc.offers(v.auth(), sid, "VT-1")
+        finally:
+            sim.search_open_slots = orig
+
+    sid, reply = run(go())
+    assert sim.calls["search_open_slots"] == 1
+    if answer == "empty-control":
+        assert (reply.status, body(reply)) == (200, {"kind": "OFFERS", "offers": []}), reply
+    else:
+        assert (reply.status, body(reply)["kind"]) == (503, "TEMPORARILY_UNAVAILABLE"), reply
+    assert v.q(install, "SELECT count(*) FROM {schema}.m05_vb_offers WHERE session_id = %s",
+               (sid,)) == [(0,)]
