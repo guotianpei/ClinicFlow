@@ -672,7 +672,276 @@ _SWEEP_HANDOFF_BODY: Final = "".join((_WORKER_DECLARE, "BEGIN",
     END IF;
 """, _h2("m05_vb_sweep_handoff")))
 
+# --- CP3 gateway bodies (design claude_vb1-cp3-design + Codex ALIGN b2b160b4 pins) -----------
+#
+# One R6 rule predicate (design section 4), written once and inlined into offer_mint and
+# book_intent. It reads the CURRENT binding and rules (v_bind, v_r: read after the
+# session lock, so a configuration change committed before that read is observed; see
+# _READ_CONFIG) and the department's IANA zone from the binding. Every guard is a nested
+# IF, so a missing, null, wrong-type or malformed rule key, malformed hours, an out-of-range limit
+# or an unknown zone leaves v_ok false and can never raise or fall through three-valued logic.
+# Lead time and horizon are fixed UTC durations (minutes; days x 86400 s), and the local reading
+# uses AT TIME ZONE with the binding zone, so the connection TimeZone cannot change the result.
+# Mirrored by `vb_booking.rule_allows` (the prefilter; this predicate is authoritative).
+
+_CP3_DECLARE: Final = r"""
+    v_bind jsonb;
+    v_r jsonb;
+    v_o jsonb;
+    v_c jsonb;
+    v_hours jsonb;
+    v_rtz text;
+    v_tz text;
+    v_vt text;
+    v_h text;
+    v_cop text;
+    v_ok boolean;
+    v_start timestamptz;
+    v_end timestamptz;
+    v_ttl integer;
+    v_off record;
+    v_minted text[] := '{}';
+    v_dropped integer := 0;
+"""
+
+_HHMM_RE: Final = "'^([01][0-9]|2[0-3]):[0-5][0-9]$'"
+_UTC_Z_RE: Final = "'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'"
+_UTC_Z_FMT: Final = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'"
+
+
+def _str_array(path: str) -> str:
+    return (f"NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements({path}) AS e "
+            "WHERE pg_catalog.jsonb_typeof(e) <> 'string')")
+
+
+def _rule_check(prov: str, dept: str, loc: str, start: str) -> str:
+    """v_ok := the R6 predicate for one offer (explicitly true or false, never null)."""
+    return r"""
+    v_ok := false;
+    IF pg_catalog.jsonb_typeof(v_bind -> 'departments' -> """ + dept + r""") = 'string'
+       AND pg_catalog.jsonb_typeof(v_r -> 'eligible_providers') = 'array'
+       AND pg_catalog.jsonb_typeof(v_r -> 'departments') = 'array'
+       AND pg_catalog.jsonb_typeof(v_r -> 'locations') = 'array'
+       AND pg_catalog.jsonb_typeof(v_r -> 'lead_time_minutes') = 'number'
+       AND pg_catalog.jsonb_typeof(v_r -> 'horizon_days') = 'number'
+       AND pg_catalog.jsonb_typeof(v_r -> 'open_hours') = 'object'
+       AND pg_catalog.jsonb_typeof(v_r -> 'open_hours' -> """ + dept + r""") = 'array' THEN
+        v_rtz := v_bind -> 'departments' ->> """ + dept + r""";
+        v_hours := v_r -> 'open_hours' -> """ + dept + r""";
+        IF pg_catalog.jsonb_array_length(v_hours) = 2
+           AND pg_catalog.jsonb_typeof(v_hours -> 0) = 'string'
+           AND pg_catalog.jsonb_typeof(v_hours -> 1) = 'string'
+           AND (v_hours ->> 0) ~ """ + _HHMM_RE + r"""
+           AND (v_hours ->> 1) ~ """ + _HHMM_RE + r"""
+           AND (v_r ->> 'lead_time_minutes') ~ '^[0-9]{1,6}$'
+           AND (v_r ->> 'horizon_days') ~ '^[0-9]{1,4}$'
+           AND """ + _str_array("v_r -> 'eligible_providers'") + r"""
+           AND """ + _str_array("v_r -> 'departments'") + r"""
+           AND """ + _str_array("v_r -> 'locations'") + r"""
+           AND EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names AS z WHERE z.name = v_rtz) THEN
+            v_ok := COALESCE(
+                (v_r -> 'eligible_providers') ? """ + prov + r"""
+                AND (v_r -> 'departments') ? """ + dept + r"""
+                AND (v_r -> 'locations') ? """ + loc + r"""
+                AND """ + start + r""" >= v_now + pg_catalog.make_interval(
+                        mins => (v_r ->> 'lead_time_minutes')::integer)
+                AND """ + start + r""" <= v_now + pg_catalog.make_interval(
+                        secs => (v_r ->> 'horizon_days')::integer * 86400)
+                AND (""" + start + r""" AT TIME ZONE v_rtz)::time >= (v_hours ->> 0)::time
+                AND (""" + start + r""" AT TIME ZONE v_rtz)::time < (v_hours ->> 1)::time,
+                false);
+        END IF;
+    END IF;
+"""
+
+
+#: the current binding and rules (Codex CP3 pin: never a cached LOOKUP rules object). Read
+#: point: this one statement, executed after the session row lock is granted; under READ
+#: COMMITTED it sees every configuration change committed before it starts. The configuration
+#: row is NOT locked (the owner role has SELECT only on it, by the frozen t220 grants), so a
+#: change committing while this transaction runs is ordered after it and applies to the next call.
+_READ_CONFIG: Final = r"""
+    SELECT b.binding, b.rules INTO v_bind, v_r FROM {schema}.m05_vb_clinic_bindings AS b
+     WHERE b.clinic_id = v_s.clinic_id;
+"""
+
+#: a UTC-second-Z instant from text: format, then a cast inside its own block (a malformed
+#: date never raises out of the gateway), then the exact round trip (no coercion such as 24:00)
+def _utc_z_parse(src: str, dest: str) -> str:
+    return r"""
+    """ + dest + r""" := NULL;
+    IF """ + src + r""" ~ """ + _UTC_Z_RE + r""" THEN
+        BEGIN
+            """ + dest + r""" := (""" + src + r""")::timestamptz;
+        EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+            """ + dest + r""" := NULL;
+        END;
+        IF """ + dest + r""" IS NOT NULL
+           AND pg_catalog.to_char(""" + dest + r""" AT TIME ZONE 'UTC', """ + _UTC_Z_FMT + r""")
+               IS DISTINCT FROM """ + src + r""" THEN
+            """ + dest + r""" := NULL;
+        END IF;
+    END IF;
+"""
+
+
+_OFFER_KEYS: Final = ("department_id", "end_utc", "handle_sha256", "location_id", "provider_id",
+                      "slot_ref", "start_utc", "time_zone")
+
+_OFFER_MINT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
+                                   _keys_check("m05_vb_offer_mint"), _AUTH, _LOCK_SESSION, r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'offers') IS DISTINCT FROM 'array'
+       OR pg_catalog.jsonb_typeof(p_command -> 'visit_type_id') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    -- the patient is the session's, never the command's; nothing is written on a refusal
+    IF v_s.status <> 'VERIFIED' OR v_s.patient_ref IS NULL THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'NOT_VERIFIED');
+    END IF;
+""", _READ_CONFIG, r"""
+    v_vt := p_command ->> 'visit_type_id';
+    IF pg_catalog.jsonb_typeof(v_bind -> 'visit_types' -> v_vt) IS DISTINCT FROM 'string' THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'VISIT_TYPE_UNBOUND');
+    END IF;
+    v_ttl := NULL;
+    IF pg_catalog.jsonb_typeof(v_r -> 'offer_ttl_seconds') = 'number'
+       AND (v_r ->> 'offer_ttl_seconds') ~ '^[0-9]{1,6}$' THEN
+        v_ttl := (v_r ->> 'offer_ttl_seconds')::integer;
+    END IF;
+    FOR v_o IN SELECT e.value FROM pg_catalog.jsonb_array_elements(p_command -> 'offers')
+                                   WITH ORDINALITY AS e (value, n) ORDER BY e.n LOOP
+        v_ok := false;
+        v_start := NULL;
+        v_end := NULL;
+        IF v_ttl IS NOT NULL AND v_ttl > 0 AND pg_catalog.jsonb_typeof(v_o) = 'object' THEN
+            SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_keys
+              FROM pg_catalog.jsonb_object_keys(v_o) AS k;
+            IF v_keys IS NOT DISTINCT FROM ARRAY[""" + _in(_OFFER_KEYS) + r"""]::text[]
+               AND NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(v_o) AS f
+                                WHERE pg_catalog.jsonb_typeof(f.value) <> 'string'
+                                   OR pg_catalog.char_length(f.value #>> '{}')
+                                      NOT BETWEEN 1 AND 256)
+               AND (v_o ->> 'handle_sha256') ~ """ + _HEX64_RE + r"""
+               AND (v_o ->> 'time_zone') IS NOT DISTINCT FROM
+                   (v_bind -> 'departments' ->> (v_o ->> 'department_id')) THEN
+""" + _utc_z_parse("(v_o ->> 'start_utc')", "v_start").replace("\n", "\n        ") + r"""
+""" + _utc_z_parse("(v_o ->> 'end_utc')", "v_end").replace("\n", "\n        ") + r"""
+                IF v_start IS NOT NULL AND v_end IS NOT NULL AND v_end > v_start THEN
+""" + _rule_check("(v_o ->> 'provider_id')", "(v_o ->> 'department_id')",
+                  "(v_o ->> 'location_id')", "v_start").replace("\n", "\n            ") + r"""
+                END IF;
+            END IF;
+        END IF;
+        IF v_ok THEN
+            INSERT INTO {schema}.m05_vb_offers AS o (offer_id, clinic_id, session_id,
+                handle_sha256, patient_ref, visit_type_id, provider_id, department_id,
+                location_id, slot_ref, start_utc, end_utc, time_zone, expires_at, created_at)
+            VALUES (pg_catalog.gen_random_uuid(), v_s.clinic_id, v_s.session_id,
+                v_o ->> 'handle_sha256', v_s.patient_ref, v_vt, v_o ->> 'provider_id',
+                v_o ->> 'department_id', v_o ->> 'location_id', v_o ->> 'slot_ref', v_start,
+                v_end, v_o ->> 'time_zone', v_now + pg_catalog.make_interval(secs => v_ttl),
+                v_now)
+            ON CONFLICT (handle_sha256) DO NOTHING;
+            IF FOUND THEN
+                v_minted := pg_catalog.array_append(v_minted, v_o ->> 'handle_sha256');
+            ELSE
+                v_dropped := v_dropped + 1;
+            END IF;
+        ELSE
+            v_dropped := v_dropped + 1;
+        END IF;
+    END LOOP;
+""", _SCOPE, r"""
+    RETURN v_result || pg_catalog.jsonb_build_object(
+        'outcome', 'MINTED', 'minted', pg_catalog.to_jsonb(v_minted), 'dropped', v_dropped);
+END;
+"""))
+
+#: the 13 canonical elements (v1r5 3.2) as text, 1-based in the comments, 0-based in jsonb
+_BOOK_INTENT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
+                                    _keys_check("m05_vb_book_intent"), _AUTH, _LOCK_SESSION, r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'client_op_id') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(p_command -> 'handle_sha256') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(p_command -> 'canonical') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(p_command -> 'digest') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(p_command -> 'worker_id') IS DISTINCT FROM 'string'
+       OR pg_catalog.char_length(p_command ->> 'client_op_id') NOT BETWEEN 1 AND 128 THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    v_cop := p_command ->> 'client_op_id';
+    v_h := p_command ->> 'handle_sha256';
+    v_txt := p_command ->> 'canonical';
+    -- CP4: the R8 replay lookup of (session, client_op_id) is inserted HERE, before the session
+    -- preconditions, offer expiry and rules (Codex CP3 pin: replay works on a closed session).
+    -- B1 preconditions; their refusal kinds are CP4 scope, so a failing one stays the skeleton.
+    IF v_s.status <> 'VERIFIED' OR v_s.patient_ref IS NULL OR v_s.active_op_id IS NOT NULL
+       OR v_s.end_requested IS NOT NULL OR NOT (v_s.handoff_reasons <@ v_s.handoff_done) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '""" + SKELETON_MESSAGE + r"""';
+    END IF;
+""", _READ_CONFIG, r"""
+    -- R6 offer checks: any failure is OFFER_INVALID, returned (not raised), nothing written
+    v_ok := false;
+    v_c := NULL;
+    BEGIN
+        v_c := v_txt::jsonb;
+    EXCEPTION WHEN invalid_text_representation OR untranslatable_character THEN
+        v_c := NULL;
+    END;
+    -- nested: the element functions run only on an array (no evaluation-order assumption)
+    IF pg_catalog.jsonb_typeof(v_c) IS DISTINCT FROM 'array' THEN
+        v_c := NULL;
+    ELSIF pg_catalog.jsonb_array_length(v_c) <> 13
+          OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(v_c) AS e
+                      WHERE pg_catalog.jsonb_typeof(e) <> 'string') THEN
+        v_c := NULL;
+    END IF;
+    IF v_c IS NOT NULL
+       AND (p_command ->> 'digest') = pg_catalog.encode(
+               pg_catalog.sha256(pg_catalog.convert_to(v_txt, 'UTF8')), 'hex')
+       AND (v_c ->> 0) = '""" + "vb1-c1" + r"""'
+       AND (v_c ->> 1) IS NOT DISTINCT FROM v_s.clinic_id
+       AND (v_c ->> 2) IS NOT DISTINCT FROM v_s.session_id::text
+       AND (v_c ->> 3) IS NOT DISTINCT FROM v_cop
+       AND (v_c ->> 4) IS NOT DISTINCT FROM v_h
+       AND (v_c ->> 5) IS NOT DISTINCT FROM v_s.patient_ref THEN
+        SELECT * INTO v_off FROM {schema}.m05_vb_offers AS o
+         WHERE o.handle_sha256 = v_h AND o.session_id = v_s.session_id
+           AND o.clinic_id = v_s.clinic_id FOR UPDATE;
+        IF FOUND AND v_off.expires_at > v_now AND v_off.consumed_by_op IS NULL
+           AND v_off.patient_ref IS NOT DISTINCT FROM v_s.patient_ref
+           AND (v_c ->> 6) IS NOT DISTINCT FROM v_off.visit_type_id
+           AND (v_c ->> 7) IS NOT DISTINCT FROM v_off.provider_id
+           AND (v_c ->> 8) IS NOT DISTINCT FROM v_off.department_id
+           AND (v_c ->> 9) IS NOT DISTINCT FROM v_off.location_id
+           AND (v_c ->> 10) IS NOT DISTINCT FROM v_off.slot_ref
+           AND (v_c ->> 11) IS NOT DISTINCT FROM pg_catalog.to_char(
+                   v_off.start_utc AT TIME ZONE 'UTC', """ + _UTC_Z_FMT + r""")
+           AND (v_c ->> 12) IS NOT DISTINCT FROM pg_catalog.to_char(
+                   v_off.end_utc AT TIME ZONE 'UTC', """ + _UTC_Z_FMT + r""")
+           -- the binding still binds the visit type and the department, in the offer's zone
+           AND pg_catalog.jsonb_typeof(v_bind -> 'visit_types' -> v_off.visit_type_id) = 'string'
+           AND (v_bind -> 'departments' ->> v_off.department_id)
+               IS NOT DISTINCT FROM v_off.time_zone THEN
+            v_ok := true;
+        END IF;
+    END IF;
+    IF NOT v_ok THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'OFFER_INVALID');
+    END IF;
+    -- then the current rules (one predicate with offer_mint): RULE_FAILED, nothing written
+""" + _rule_check("v_off.provider_id", "v_off.department_id", "v_off.location_id",
+                  "v_off.start_utc") + r"""
+    IF NOT v_ok THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'RULE_FAILED');
+    END IF;
+    -- every R6 check passed: CP4 adds the B1 claim (operation insert, offer consumption)
+    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '""" + SKELETON_MESSAGE + r"""';
+END;
+"""))
+
 _CP2_BODIES: Final = {
+    "m05_vb_offer_mint": _OFFER_MINT_BODY,
+    "m05_vb_book_intent": _BOOK_INTENT_BODY,
     "m05_vb_session_open": _SESSION_OPEN_BODY,
     "m05_vb_verify_record": _VERIFY_RECORD_BODY,
     "m05_vb_handoff_request": _HANDOFF_REQUEST_BODY,

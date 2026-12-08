@@ -7,8 +7,11 @@ CP1 implemented the attribution classifier, the late rule and the canonical dige
 (design + v1r1 delta, Codex ALIGN 74ddd8a8) implements open_session, identify, verify (the
 SYNTHETIC VERIFIER FIXTURE, not a verification policy), the authentication gate and the early
 NOT_VERIFIED guard of offers, the authentication gate of book, decline, handoff (H1, pause
-`h1_committed`, H2), end, and Sweepers.sweep_handoff. Everything else stays the skeleton until
-its checkpoint.
+`h1_committed`, H2), end, and Sweepers.sweep_handoff. CP3 (design claude_vb1-cp3-design,
+Codex ALIGN b2b160b4) implements offers (R17 visit binding, adapter search, the pure R6
+prefilter `rule_allows`, minting in the authoritative gateway, R5 handles) and the R6 refusal
+branches of book (OFFER_INVALID before RULE_FAILED); a book request that passes every R6 check
+reaches the CP4 skeleton. Everything else stays the skeleton until its checkpoint.
 
 Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor import.
 """
@@ -17,11 +20,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import secrets
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from enum import Enum
 from typing import Any, Final, Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from haloflow.m05 import vb_text
 from haloflow.m05.vb_commands import AUTH_REFUSALS
@@ -32,8 +38,10 @@ from haloflow.m05.vb_contract import (
     DepartmentBinding,
     PatientCriteria,
     SchedulingAdapter,
+    Slot,
     Unknown,
     VisitBinding,
+    Window,
 )
 
 __all__ = [
@@ -289,12 +297,68 @@ def late_backoff_seconds(attempt: int) -> int:
 
 def nonexistent_local(day: str, hhmm: str, tz: str) -> bool:
     """True when wall time `hhmm` on ISO `day` does not exist in `tz` (a spring-forward gap)."""
-    raise NotImplementedError(SKELETON)
+    naive = datetime.fromisoformat(f"{day}T{hhmm}:00")
+    zone = ZoneInfo(tz)
+    round_trip = naive.replace(tzinfo=zone).astimezone(UTC).astimezone(zone)
+    return round_trip.replace(tzinfo=None) != naive
 
 
 def in_open_hours(instant: datetime, open_from: str, open_to: str, tz: str) -> bool:
     """True when aware `instant`, read as local wall time in `tz`, lies in [open_from, open_to)."""
-    raise NotImplementedError(SKELETON)
+    if instant.tzinfo is None:
+        raise ValueError("instant must be timezone-aware")
+    local = instant.astimezone(ZoneInfo(tz)).time()
+    return time.fromisoformat(open_from) <= local < time.fromisoformat(open_to)
+
+
+# --- offer rules (R6; CP3 design section 4) ---------------------------------------------------
+#: The Python MIRROR of the authoritative SQL predicate in vb_units (`_rule_ok`): used only to
+#: prefilter search results before minting; the gateways re-apply the SQL predicate to the
+#: CURRENT rules under the session lock (mint and B1). Fails closed on any malformed rule.
+
+_HHMM: Final = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+def _str_list(value: object) -> list[str] | None:
+    if isinstance(value, list) and all(isinstance(x, str) for x in value):
+        return value
+    return None
+
+
+def _bounded_int(value: object, hi: int) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= hi:
+        return value
+    return None
+
+
+def rule_allows(rules: dict[str, Any], dept_zones: dict[str, str], provider_id: str,
+                department_id: str, location_id: str, start_utc: datetime,
+                now: datetime) -> bool:
+    """R6 for one offer against `rules`: provider, department (also bound, with its zone),
+    location, lead time (inclusive), horizon (inclusive, a fixed UTC duration of days x 86400 s)
+    and open hours [from, to) in the department's IANA zone. Explicitly True or False."""
+    providers = _str_list(rules.get("eligible_providers"))
+    departments = _str_list(rules.get("departments"))
+    locations = _str_list(rules.get("locations"))
+    lead = _bounded_int(rules.get("lead_time_minutes"), 999_999)
+    horizon = _bounded_int(rules.get("horizon_days"), 9_999)
+    hours_all = rules.get("open_hours")
+    hours = hours_all.get(department_id) if isinstance(hours_all, dict) else None
+    tz = dept_zones.get(department_id)
+    if (providers is None or departments is None or locations is None or lead is None
+            or horizon is None or tz is None or start_utc.tzinfo is None
+            or not (isinstance(hours, list) and len(hours) == 2
+                    and all(isinstance(h, str) and _HHMM.fullmatch(h) for h in hours))):
+        return False
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        return False
+    return (provider_id in providers and department_id in departments
+            and location_id in locations
+            and start_utc >= now + timedelta(minutes=lead)
+            and start_utc <= now + timedelta(seconds=horizon * 86400)
+            and in_open_hours(start_utc, hours[0], hours[1], tz))
 
 
 #: CP2: the request-path reply kinds and HTTP statuses (design 1(c); T01-T03 pin the first five)
@@ -339,6 +403,54 @@ def verify_digest(session_id: str, patient_ref: str, dob: str) -> str:
     verification policy. Session-bound, so a digest cannot be replayed into another session."""
     text = _US.join((_VERIFY_DIGEST_VERSION, session_id, patient_ref, dob))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+#: the seven offer-bound request fields, in canonical order (v1r5 3.2 elements 7-13)
+BOOK_FIELDS: Final = ("visit_type_id", "provider_id", "department_id", "location_id",
+                      "slot_ref", "start_utc", "end_utc")
+_GW_MINT: Final = "m05_vb_offer_mint"
+_GW_B1: Final = "m05_vb_book_intent"
+
+
+def _utc_z(t: datetime) -> str:
+    """UTC to the second with a Z (the canonical and offer instant form)."""
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _offset(t: datetime, tz: str) -> str:
+    off = t.astimezone(ZoneInfo(tz)).utcoffset()
+    assert off is not None
+    minutes = int(off.total_seconds()) // 60
+    sign = "-" if minutes < 0 else "+"
+    return f"{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def _slot_provenance_ok(slot: Slot, binding: ClinicBinding, visit: VisitBinding) -> bool:
+    """The neutral Slot contract before minting (Codex CP3 pin 2): the practice the slot came
+    from is the binding's, it supports the bound vendor visit type, its department is bound,
+    and its instants are aware, second-aligned and ordered."""
+    return (slot.practice_id == binding.practice_id
+            and visit.vendor_visit_type_id in slot.visit_type_ids
+            and binding.department(slot.department_id) is not None
+            and slot.start_utc.tzinfo is not None and slot.end_utc.tzinfo is not None
+            and slot.start_utc < slot.end_utc
+            and slot.start_utc.microsecond == 0 and slot.end_utc.microsecond == 0)
+
+
+def _offer_spec(handle_sha256: str, slot: Slot, tz: str) -> dict[str, str]:
+    return {"handle_sha256": handle_sha256, "slot_ref": slot.slot_ref,
+            "provider_id": slot.provider_id, "department_id": slot.department_id,
+            "location_id": slot.location_id, "start_utc": _utc_z(slot.start_utc),
+            "end_utc": _utc_z(slot.end_utc), "time_zone": tz}
+
+
+def _offer_reply(handle: str, slot: Slot, visit_type_id: str, tz: str) -> dict[str, str]:
+    return {"handle": handle, "slot_ref": slot.slot_ref, "visit_type_id": visit_type_id,
+            "provider_id": slot.provider_id, "department_id": slot.department_id,
+            "location_id": slot.location_id, "start_utc": _utc_z(slot.start_utc),
+            "end_utc": _utc_z(slot.end_utc), "time_zone": tz,
+            "offset": _offset(slot.start_utc, tz),
+            "start_local": slot.start_utc.astimezone(ZoneInfo(tz)).isoformat()}
 
 
 def _binding(scope: dict[str, Any]) -> ClinicBinding:
@@ -498,15 +610,82 @@ class VoiceBookingService:
             return _refusal(error)
         if scope["status"] != "VERIFIED":
             return _reply(409, "NOT_VERIFIED", text=vb_text.NOT_VERIFIED_TEXT)
-        raise NotImplementedError(SKELETON)  # CP3: rules, search and offer minting
+        binding = _binding(scope)
+        visit = binding.visit(visit_type_id)
+        if visit is None:  # R17: refused with no adapter call (T32)
+            return _reply(409, "VISIT_TYPE_UNBOUND")
+        now = self.clock()
+        if not isinstance(window_days, int) or not 1 <= window_days <= 400:
+            return _reply(400, "BAD_REQUEST")
+        try:
+            found = await self.adapter.search_open_slots(
+                binding, visit, Window(now, now + timedelta(days=window_days)))
+        except Exception:  # noqa: BLE001 - transport failure: unavailable, never "no slots"
+            found = Unknown("transport")
+        if isinstance(found, Unknown):
+            return _reply(*_UNAVAILABLE, text=vb_text.temporarily_unavailable_text())
+        zones = {d.department_id: d.time_zone for d in binding.departments}
+        raw_rules = scope.get("rules")
+        rules: dict[str, Any] = raw_rules if isinstance(raw_rules, dict) else {}
+        specs: dict[str, tuple[str, Slot]] = {}
+        for slot in found:
+            if not _slot_provenance_ok(slot, binding, visit) or not rule_allows(
+                    rules, zones, slot.provider_id, slot.department_id, slot.location_id,
+                    slot.start_utc, now):
+                continue
+            handle = secrets.token_urlsafe(16)  # R5: 128 random bits; only its hash is stored
+            specs[hashlib.sha256(handle.encode("ascii")).hexdigest()] = (handle, slot)
+        if not specs:
+            return _reply(200, "OFFERS", offers=[])  # genuine empty availability
+        try:
+            out = await self.gateways.call(_GW_MINT, {
+                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+                "now": self._now(), "session_id": session_id, "visit_type_id": visit_type_id,
+                "offers": [_offer_spec(h, s, zones[s.department_id]) for h, (_r, s)
+                           in specs.items()]})
+        except Exception as error:  # noqa: BLE001 - an uncertain commit never yields OFFERS
+            return _refusal(error)
+        if out.get("outcome") == "NOT_VERIFIED":
+            return _reply(409, "NOT_VERIFIED", text=vb_text.NOT_VERIFIED_TEXT)
+        if out.get("outcome") != "MINTED":
+            return _reply(409, str(out.get("outcome", "VISIT_TYPE_UNBOUND")))
+        minted = [h for h in out.get("minted", []) if h in specs]  # confirmed by the commit
+        return _reply(200, "OFFERS", offers=[
+            _offer_reply(specs[h][0], specs[h][1], visit_type_id, zones[specs[h][1].department_id])
+            for h in minted])
 
     async def book(self, auth: Auth, session_id: str, client_op_id: str, offer_handle: str,
                    fields: dict[str, str]) -> Reply:
+        """CP3: authentication, then the R6 refusal branches of B1 in the gateway (OFFER_INVALID
+        before RULE_FAILED; no write, no adapter call). A request that passes every R6 check
+        reaches the CP4 skeleton. No status gate here: R8 replay (CP4) must work on a closed
+        session."""
         try:
-            await self._lookup(auth, session_id)  # R1/R2/R14 gate from CP2 on
+            scope = await self._lookup(auth, session_id)  # R1/R2/R14; the session patient
         except Exception as error:  # noqa: BLE001
             return _refusal(error)
-        raise NotImplementedError(SKELETON)  # CP4: B1, L, book, B2, read-back, F
+        if set(fields) != set(BOOK_FIELDS) or not all(isinstance(fields[k], str)
+                                                      for k in BOOK_FIELDS):
+            return _reply(409, "OFFER_INVALID")  # e.g. an injected patient_ref (T11)
+        handle_sha256 = hashlib.sha256(offer_handle.encode("utf-8")).hexdigest()
+        elements = (CANONICAL_VERSION, str(scope["clinic_id"]), str(scope["session_id"]),
+                    client_op_id, handle_sha256, str(scope.get("patient_ref") or ""),
+                    *(fields[k] for k in BOOK_FIELDS))
+        canonical = canonical_bytes(elements).decode("ascii")
+        try:
+            out = await self.gateways.call(_GW_B1, {
+                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+                "now": self._now(), "session_id": session_id, "client_op_id": client_op_id,
+                "handle_sha256": handle_sha256, "canonical": canonical,
+                "digest": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
+                "worker_id": self.worker_id})
+        except Exception as error:  # noqa: BLE001
+            if getattr(error, "message", None) == SKELETON:
+                raise NotImplementedError(SKELETON) from None  # CP4: B1 insert and onwards
+            return _refusal(error)
+        if out.get("outcome") in ("OFFER_INVALID", "RULE_FAILED"):
+            return _reply(409, str(out["outcome"]))
+        raise NotImplementedError(SKELETON)  # CP4: L, book, B2, read-back, F
 
     async def decline(self, auth: Auth, session_id: str) -> Reply:
         return await self.end(auth, session_id, "declined")
