@@ -130,6 +130,20 @@ async def _dispatch(service: Any, route: str, auth: Any, data: dict[str, Any]) -
     return await service.end(auth, sid, data["kind"])
 
 
+async def _read_capped(request: Request) -> bytes | None:
+    """The body with a running byte count (Codex CP2 F2): None as soon as the count passes
+    BODY_CAP, before any further chunk is received, whatever Content-Length said (absent or
+    understated). Nothing about the request is echoed."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > BODY_CAP:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_vb_ingress_router(service: Any) -> APIRouter:
     """`service` is a `haloflow.m05.vb_booking.VoiceBookingService`."""
     router = APIRouter()
@@ -140,8 +154,8 @@ def create_vb_ingress_router(service: Any) -> APIRouter:
         declared = request.headers.get("content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > BODY_CAP):
             return _bad(413)
-        raw = await request.body()
-        if len(raw) > BODY_CAP:
+        raw = await _read_capped(request)
+        if raw is None:
             return _bad(413)
         try:
             data = _parse(route, raw)
