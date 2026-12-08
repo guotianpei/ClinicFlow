@@ -337,8 +337,17 @@ def test_vb1_cp3_book_intent_offer_state_is_checked(install: v.VB1Install, world
     elif case == "other-patient":
         _owner(install, "UPDATE {schema}.m05_vb_offers SET patient_ref = 'P2' WHERE offer_id = %s",
                (oid,))
-    elif case == "foreign-session":  # the handle of the 'book' session, sent from 'ver'
-        other = me.handles["book"]
+    elif case == "foreign-session":
+        # an UNCONSUMED, unexpired offer with identical fields and the same patient, but minted
+        # in another VERIFIED session of the same clinic ('pend'); sent from 'ver'
+        other = f"vb1-cp3-foreign-{uuid.uuid4().hex}"
+        _owner(install, "INSERT INTO {schema}.m05_vb_offers (offer_id, clinic_id, session_id,"
+               " handle_sha256, patient_ref, visit_type_id, provider_id, department_id,"
+               " location_id, slot_ref, start_utc, end_utc, time_zone, expires_at, created_at)"
+               " SELECT gen_random_uuid(), clinic_id, %s, %s, patient_ref, visit_type_id,"
+               " provider_id, department_id, location_id, slot_ref, start_utc, end_utc,"
+               " time_zone, expires_at, created_at FROM {schema}.m05_vb_offers"
+               " WHERE offer_id = %s", (me.sessions["pend"], v.sha(other), oid))
         elements = _good(world)
         elements[4] = v.sha(other)
         cmd = {**_intent(world, elements), "handle_sha256": v.sha(other)}
@@ -381,8 +390,14 @@ def test_vb1_cp3_offer_mint_refusals_write_nothing(install: v.VB1Install, world:
     unbound = {**w.command(world, "m05_vb_offer_mint", v.CLINIC_A), "visit_type_id": "VT-9"}
     assert w.assert_success(v.gw(install, "offer_mint", unbound))["outcome"] == \
         "VISIT_TYPE_UNBOUND"
+    assert _snap(install) == before
+    # an OPEN session holding an UNVERIFIED lookup hint (CANDIDATES): never minted for
+    w.assert_success(v.gw(install, "verify_record", {
+        **w.command(world, "m05_vb_verify_record", v.CLINIC_A),
+        "result": {"kind": "CANDIDATES", "patient_ref": "P1", "verify_digest": "1" * 64}}))
+    hinted = _snap(install)
     not_verified = {**w.command(world, "m05_vb_offer_mint", v.CLINIC_A),
                     "session_id": me.sessions["open"]}
     assert w.assert_success(v.gw(install, "offer_mint", not_verified))["outcome"] == \
         "NOT_VERIFIED"
-    assert _snap(install) == before
+    assert _snap(install) == hinted
