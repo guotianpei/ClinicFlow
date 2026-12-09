@@ -10,18 +10,24 @@ NOT_VERIFIED guard of offers, the authentication gate of book, decline, handoff 
 `h1_committed`, H2), end, and Sweepers.sweep_handoff. CP3 (design claude_vb1-cp3-design,
 Codex ALIGN b2b160b4) implements offers (R17 visit binding, adapter search, the pure R6
 prefilter `rule_allows`, minting in the authoritative gateway, R5 handles) and the R6 refusal
-branches of book (OFFER_INVALID before RULE_FAILED); a book request that passes every R6 check
-reaches the CP4 skeleton. Everything else stays the skeleton until its checkpoint.
+branches of book (OFFER_INVALID before RULE_FAILED). CP4 (design v1r1, Codex ALIGN 876985d6)
+implements the B1 claim with R8 replay and its guard order, the bounded in-flight wait, the L
+lease check, the adapter call with op_ref, `normalise_book`, B2 with its retry, and the F-fail
+branches (i) to (iv) with stored response bytes; E during BOOKING records the request and
+answers END_RECORDED. A WRITTEN result reaches the CP5 skeleton. Everything else stays the
+skeleton until its checkpoint.
 
 Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor import.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import secrets
+import time as _monotonic_time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -33,6 +39,7 @@ from haloflow.m05 import vb_text
 from haloflow.m05.vb_commands import AUTH_REFUSALS
 from haloflow.m05.vb_contract import (
     BookRaw,
+    BookRawKind,
     Capabilities,
     ClinicBinding,
     DepartmentBinding,
@@ -127,8 +134,20 @@ class Normalised:
 
 
 def normalise_book(caps: Capabilities, raw: BookRaw) -> Normalised:
-    """Map a raw book outcome by the declared conflict signal (distinct or generic)."""
-    raise NotImplementedError(SKELETON)
+    """Map a raw book outcome by the declared conflict signal (distinct or generic). CP4.
+    An occupied-slot error is a definitive CONFLICT only where the adapter declares a distinct
+    conflict signal; a generic one is UNKNOWN (it may hide our own write). A success without an
+    appointment reference cannot be recorded as WRITTEN, so it is UNKNOWN (fail closed)."""
+    kind = raw.kind
+    if kind is BookRawKind.SUCCESS:
+        return (Normalised(NormalisedKind.BOOKED, raw.appointment_ref) if raw.appointment_ref
+                else Normalised(NormalisedKind.UNKNOWN))
+    if kind is BookRawKind.OCCUPIED:
+        return Normalised(NormalisedKind.CONFLICT if caps.conflict_signal == "distinct"
+                          else NormalisedKind.UNKNOWN)
+    if kind is BookRawKind.VALIDATION:
+        return Normalised(NormalisedKind.REJECTED)
+    return Normalised(NormalisedKind.UNKNOWN)
 
 
 # --- late observations (v1r5 section 5.5, LO1 to LO7) ----------------------------------------
@@ -373,8 +392,51 @@ _GW_H1: Final = "m05_vb_handoff_request"
 _GW_H2: Final = "m05_vb_handoff_process"
 _GW_END: Final = "m05_vb_session_end"
 _GW_SWEEP_HANDOFF: Final = "m05_vb_sweep_handoff"
+_GW_L: Final = "m05_vb_lease_check"
+_GW_B2: Final = "m05_vb_book_record"
 #: a bound on one sweep pass (each iteration commits one candidate or stops)
 _SWEEP_MAX: Final = 1000
+#: CP4 (design claude_vb1-cp4-design-v1r1 sections 3-6, Codex ALIGN 876985d6)
+#: R8 / v1r5 5.4: an existing non-terminal operation is waited for this long, on REAL monotonic
+#: time (the injected Clock is a business clock and never advances in tests), polling the
+#: write-free replay branch of the same B1 command
+IN_FLIGHT_WAIT_SECONDS: Final = 2.0
+IN_FLIGHT_POLL_SECONDS: Final = 0.1
+#: v1r6 A2 / X19: B2 (and its F-fail) is retried in place, with the one adapter result already
+#: obtained, at most this many attempts; the adapter is never called again
+B2_ATTEMPTS: Final = 3
+#: the session statuses a terminal outcome leaves (SESSION_CLOSED applies only after these)
+_SESSION_TERMINAL: Final = ("BOOKED_VERIFIED", "PENDING_STAFF", "DECLINED", "REFUSED",
+                            "ABANDONED")
+_STALE: Final = ("P0003", "VB_STALE_LEASE")
+_PLAIN_409: Final = ("CHANGED_PAYLOAD", "BOOKING_IN_PROGRESS", "SESSION_CLOSED",
+                     "OFFER_INVALID", "RULE_FAILED")
+
+
+@dataclass(frozen=True)
+class _PollFailure:
+    """An exception raised INSIDE one poll, carried as a value so the outer deadline's
+    TimeoutError can never be confused with a gateway TimeoutError (Codex CP4 pin)."""
+
+    error: Exception
+
+
+def _is_stale(error: Exception) -> bool:
+    return (str(getattr(error, "sqlstate", "")), str(getattr(error, "message", ""))) == _STALE
+
+
+def _pending_confirmation() -> Reply:
+    """v1r5 5.4: an operation still non-terminal (no promise, no booking claim)."""
+    return _reply(200, "PENDING_CONFIRMATION")
+
+
+def _unavailable() -> Reply:
+    return _reply(*_UNAVAILABLE, text=vb_text.temporarily_unavailable_text())
+
+
+def _stored(response_json: str) -> Reply:
+    """A terminal operation response: the stored bytes verbatim (v1r6 A2)."""
+    return Reply(200, str(json.loads(response_json)["kind"]), response_json)
 
 
 def _iso(t: datetime) -> str:
@@ -656,10 +718,10 @@ class VoiceBookingService:
 
     async def book(self, auth: Auth, session_id: str, client_op_id: str, offer_handle: str,
                    fields: dict[str, str]) -> Reply:
-        """CP3: authentication, then the R6 refusal branches of B1 in the gateway (OFFER_INVALID
-        before RULE_FAILED; no write, no adapter call). A request that passes every R6 check
-        reaches the CP4 skeleton. No status gate here: R8 replay (CP4) must work on a closed
-        session."""
+        """CP4: authentication, then B1 in the gateway: R8 replay first (stored bytes / in-flight
+        wait / CHANGED_PAYLOAD), then the new-attempt guards, the R6 refusals and the claim;
+        after a claim L, one adapter call, normalisation and B2 with its in-place retry. No
+        status gate here: R8 replay must work on a closed session."""
         try:
             scope = await self._lookup(auth, session_id)  # R1/R2/R14; the session patient
         except Exception as error:  # noqa: BLE001
@@ -672,20 +734,127 @@ class VoiceBookingService:
                     client_op_id, handle_sha256, str(scope.get("patient_ref") or ""),
                     *(fields[k] for k in BOOK_FIELDS))
         canonical = canonical_bytes(elements).decode("ascii")
+        command = {
+            "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
+            "now": self._now(), "session_id": session_id, "client_op_id": client_op_id,
+            "handle_sha256": handle_sha256, "canonical": canonical,
+            "digest": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
+            "worker_id": self.worker_id}
         try:
-            out = await self.gateways.call(_GW_B1, {
-                "auth": {"token_sha256": auth.token_sha256, "line_id": auth.line_id},
-                "now": self._now(), "session_id": session_id, "client_op_id": client_op_id,
-                "handle_sha256": handle_sha256, "canonical": canonical,
-                "digest": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
-                "worker_id": self.worker_id})
-        except Exception as error:  # noqa: BLE001
-            if getattr(error, "message", None) == SKELETON:
-                raise NotImplementedError(SKELETON) from None  # CP4: B1 insert and onwards
+            out = await self.gateways.call(_GW_B1, command)
+        except Exception as error:  # noqa: BLE001 - an uncertain commit never yields a claim
             return _refusal(error)
-        if out.get("outcome") in ("OFFER_INVALID", "RULE_FAILED"):
-            return _reply(409, str(out["outcome"]))
-        raise NotImplementedError(SKELETON)  # CP4: L, book, B2, read-back, F
+        outcome = out.get("outcome")
+        if outcome == "REPLAY":
+            return _stored(str(out["response_json"]))
+        if outcome == "IN_FLIGHT":
+            return await self._await_in_flight(command)
+        if outcome in _PLAIN_409:
+            return _reply(409, str(outcome))
+        if outcome == "NOT_VERIFIED":
+            return _reply(409, "NOT_VERIFIED", text=vb_text.NOT_VERIFIED_TEXT)
+        if outcome == "HANDOFF_PENDING":
+            return await self._close_pending(scope)
+        if outcome != "CLAIMED":  # INVALID_STATE or anything unexpected: fail closed
+            return _unavailable()
+        return await self._book_claimed(scope, str(out["op_id"]), str(out["op_ref"]), fields)
+
+    async def _await_in_flight(self, command: dict[str, Any]) -> Reply:
+        """R8 wait (design 5): re-issue the SAME B1 command (its replay branch is write-free and
+        authenticated) until the operation is terminal or one real monotonic deadline passes.
+        Each poll is bounded by the time left. A failure INSIDE a poll is carried as a value
+        and mapped fail-closed (503); only the outer deadline yields PENDING_CONFIRMATION.
+        Cancellation propagates (no BaseException is caught)."""
+        deadline = _monotonic_time.monotonic() + IN_FLIGHT_WAIT_SECONDS
+        while True:
+            remaining = deadline - _monotonic_time.monotonic()
+            if remaining <= 0:
+                return _pending_confirmation()
+            await asyncio.sleep(min(IN_FLIGHT_POLL_SECONDS, remaining))
+            remaining = deadline - _monotonic_time.monotonic()
+            if remaining <= 0:
+                return _pending_confirmation()
+            try:
+                polled = await asyncio.wait_for(self._poll(command), timeout=remaining)
+            except TimeoutError:  # the outer deadline: inner errors never reach here
+                return _pending_confirmation()
+            if isinstance(polled, _PollFailure):
+                return _refusal(polled.error)
+            if polled.get("outcome") == "REPLAY":
+                return _stored(str(polled["response_json"]))
+            if polled.get("outcome") != "IN_FLIGHT":
+                return _unavailable()
+
+    async def _poll(self, command: dict[str, Any]) -> dict[str, Any] | _PollFailure:
+        try:
+            return await self.gateways.call(_GW_B1, {**command, "now": self._now()})
+        except Exception as error:  # noqa: BLE001 - carried as a value (see _await_in_flight)
+            return _PollFailure(error)
+
+    async def _close_pending(self, scope: dict[str, Any]) -> Reply:
+        """B1 refused a new attempt on a VERIFIED session holding a pending reason (write-free).
+        H2 finalizes it; SESSION_CLOSED only once H2 has committed a terminal status (v1r6 A2);
+        an H2 failure or a non-terminal result is 503 with no promise (the marker stays)."""
+        try:
+            h2 = await self.gateways.call(_GW_H2, {
+                "clinic_id": scope["clinic_id"], "now": self._now(),
+                "session_id": scope["session_id"], "worker_id": self.worker_id, "attempt": 1})
+        except Exception:  # noqa: BLE001 - mapped; SW handoff retries
+            return _unavailable()
+        if h2.get("status") in _SESSION_TERMINAL:
+            return _reply(409, "SESSION_CLOSED")
+        return _unavailable()
+
+    async def _book_claimed(self, scope: dict[str, Any], op_id: str, op_ref: str,
+                            fields: dict[str, str]) -> Reply:
+        """After the B1 claim: L, ONE adapter call with the stored op_ref, normalisation, B2 with
+        the in-place retry (design 6). No BaseException is caught around a pause point."""
+        clinic_id = str(scope["clinic_id"])
+        await self._pause("after_intent")
+        await self._pause("before_lease_check")
+        try:
+            await self.gateways.call(_GW_L, {"clinic_id": clinic_id, "now": self._now(),
+                                             "op_id": op_id, "worker_id": self.worker_id})
+        except Exception as error:  # noqa: BLE001 - L failed: stop, never call book
+            # stale: no adapter result exists; its later resolution is CP6 (R)
+            return _pending_confirmation() if _is_stale(error) else _unavailable()
+        await self._pause("after_lease_check")
+        binding = _binding(scope)
+        visit = binding.visit(fields["visit_type_id"])
+        if visit is None:  # the binding no longer binds the visit type: no adapter call
+            return _unavailable()
+        try:
+            raw = await self.adapter.book(binding, fields["slot_ref"],
+                                          str(scope.get("patient_ref") or ""), visit, op_ref)
+        except Exception:  # noqa: BLE001 - transport: the outcome is unknown, never a failure
+            normalised = Normalised(NormalisedKind.UNKNOWN)
+        else:
+            normalised = normalise_book(self.adapter.capabilities(), raw)
+        await self._pause("after_book_return")
+        out: dict[str, Any] | None = None
+        for attempt in range(1, B2_ATTEMPTS + 1):
+            if attempt > 1:
+                await self._pause("before_b2_retry")
+            try:
+                out = await self.gateways.call(_GW_B2, {
+                    "clinic_id": clinic_id, "now": self._now(), "op_id": op_id,
+                    "worker_id": self.worker_id, "attempt": attempt,
+                    "normalised": {"kind": normalised.kind.value,
+                                   "appointment_ref": normalised.appointment_ref}})
+                break
+            except Exception as error:  # noqa: BLE001 - rolled back, or an uncertain commit
+                if _is_stale(error):
+                    # CP6: LR(definitive) with the in-memory result, then its stored response
+                    return _pending_confirmation()
+                if attempt == B2_ATTEMPTS:
+                    # CP6: LR(definitive) of the result that could not be committed (X19)
+                    return _unavailable()
+        assert out is not None
+        if out.get("outcome") == "FAILED":
+            return _stored(str(out["response_json"]))
+        if out.get("outcome") == "WRITTEN":
+            await self._pause("after_written")
+        raise NotImplementedError(SKELETON)  # CP5: read-back, F-ok, attribution, F-unres
 
     async def decline(self, auth: Auth, session_id: str) -> Reply:
         return await self.end(auth, session_id, "declined")
@@ -714,6 +883,11 @@ class VoiceBookingService:
             # E left it to H2 (T49), or a reason H1 committed on a closed session is still
             # without its item: H2 now, never a bare SESSION_ENDED over a pending request
             return await self._settle(scope, after_h1=False)
+        if scope.get("recorded") and scope.get("active_op_id") is not None:
+            # CP4 (T44 / T51 / T66 HTTP (ii)): E during BOOKING records the request only; the
+            # booking's finalizer closes the session (F-fail (ii) / (i), F-ok, F-unres). The
+            # caller is ending the call: a goodbye, no outcome claim, no promise.
+            return _reply(200, "END_RECORDED", text=vb_text.ENDED_TEXT)
         return self._state_reply(scope)  # closed, nothing pending: SESSION_ENDED or HANDOFF
 
 

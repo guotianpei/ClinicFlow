@@ -27,6 +27,9 @@ DRAFT_LABEL: Final = "SYNTHETIC DRAFT"
 #: item 10; real wording stays with the owner before live use)
 CONFLICT_RETRY_TEXT: Final = "That time was just taken. I can look for other times."
 REJECTED_RETRY_TEXT: Final = "I couldn't book that time. I can look for other times."
+#: v1r6 A2 not-booked sentence of the non-retryable F-fail branches (CP4: (i), (ii), (iii));
+#: the same bytes as the test-owned pinned table
+NOT_BOOKED_TEXT: Final = "I couldn't book that time."
 #: v1r6 A2 F-ok `confirmation` object: read-back fields only (R10), keys in this order;
 #: `start_local` is RFC 3339 local wall time with the read-back instant's own offset
 CONFIRMATION_KEYS: Final = ("appointment_ref", "start_local", "time_zone", "provider_display",

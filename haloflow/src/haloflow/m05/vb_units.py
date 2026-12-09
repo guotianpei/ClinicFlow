@@ -33,6 +33,7 @@ from typing import Final
 
 from haloflow.m01.provisioning.roles import RUNTIME_ROLE
 from haloflow.m01.provisioning.units import UnitDefinition, UnitDefinitions
+from haloflow.m05 import vb_text
 from haloflow.m05.av_acl_units import HX1_TARGET as BASELINE_TARGET
 from haloflow.m05.reminder_units import _definition, _profile
 from haloflow.m05.vb_commands import COMMAND_KEYS
@@ -858,8 +859,161 @@ _OFFER_MINT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
 END;
 """))
 
+# --- CP4 (design claude_vb1-cp4-design-v1r1, Codex ALIGN 876985d6) -----------------------------
+#
+# The frozen T30a pins the VB1 function set to the gateways plus two helpers, so the canonical
+# response encoder is NOT a SQL function: `_json_str_sql` generates one inlined expression.
+# Every function reference in it is pg_catalog-qualified (T30e). It reproduces Python's
+# json.dumps(s, ensure_ascii=True) for every string PostgreSQL text can hold: the short escapes,
+# \u00XX for the other C0 controls, \uXXXX (lowercase) for U+007F..U+FFFF (DEL included, as
+# ensure_ascii escapes everything outside 0x20..0x7E), a surrogate pair above U+FFFF; the empty
+# string is two quotes and SQL NULL stays NULL. NUL and lone surrogates cannot be stored in
+# PostgreSQL text and are refused earlier (jsonb input), never encoded.
+
+_SESSION_TERMINAL_SQL: Final = _in(SESSION_STATUSES[3:])
+_OP_TERMINAL_SQL: Final = _in(OP_TERMINAL)
+
+
+def _sql_lit(text: str) -> str:
+    """A standard-conforming SQL string literal of constant text (build time only)."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _json_str_sql(expr: str) -> str:
+    """SQL expression: the canonical JSON string encoding of the text expression `expr`
+    (evaluated per character; `expr` must be side-effect free)."""
+    code = "pg_catalog.ascii(vb_ch.c)"
+    return (
+        "(CASE WHEN (" + expr + ") IS NULL THEN NULL ELSE '\"' || COALESCE((SELECT "
+        "pg_catalog.string_agg(CASE"
+        " WHEN vb_ch.c = '\"' THEN '\\\"'"
+        " WHEN vb_ch.c = '\\' THEN '\\\\'"
+        " WHEN vb_ch.c = pg_catalog.chr(8) THEN '\\b'"
+        " WHEN vb_ch.c = pg_catalog.chr(12) THEN '\\f'"
+        " WHEN vb_ch.c = pg_catalog.chr(10) THEN '\\n'"
+        " WHEN vb_ch.c = pg_catalog.chr(13) THEN '\\r'"
+        " WHEN vb_ch.c = pg_catalog.chr(9) THEN '\\t'"
+        f" WHEN {code} < 32 OR {code} BETWEEN 127 AND 65535"
+        f" THEN '\\u' || pg_catalog.lpad(pg_catalog.to_hex({code}), 4, '0')"
+        f" WHEN {code} > 65535 THEN '\\u' || pg_catalog.to_hex(55296 + ({code} - 65536) / 1024)"
+        f" || '\\u' || pg_catalog.to_hex(56320 + pg_catalog.mod({code} - 65536, 1024))"
+        " ELSE vb_ch.c END, '' ORDER BY vb_g.i)"
+        " FROM pg_catalog.generate_series(1, pg_catalog.char_length(" + expr + ")) AS vb_g (i)"
+        " CROSS JOIN LATERAL (SELECT pg_catalog.substr(" + expr + ", vb_g.i, 1) AS c) AS vb_ch),"
+        " '') || '\"' END)")
+
+
+_CB_HEAD, _CB_TAIL = vb_text.CALLBACK_SENTENCE.split("{callback}")
+
+
+def _response_sql() -> str:
+    """v1r6 A2 F-fail response text, built in the terminalizing transaction from v_rkind,
+    v_retry, v_status, v_cbout (callback, NULL unless an item committed) and the operation
+    row v_op; keys in the fixed order; never a jsonb round trip."""
+    text = (
+        "CASE WHEN v_retry THEN CASE v_rkind WHEN 'OP_CONFLICT' THEN "
+        + _sql_lit(vb_text.CONFLICT_RETRY_TEXT) + " ELSE " + _sql_lit(vb_text.REJECTED_RETRY_TEXT)
+        + " END WHEN v_status = 'PENDING_STAFF' THEN " + _sql_lit(vb_text.NOT_BOOKED_TEXT + " ")
+        + " || CASE WHEN v_cbout IS NULL THEN " + _sql_lit(vb_text.NO_TIME_SENTENCE) + " ELSE "
+        + _sql_lit(_CB_HEAD) + " || v_cbout || " + _sql_lit(_CB_TAIL) + " END ELSE "
+        + _sql_lit(vb_text.NOT_BOOKED_TEXT) + " END")
+    return (
+        r"""
+        v_txt := """ + text + r""";
+        v_resp := '{"v":"vb1-r1","kind":' || """ + _json_str_sql("v_rkind") + r"""
+            || ',"op_id":' || """ + _json_str_sql("v_op.op_id::text") + r"""
+            || ',"client_op_id":' || """ + _json_str_sql("v_op.client_op_id") + r"""
+            || ',"retryable":' || CASE WHEN v_retry THEN 'true' ELSE 'false' END
+            || ',"session_after":' || """ + _json_str_sql("v_status") + r"""
+            || ',"callback":' || COALESCE(""" + _json_str_sql("v_cbout") + r""", 'null')
+            || ',"text":' || """ + _json_str_sql("v_txt") + r""" || '}';
+""")
+
+
+_CP4_DECLARE: Final = r"""
+    v_op record;
+    v_opid uuid;
+    v_ref text;
+    v_u1 text;
+    v_u2 text;
+    v_worker text;
+    v_nkind text;
+    v_appt text;
+    v_rkind text;
+    v_status text;
+    v_retry boolean;
+    v_pending boolean;
+    v_branch text;
+    v_cbout text;
+    v_resp text;
+    v_fail integer;
+"""
+
+#: R8 replay (before every new-attempt guard, the offer and the rules; write-free). The digest
+#: is recomputed from the submitted canonical text: a different payload, or a command whose
+#: digest does not match its own canonical text, is CHANGED_PAYLOAD.
+_R8_REPLAY: Final = r"""
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.session_id = v_s.session_id AND o.client_op_id = v_cop;
+    IF FOUND THEN
+        v_digest := pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_txt, 'UTF8')),
+                                      'hex');
+        IF v_op.digest IS DISTINCT FROM v_digest
+           OR (p_command ->> 'digest') IS DISTINCT FROM v_digest THEN
+            RETURN pg_catalog.jsonb_build_object('outcome', 'CHANGED_PAYLOAD');
+        ELSIF v_op.state IN (""" + _OP_TERMINAL_SQL + r""") THEN
+            RETURN pg_catalog.jsonb_build_object('outcome', 'REPLAY', 'op_id', v_op.op_id::text,
+                                                 'response_json', v_op.response_json);
+        END IF;
+        RETURN pg_catalog.jsonb_build_object('outcome', 'IN_FLIGHT', 'op_id', v_op.op_id::text);
+    END IF;
+    -- B1 new-attempt guards (v1r5 5.2 B1, R18; v1r6 A2: SESSION_CLOSED only when terminal)
+    IF v_s.status IN (""" + _SESSION_TERMINAL_SQL + r""") THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'SESSION_CLOSED');
+    ELSIF v_s.active_op_id IS NOT NULL OR v_s.status = 'BOOKING' THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'BOOKING_IN_PROGRESS');
+    ELSIF v_s.status = 'OPEN' THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'NOT_VERIFIED');
+    ELSIF v_s.status <> 'VERIFIED' THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'INVALID_STATE');
+    ELSIF NOT (v_s.handoff_reasons <@ v_s.handoff_done) THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'HANDOFF_PENDING');
+    ELSIF v_s.end_requested IS NOT NULL OR v_s.patient_ref IS NULL THEN
+        -- unreachable through the gateways (design 3.4): an owner-built state, refused
+        RETURN pg_catalog.jsonb_build_object('outcome', 'INVALID_STATE');
+    END IF;
+"""
+
+#: the B1 claim (v1r5 5.2): op INTENT leased to the caller, offer consumed, session BOOKING with
+#: both pointers. op_ref: 128 random bits as 32 lowercase hex, from two v4 UUIDs (the 30 fully
+#: random nibbles of the first, skipping its version and variant nibbles, and two of the second)
+_B1_CLAIM: Final = r"""
+    v_worker := p_command ->> 'worker_id';
+    IF pg_catalog.char_length(v_worker) NOT BETWEEN 1 AND 128 THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    v_opid := pg_catalog.gen_random_uuid();
+    v_u1 := pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', '');
+    v_u2 := pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', '');
+    v_ref := pg_catalog.substr(v_u1, 1, 12) || pg_catalog.substr(v_u1, 14, 3)
+             || pg_catalog.substr(v_u1, 18, 15) || pg_catalog.substr(v_u2, 1, 2);
+    INSERT INTO {schema}.m05_vb_operations AS o (op_id, clinic_id, session_id, client_op_id,
+        offer_id, state, origin_worker, lease_owner, lease_until, canonical, digest, op_ref,
+        created_at)
+    VALUES (v_opid, v_s.clinic_id, v_s.session_id, v_cop, v_off.offer_id, 'INTENT', v_worker,
+        v_worker, v_now + pg_catalog.make_interval(secs => 30), v_txt, p_command ->> 'digest',
+        v_ref, v_now);
+    UPDATE {schema}.m05_vb_offers AS o SET consumed_by_op = v_opid
+     WHERE o.offer_id = v_off.offer_id;
+    UPDATE {schema}.m05_vb_call_sessions AS s
+       SET status = 'BOOKING', active_op_id = v_opid, last_op_id = v_opid, last_activity_at = v_now
+     WHERE s.session_id = v_s.session_id;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'CLAIMED', 'op_id', v_opid::text,
+                                         'op_ref', v_ref);
+"""
+
 #: the 13 canonical elements (v1r5 3.2) as text, 1-based in the comments, 0-based in jsonb
-_BOOK_INTENT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
+_BOOK_INTENT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, _CP4_DECLARE, "BEGIN",
                                     _keys_check("m05_vb_book_intent"), _AUTH, _LOCK_SESSION, r"""
     IF pg_catalog.jsonb_typeof(p_command -> 'client_op_id') IS DISTINCT FROM 'string'
        OR pg_catalog.jsonb_typeof(p_command -> 'handle_sha256') IS DISTINCT FROM 'string'
@@ -872,14 +1026,7 @@ _BOOK_INTENT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
     v_cop := p_command ->> 'client_op_id';
     v_h := p_command ->> 'handle_sha256';
     v_txt := p_command ->> 'canonical';
-    -- CP4: the R8 replay lookup of (session, client_op_id) is inserted HERE, before the session
-    -- preconditions, offer expiry and rules (Codex CP3 pin: replay works on a closed session).
-    -- B1 preconditions; their refusal kinds are CP4 scope, so a failing one stays the skeleton.
-    IF v_s.status <> 'VERIFIED' OR v_s.patient_ref IS NULL OR v_s.active_op_id IS NOT NULL
-       OR v_s.end_requested IS NOT NULL OR NOT (v_s.handoff_reasons <@ v_s.handoff_done) THEN
-        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '""" + SKELETON_MESSAGE + r"""';
-    END IF;
-""", _READ_CONFIG, r"""
+""", _R8_REPLAY, _READ_CONFIG, r"""
     -- R6 offer checks: any failure is OFFER_INVALID, returned (not raised), nothing written
     v_ok := false;
     v_c := NULL;
@@ -935,8 +1082,146 @@ _BOOK_INTENT_BODY: Final = "".join((_REQUEST_DECLARE, _CP3_DECLARE, "BEGIN",
     IF NOT v_ok THEN
         RETURN pg_catalog.jsonb_build_object('outcome', 'RULE_FAILED');
     END IF;
-    -- every R6 check passed: CP4 adds the B1 claim (operation insert, offer consumption)
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '""" + SKELETON_MESSAGE + r"""';
+    -- every R6 check passed: the B1 claim
+""", _B1_CLAIM, r"""
+END;
+"""))
+
+#: worker path (L, B2): the operation of the caller's clinic, then the session row locked
+#: first and the operation row second (lock order session -> op, v1r5 5.1)
+_OP_SCOPE: Final = r"""
+    v_clinic := p_command ->> 'clinic_id';
+    v_worker := p_command ->> 'worker_id';
+    IF v_clinic IS NULL OR v_worker IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    v_txt := p_command ->> 'op_id';
+    IF v_txt IS NULL OR v_txt !~ """ + _UUID_RE + r""" THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    v_opid := v_txt::uuid;
+    SELECT o.session_id INTO v_sid FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_opid AND o.clinic_id = v_clinic;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_opid AND o.session_id = v_s.session_id FOR UPDATE;
+"""
+
+_STALE_RAISE: Final = (
+    "RAISE EXCEPTION USING ERRCODE = 'P0003', MESSAGE = 'VB_STALE_LEASE';")
+
+#: L (v1r5 5.2, strengthened per design 4 / Codex Q4): op non-terminal, owned by the caller,
+#: lease set and not passed (equality renews); renew +30 s from the command's now
+_LEASE_CHECK_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, "BEGIN",
+                                    _keys_check("m05_vb_lease_check"), _OP_SCOPE, r"""
+    IF v_op.state NOT IN ('INTENT', 'WRITTEN', 'UNKNOWN')
+       OR v_op.lease_owner IS DISTINCT FROM v_worker
+       OR v_op.lease_until IS NULL OR v_op.lease_until < v_now THEN
+        """ + _STALE_RAISE + r"""
+    END IF;
+    UPDATE {schema}.m05_vb_operations AS o
+       SET lease_until = v_now + pg_catalog.make_interval(secs => 30)
+     WHERE o.op_id = v_op.op_id RETURNING * INTO v_op;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'RENEWED', 'op_id', v_op.op_id::text,
+        'lease_until', pg_catalog.to_char(v_op.lease_until AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+END;
+"""))
+
+#: B2 (v1r5 5.2 + v1r6 A1/A2): owner and state checked under the lock; BOOKED -> WRITTEN,
+#: UNKNOWN -> UNKNOWN, CONFLICT / REJECTED -> F-fail in this one transaction with its first
+#: matching branch, items, the stored canonical response and terminal_at. An item fault (seam)
+#: rolls all of it back; the worker retries in place with the same result.
+_BOOK_RECORD_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, "BEGIN",
+                                    _keys_check("m05_vb_book_record"), _WORKER_HEAD, r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'normalised') IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_keys
+      FROM pg_catalog.jsonb_object_keys(p_command -> 'normalised') AS k;
+    v_nkind := p_command -> 'normalised' ->> 'kind';
+    v_appt := p_command -> 'normalised' ->> 'appointment_ref';
+    IF v_keys IS DISTINCT FROM ARRAY['appointment_ref', 'kind']::text[]
+       OR v_nkind IS NULL OR v_nkind NOT IN ('BOOKED', 'CONFLICT', 'REJECTED', 'UNKNOWN')
+       OR (v_nkind = 'BOOKED' AND (pg_catalog.jsonb_typeof(p_command -> 'normalised'
+                                       -> 'appointment_ref') IS DISTINCT FROM 'string'
+                                   OR pg_catalog.char_length(v_appt) NOT BETWEEN 1 AND 256))
+       OR (v_nkind <> 'BOOKED' AND v_appt IS NOT NULL) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+""", _OP_SCOPE, r"""
+    IF v_op.lease_owner IS DISTINCT FROM v_worker OR v_op.state NOT IN ('INTENT', 'UNKNOWN') THEN
+        """ + _STALE_RAISE + r"""
+    END IF;
+    IF v_nkind = 'BOOKED' THEN
+        UPDATE {schema}.m05_vb_operations AS o SET state = 'WRITTEN', appointment_ref = v_appt
+         WHERE o.op_id = v_op.op_id;
+        RETURN pg_catalog.jsonb_build_object('outcome', 'WRITTEN', 'op_id', v_op.op_id::text);
+    ELSIF v_nkind = 'UNKNOWN' THEN
+        UPDATE {schema}.m05_vb_operations AS o SET state = 'UNKNOWN' WHERE o.op_id = v_op.op_id;
+        RETURN pg_catalog.jsonb_build_object('outcome', 'UNKNOWN', 'op_id', v_op.op_id::text);
+    END IF;
+    -- F-fail (v1r5 5.2): the first matching branch
+    v_fail := v_s.failures + 1;
+    v_pending := NOT (v_s.handoff_reasons <@ v_s.handoff_done);
+    v_rkind := CASE v_nkind WHEN 'CONFLICT' THEN 'OP_CONFLICT' ELSE 'OP_REJECTED' END;
+    v_retry := false;
+    v_cbout := NULL;
+    IF v_pending THEN
+        v_branch := 'i';
+        v_status := 'PENDING_STAFF';
+    ELSIF v_s.end_requested IS NOT NULL THEN
+        v_branch := 'ii';
+        v_status := CASE WHEN v_s.end_requested = 'disconnect' THEN 'ABANDONED' ELSE 'DECLINED' END;
+    ELSIF v_fail >= 3 THEN
+        v_branch := 'iii';
+        v_status := 'PENDING_STAFF';
+    ELSE
+        v_branch := 'iv';
+        v_status := 'VERIFIED';
+        v_retry := true;
+    END IF;
+    IF v_branch IN ('i', 'iii') THEN
+        SELECT b.callback_text INTO v_cb FROM {schema}.m05_vb_clinic_bindings AS b
+         WHERE b.clinic_id = v_s.clinic_id;
+        PERFORM {schema}.vb_item_fault('m05_vb_book_record', v_attempt);
+        IF v_branch = 'i' THEN
+            INSERT INTO {schema}.m05_vb_items AS i (item_id, clinic_id, session_id, reason,
+                discriminator, callback_text, created_at)
+            SELECT pg_catalog.gen_random_uuid(), v_s.clinic_id, v_s.session_id, r, '', v_cb, v_now
+              FROM pg_catalog.unnest(v_s.handoff_reasons) AS r
+             WHERE NOT (r = ANY (v_s.handoff_done))
+            ON CONFLICT (session_id, reason, discriminator) DO NOTHING;
+        ELSE
+            INSERT INTO {schema}.m05_vb_items AS i (item_id, clinic_id, session_id, reason,
+                discriminator, op_id, callback_text, created_at)
+            VALUES (pg_catalog.gen_random_uuid(), v_s.clinic_id, v_s.session_id, 'retry_limit',
+                '', v_op.op_id, v_cb, v_now)
+            ON CONFLICT (session_id, reason, discriminator) DO NOTHING;
+        END IF;
+        v_cbout := v_cb;
+    END IF;
+""", _response_sql(), r"""
+    UPDATE {schema}.m05_vb_operations AS o
+       SET state = 'FAILED', response_json = v_resp, terminal_at = v_now
+     WHERE o.op_id = v_op.op_id RETURNING o.response_json INTO v_resp;
+    UPDATE {schema}.m05_vb_call_sessions AS s
+       SET status = v_status, failures = v_fail, active_op_id = NULL,
+           handoff_done = CASE WHEN v_branch = 'i' THEN s.handoff_reasons ELSE s.handoff_done END,
+           outcome_mode = CASE WHEN v_status = 'VERIFIED' THEN s.outcome_mode
+                               ELSE 'SIMULATED' END,
+           finalized_at = CASE WHEN v_status = 'VERIFIED' THEN s.finalized_at ELSE v_now END,
+           last_activity_at = v_now
+     WHERE s.session_id = v_s.session_id;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'FAILED', 'op_id', v_op.op_id::text,
+                                         'session_after', v_status, 'response_json', v_resp);
 END;
 """))
 
@@ -949,6 +1234,8 @@ _CP2_BODIES: Final = {
     "m05_vb_handoff_process": _HANDOFF_PROCESS_BODY,
     "m05_vb_session_end": _SESSION_END_BODY,
     "m05_vb_sweep_handoff": _SWEEP_HANDOFF_BODY,
+    "m05_vb_lease_check": _LEASE_CHECK_BODY,
+    "m05_vb_book_record": _BOOK_RECORD_BODY,
 }
 
 GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _CP2_BODIES.get(name, _SKELETON_BODY))
