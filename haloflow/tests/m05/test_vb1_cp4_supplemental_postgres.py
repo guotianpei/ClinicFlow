@@ -161,6 +161,8 @@ def test_vb1_cp4_guard_pending_reason_replay_then_h2_then_session_closed(
         replay = await book(svc, sid, _o, "op-1")
         replay_calls = _gw_names(svc)[n:]
         mid = (v.session_row(install, sid), v.items(install, sid))
+        # armed so that a missing guard ends at its own F-fail reply, not at a later skeleton
+        sim.arm("validation_error")
         new = await book(svc, sid, o2, "op-2")
         return {"sid": sid, "first": first, "replay": replay, "replay_calls": replay_calls,
                 "mid": mid, "new": new}
@@ -210,6 +212,7 @@ def test_vb1_cp4_guard_owner_built_invalid_state_is_503_and_writes_nothing(
         before = _snap(install)
         replay = await book(svc, sid, o, "op-1")
         after_replay = _snap(install)
+        sim.arm("validation_error")  # a missing guard ends at an F-fail reply, not a skeleton
         new = await book(svc, sid, o2, "op-2")
         return {"first": first, "replay": replay, "new": new, "before": before,
                 "after_replay": after_replay, "after": _snap(install)}
@@ -326,6 +329,12 @@ def test_vb1_cp4_op_ref_representation_and_uniqueness(install: v.VB1Install) -> 
     assert len(set(refs)) == 200 and stored == set(refs)
     assert len({r[12] for r in refs}) > 1, "position 13 is constant (a UUID version nibble?)"
     assert {r[16] for r in refs} - set("89ab"), "position 17 only takes variant values"
+    # every position, not only 13 and 17: a version (1 value) or variant (4 values) nibble kept
+    # anywhere shows at most 4 values; a uniform nibble shows fewer than 10 of 16 in 200 draws
+    # with probability below 1e-40 (added after the CP4 mutation discovery, probe D11)
+    narrow = {i: sorted({r[i] for r in refs}) for i in range(32)
+              if len({r[i] for r in refs}) < 10}
+    assert not narrow, f"op_ref positions with too few values: {narrow}"
 
 
 def test_vb1_cp4_op_ref_reaches_the_adapter_and_never_a_reply_or_log(
@@ -619,6 +628,12 @@ def test_vb1_cp4_l_refusals_write_nothing(install: v.VB1Install, world: w.World,
     if case == "null_lease":
         _owner(install, "UPDATE {schema}.m05_vb_operations SET lease_until = NULL WHERE op_id"
                " = %s", (op,))
+    if case == "terminal_op":
+        # the terminal op otherwise also fails the owner / lease clauses: give it the caller's
+        # live lease so only the state clause can refuse (mutation discovery, probe D15)
+        _owner(install, "UPDATE {schema}.m05_vb_operations SET lease_owner = %s, lease_until"
+               " = %s WHERE op_id = %s",
+               (w.WORKER, w.NOW + timedelta(seconds=30), world.clinics[v.CLINIC_A].ops["term"]))
     cmd = (_l_cmd(world, w.iso(w.NOW), "w9") if case == "stale_owner"
            else _l_cmd(world, w.iso(w.NOW), key="term") if case == "terminal_op"
            else _l_cmd(world, w.iso(w.NOW)))
@@ -635,6 +650,7 @@ def test_vb1_cp4_stale_l_in_the_service_makes_no_book_call(install: v.VB1Install
     async def go() -> tuple[str, Any]:
         sid = await verified(s1)
         o = await offer(s1, sid)
+        sim.arm("validation_error")  # a carried-on book ends at its F-fail reply (probe D49)
         p.hold("before_lease_check")
         task = asyncio.create_task(book(s1, sid, o))
         try:
@@ -660,6 +676,25 @@ def _b2_cmd(world: w.World, kind: str, ref: str | None = None, *, worker: str = 
     return {**w.command(world, "m05_vb_book_record", v.CLINIC_A), "worker_id": worker,
             "attempt": attempt, "op_id": world.clinics[v.CLINIC_A].ops[key],
             "normalised": {"kind": kind, "appointment_ref": ref}}
+
+
+@pytest.mark.parametrize("signal", ["distinct", "generic"])
+@pytest.mark.parametrize("ref", [None, ""], ids=["none", "empty"])
+def test_vb1_cp4_normalise_success_without_reference_is_unknown(signal: str,
+                                                                ref: str | None) -> None:
+    """A success with no appointment reference cannot be recorded as WRITTEN: UNKNOWN (fail
+    closed) on either conflict signal; with a reference it is BOOKED (added after the CP4
+    mutation discovery, probe D55: the frozen normalise table has no reference-less success)."""
+    from haloflow.m05.vb_booking import NormalisedKind, normalise_book
+    from haloflow.m05.vb_contract import BookRaw, BookRawKind, Capabilities
+
+    caps = Capabilities(slot_ref_becomes_appointment_ref=False, can_send_correlation=True,
+                        can_read_correlation=True, conflict_signal=signal,  # type: ignore[arg-type]
+                        supports_hold=False)
+    got = normalise_book(caps, BookRaw(BookRawKind.SUCCESS, ref))
+    assert (got.kind, got.appointment_ref) == (NormalisedKind.UNKNOWN, None), got
+    ok = normalise_book(caps, BookRaw(BookRawKind.SUCCESS, "APPT-1"))
+    assert (ok.kind, ok.appointment_ref) == (NormalisedKind.BOOKED, "APPT-1"), ok
 
 
 def test_vb1_cp4_b2_booked_is_written(install: v.VB1Install, world: w.World) -> None:
