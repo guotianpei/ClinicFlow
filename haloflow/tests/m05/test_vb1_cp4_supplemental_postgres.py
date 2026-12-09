@@ -215,7 +215,12 @@ def test_vb1_cp4_guard_owner_built_invalid_state_is_503_and_writes_nothing(
                 "after_replay": after_replay, "after": _snap(install)}
 
     r = run(go())
-    assert r["replay"].body == r["first"].body
+    if invalid == "end_only":
+        assert r["replay"].body == r["first"].body
+    else:
+        # the session patient is a canonical element (v1r5 3.2): with it cleared the same
+        # request is a different payload, which R8 itself answers (before any guard)
+        assert (r["replay"].status, body(r["replay"])["kind"]) == (409, "CHANGED_PAYLOAD")
     assert r["after_replay"] == r["before"]
     assert (r["new"].status, body(r["new"])["kind"]) == (503, "TEMPORARILY_UNAVAILABLE"), r["new"]
     assert r["after"] == r["before"], "an invalid-state refusal wrote"
@@ -947,6 +952,38 @@ def test_vb1_cp4_step_t34_booking_in_progress(install: v.VB1Install, sim: Any,
     assert (other.status, body(other)["kind"]) == (409, "BOOKING_IN_PROGRESS"), other
     assert [o["client_op_id"] for o in v.ops_of(install, sid)] == ["op-a"]
     assert sim.calls["book"] == 1
+
+
+def test_vb1_cp4_end_during_booking_is_recorded_with_a_goodbye(install: v.VB1Install, sim: Any,
+                                                               clock: v.FakeClock) -> None:
+    """Added after the first implementation run (frozen T66 HTTP (ii) rows: E during BOOKING
+    answered 409 BOOKING_IN_PROGRESS). E only records the request; the reply is 200 with no
+    outcome claim and no promise; the booking's F-fail (ii) then closes the session."""
+    p = v.Pauses()
+    s1, s2 = v.service(install, sim, clock, "w1", p), v.service(install, sim, clock, "w2")
+
+    async def go() -> tuple[str, Any, dict[str, Any], Any]:
+        sid = await verified(s1)
+        o = await offer(s1, sid)
+        sim.arm("validation_error")
+        p.hold("after_lease_check")
+        task = asyncio.create_task(book(s1, sid, o))
+        try:
+            await asyncio.wait_for(p.reached("after_lease_check"), 20)
+            ended = await s2.end(v.auth(), sid, "done")
+            mid = v.session_row(install, sid)
+            p.release("after_lease_check")
+            first = await asyncio.wait_for(task, 20)
+        finally:
+            await v.settle(task)
+        return sid, ended, mid, first
+
+    sid, ended, mid, first = run(go())
+    assert (ended.status, body(ended)["kind"]) == (200, "END_RECORDED"), ended
+    assert "callback" not in body(ended) and "book" not in body(ended).get("text", "").lower()
+    assert (mid["status"], mid["end_requested"]) == ("BOOKING", "done"), mid
+    assert body(first)["session_after"] == "DECLINED", first
+    v.assert_session(install, sid, status="DECLINED", failures=1)
 
 
 def test_vb1_cp4_step_t18_changed_payload_after_rejected(install: v.VB1Install, svc: Any,
