@@ -14,8 +14,11 @@ branches of book (OFFER_INVALID before RULE_FAILED). CP4 (design v1r1, Codex ALI
 implements the B1 claim with R8 replay and its guard order, the bounded in-flight wait, the L
 lease check, the adapter call with op_ref, `normalise_book`, B2 with its retry, and the F-fail
 branches (i) to (iv) with stored response bytes; E during BOOKING records the request and
-answers END_RECORDED. A WRITTEN result reaches the CP5 skeleton. Everything else stays the
-skeleton until its checkpoint.
+answers END_RECORDED. CP5 (design claude_vb1-cp5-design-v1r1 + v1r2, Codex ALIGN; freeze ALIGN
+e975d2cd) implements the read-back with the R10 predicate `r10_match`, F-ok, request-path
+attribution of an UNKNOWN result (FOUND -> B2 BOOKED(ref) -> read-back; ABSENT / UNDETERMINED
+-> F-unres), F-unres, and the finalize retry; LOOKUP is read without the session lock (L1).
+Everything else stays the skeleton until its checkpoint.
 
 Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor import.
 """
@@ -38,6 +41,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from haloflow.m05 import vb_text
 from haloflow.m05.vb_commands import AUTH_REFUSALS
 from haloflow.m05.vb_contract import (
+    Appointment,
     BookRaw,
     BookRawKind,
     Capabilities,
@@ -46,6 +50,8 @@ from haloflow.m05.vb_contract import (
     PatientCriteria,
     SchedulingAdapter,
     Slot,
+    SlotState,
+    SlotStateKind,
     Unknown,
     VisitBinding,
     Window,
@@ -55,7 +61,7 @@ __all__ = [
     "CANONICAL_VERSION", "RESPONSE_VERSION", "Attribution", "CorrClass", "Disposition",
     "LateDecision", "ListClass", "Normalised", "NormalisedKind", "ObsKind", "OpTerminal",
     "SlotClass", "UnreachableLateInput", "canonical_bytes", "canonical_digest",
-    "classify_attribution", "late_rule", "normalise_book",
+    "classify_attribution", "late_rule", "normalise_book", "R10Match", "r10_match",
     "Auth", "GatewayPort", "Reply", "VoiceBookingService", "RecoveryWorker", "Sweepers",
 ]
 
@@ -524,6 +530,100 @@ def _binding(scope: dict[str, Any]) -> ClinicBinding:
         tuple(VisitBinding(str(vt), str(vv)) for vt, vv in sorted(b["visit_types"].items())))
 
 
+# --- CP5: R10 and request-path attribution (design claude_vb1-cp5-design-v1r1 sections 5-6) ----
+
+_GW_FOK: Final = "m05_vb_book_finalize_ok"
+_GW_FUNRES: Final = "m05_vb_book_finalize_unresolved"
+#: design 9: F-ok / F-unres are retried in place like B2, with the same in-memory result
+FINALIZE_ATTEMPTS: Final = 3
+
+
+class R10Match(Enum):
+    """The R10 record predicate (stated contract, Codex freeze ALIGN e975d2cd)."""
+
+    MATCH = "MATCH"
+    MISMATCH = "MISMATCH"
+    UNBOUND = "UNBOUND"
+
+
+def _parse_z(text: str) -> datetime:
+    """A canonical RFC 3339 UTC second with Z (as stored at B1) as an aware instant."""
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def r10_match(record: Appointment, *, binding: ClinicBinding, canonical: tuple[str, ...],
+              appointment_ref: str | None) -> R10Match:
+    """R10 (design 5): `canonical` is the 13-element B1 tuple ([5] patient, [6] internal visit
+    type, [7] provider, [8] department, [9] location, [11] start, [12] end). UNBOUND when the
+    internal visit type has no vendor mapping (fail closed, whatever the record holds);
+    otherwise MATCH only when every clause holds, else MISMATCH. With `appointment_ref` None
+    (the attribution list filter) the ref clause is skipped."""
+    visit = binding.visit(canonical[6])
+    if visit is None:
+        return R10Match.UNBOUND
+    try:
+        start, end = _parse_z(canonical[11]), _parse_z(canonical[12])
+    except ValueError:
+        return R10Match.MISMATCH
+    instants_ok = (record.start_utc.tzinfo is not None and record.end_utc.tzinfo is not None
+                   and record.start_utc == start and record.end_utc == end)
+    ok = (record.status == "active"
+          and record.practice_id == binding.practice_id
+          and record.patient_ref == canonical[5]
+          and record.department_id == canonical[8]
+          and binding.department(record.department_id) is not None
+          and record.provider_id == canonical[7]
+          and record.location_id == canonical[9]
+          and visit.vendor_visit_type_id in record.visit_type_ids
+          and instants_ok
+          and (appointment_ref is None or record.appointment_ref == appointment_ref))
+    return R10Match.MATCH if ok else R10Match.MISMATCH
+
+
+def _r10_canonical(scope: dict[str, Any], fields: dict[str, str]) -> tuple[str, ...]:
+    """The request side of R10: the bound fields B1 stored (the R6 check made the session's
+    patient element equal to the locked row), in canonical positions; positions 0-4 are not
+    used by R10 or attribution."""
+    return ("", str(scope["clinic_id"]), str(scope["session_id"]), "", "",
+            str(scope.get("patient_ref") or ""), *(fields[k] for k in BOOK_FIELDS))
+
+
+def _slot_class(state: SlotState, patient_ref: str) -> tuple[SlotClass, Appointment | None]:
+    """S of v1r5 4.3; "ours" means the session's patient. Returns the slot's appointment as the
+    correlation candidate for OCC_OURS_A."""
+    if state.kind is SlotStateKind.OPEN:
+        return SlotClass.OPEN, None
+    if state.kind is SlotStateKind.NOT_FOUND:
+        return SlotClass.NF, None
+    appt = state.appointment
+    if state.kind is not SlotStateKind.OCCUPIED or appt is None:
+        return SlotClass.UNK, None
+    if appt.patient_ref != patient_ref:
+        return SlotClass.OCC_OTHER, None
+    if appt.status == "active":
+        return SlotClass.OCC_OURS_A, appt
+    return SlotClass.OCC_OURS_I, None
+
+
+def _list_class(found: list[Appointment] | Unknown, binding: ClinicBinding,
+                canon: tuple[str, ...]) -> tuple[ListClass, Appointment | None]:
+    """L of v1r5 4.3: active records matching every bound field (the R10 predicate without the
+    ref clause). An unknown read, or an unbound internal visit type (even for an empty list),
+    is LU (fails closed to UNDETERMINED, never absence)."""
+    if isinstance(found, Unknown) or binding.visit(canon[6]) is None:
+        return ListClass.LU, None
+    results = [r10_match(r, binding=binding, canonical=canon, appointment_ref=None)
+               for r in found]
+    if R10Match.UNBOUND in results:
+        return ListClass.LU, None
+    matches = [r for r, m in zip(found, results, strict=True) if m is R10Match.MATCH]
+    if not matches:
+        return ListClass.L0, None
+    if len(matches) == 1:
+        return ListClass.L1, matches[0]
+    return ListClass.LN, None
+
+
 class VoiceBookingService:
     """The request orchestrator: several gateway calls per request, adapter calls between."""
 
@@ -670,7 +770,7 @@ class VoiceBookingService:
             scope = await self._lookup(auth, session_id)  # R1/R2/R14 gate from CP2 on
         except Exception as error:  # noqa: BLE001
             return _refusal(error)
-        if scope["status"] != "VERIFIED":
+        if scope["status"] not in ("VERIFIED", "BOOKED_VERIFIED"):  # CP5 L2 (T36, R18)
             return _reply(409, "NOT_VERIFIED", text=vb_text.NOT_VERIFIED_TEXT)
         binding = _binding(scope)
         visit = binding.visit(visit_type_id)
@@ -831,17 +931,34 @@ class VoiceBookingService:
         else:
             normalised = normalise_book(self.adapter.capabilities(), raw)
         await self._pause("after_book_return")
-        out: dict[str, Any] | None = None
+        out = await self._b2(clinic_id, op_id, normalised)
+        if isinstance(out, Reply):
+            return out
+        outcome = out.get("outcome")
+        if outcome == "FAILED":
+            return _stored(str(out["response_json"]))
+        canon = _r10_canonical(scope, fields)
+        if outcome == "WRITTEN" and normalised.appointment_ref is not None:
+            await self._pause("after_written")
+            return await self._read_back(clinic_id, binding, op_id, normalised.appointment_ref,
+                                         canon)
+        if outcome == "UNKNOWN":
+            return await self._attribute(clinic_id, binding, op_id, op_ref, canon)
+        return _unavailable()  # unexpected: fail closed, no promise
+
+    async def _b2(self, clinic_id: str, op_id: str,
+                  normalised: Normalised) -> dict[str, Any] | Reply:
+        """B2 with its in-place retry (v1r6 A2 / X19), one in-memory result, no adapter call:
+        attempts 1-3 with `before_b2_retry`; stale -> PENDING_CONFIRMATION; exhausted -> 503."""
         for attempt in range(1, B2_ATTEMPTS + 1):
             if attempt > 1:
                 await self._pause("before_b2_retry")
             try:
-                out = await self.gateways.call(_GW_B2, {
+                return await self.gateways.call(_GW_B2, {
                     "clinic_id": clinic_id, "now": self._now(), "op_id": op_id,
                     "worker_id": self.worker_id, "attempt": attempt,
                     "normalised": {"kind": normalised.kind.value,
                                    "appointment_ref": normalised.appointment_ref}})
-                break
             except Exception as error:  # noqa: BLE001 - rolled back, or an uncertain commit
                 if _is_stale(error):
                     # CP6: LR(definitive) with the in-memory result, then its stored response
@@ -849,12 +966,117 @@ class VoiceBookingService:
                 if attempt == B2_ATTEMPTS:
                     # CP6: LR(definitive) of the result that could not be committed (X19)
                     return _unavailable()
-        assert out is not None
-        if out.get("outcome") == "FAILED":
-            return _stored(str(out["response_json"]))
-        if out.get("outcome") == "WRITTEN":
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _lease(self, clinic_id: str, op_id: str) -> Reply | None:
+        """L before an operation-resolution adapter call: None when renewed; otherwise the
+        reply to stop with (stale -> PENDING_CONFIRMATION, resolution is R's at CP6)."""
+        try:
+            await self.gateways.call(_GW_L, {"clinic_id": clinic_id, "now": self._now(),
+                                             "op_id": op_id, "worker_id": self.worker_id})
+        except Exception as error:  # noqa: BLE001 - L failed: no further adapter call
+            return _pending_confirmation() if _is_stale(error) else _unavailable()
+        return None
+
+    async def _read_back(self, clinic_id: str, binding: ClinicBinding, op_id: str, ref: str,
+                         canon: tuple[str, ...]) -> Reply:
+        """WRITTEN(ref) -> ONE read (L, get_appointment), R10 in Python, then F-ok with the five
+        read-back values or F-unres write_unconfirmed_readback. The read result is kept in
+        memory: a finalize retry never reads again (design 5)."""
+        stop = await self._lease(clinic_id, op_id)
+        if stop is not None:
+            return stop
+        try:
+            record = await self.adapter.get_appointment(binding, ref)
+        except Exception:  # noqa: BLE001 - transport: unknown, never a confirmation
+            record = Unknown("transport")
+        readback: dict[str, str] | None = None
+        if isinstance(record, Appointment) and r10_match(
+                record, binding=binding, canonical=canon, appointment_ref=ref) is R10Match.MATCH:
+            dept = binding.department(record.department_id)
+            assert dept is not None  # R10 MATCH requires the department to be bound
+            readback = {"appointment_ref": record.appointment_ref,
+                        "start_utc": _utc_z(record.start_utc), "time_zone": dept.time_zone,
+                        "provider_display": record.provider_display,
+                        "location_display": record.location_display}
+        await self._pause("before_finalize")
+        if readback is not None:
+            return await self._finalize(_GW_FOK, clinic_id, op_id, {"readback": readback})
+        return await self._finalize(_GW_FUNRES, clinic_id, op_id,
+                                    {"cause": "write_unconfirmed_readback"})
+
+    async def _attribute(self, clinic_id: str, binding: ClinicBinding, op_id: str, op_ref: str,
+                         canon: tuple[str, ...]) -> Reply:
+        """UNKNOWN -> request-path attribution (design 6, the v1r5 4.3 procedure): S, L and C
+        inputs, each read after its own L; the pure CP1 classifier decides. A read failure is an
+        unknown input (UNK / LU), never absence. FOUND -> B2 BOOKED(ref) -> read-back; ABSENT
+        -> F-unres none_found; UNDETERMINED -> F-unres ambiguous. `book` is never called."""
+        caps = self.adapter.capabilities()
+        patient = canon[5]
+        s, candidate = SlotClass.NA, None
+        if caps.slot_ref_becomes_appointment_ref:  # otherwise S = NA and NO read_slot call
+            stop = await self._lease(clinic_id, op_id)
+            if stop is not None:
+                return stop
+            try:
+                state = await self.adapter.read_slot(binding, canon[10])
+            except Exception:  # noqa: BLE001 - an unknown input, never absence
+                state = SlotState(SlotStateKind.UNKNOWN)
+            s, candidate = _slot_class(state, patient)
+        lst = ListClass.L0
+        if s in (SlotClass.OPEN, SlotClass.OCC_OTHER, SlotClass.NA):
+            stop = await self._lease(clinic_id, op_id)
+            if stop is not None:
+                return stop
+            try:
+                found = await self.adapter.list_patient_appointments(
+                    binding, patient, Window(_parse_z(canon[11]), _parse_z(canon[12])))
+            except Exception:  # noqa: BLE001 - an unknown input, never absence
+                found = Unknown("transport")
+            lst, single = _list_class(found, binding, canon)
+            if single is not None:
+                candidate = single
+        corr = CorrClass.CU
+        if caps.can_read_correlation and candidate is not None:
+            corr = CorrClass.EQ if candidate.correlation_ref == op_ref else CorrClass.NE
+        decision = classify_attribution(caps.can_read_correlation, s, lst, corr)
+        if decision is Attribution.FOUND and candidate is not None:
+            ref = candidate.appointment_ref
+            out = await self._b2(clinic_id, op_id, Normalised(NormalisedKind.BOOKED, ref))
+            if isinstance(out, Reply):
+                return out
+            if out.get("outcome") != "WRITTEN":
+                return _unavailable()
             await self._pause("after_written")
-        raise NotImplementedError(SKELETON)  # CP5: read-back, F-ok, attribution, F-unres
+            return await self._read_back(clinic_id, binding, op_id, ref, canon)
+        cause = ("write_unconfirmed_none_found" if decision is Attribution.ABSENT
+                 else "write_unconfirmed_ambiguous")
+        await self._pause("before_finalize")
+        return await self._finalize(_GW_FUNRES, clinic_id, op_id, {"cause": cause})
+
+    async def _finalize(self, gateway: str, clinic_id: str, op_id: str,
+                        extra: dict[str, Any]) -> Reply:
+        """F-ok / F-unres with the in-place retry (design 9): attempts 1-3 with
+        `before_finalize_retry`, the same in-memory result, no adapter call. Stale (P0003) ->
+        PENDING_CONFIRMATION (an earlier uncertain commit lands here too, never a success);
+        exhausted -> 503 with nothing stored (R resolves it at CP6)."""
+        out: dict[str, Any] | None = None
+        for attempt in range(1, FINALIZE_ATTEMPTS + 1):
+            if attempt > 1:
+                await self._pause("before_finalize_retry")
+            try:
+                out = await self.gateways.call(gateway, {
+                    "clinic_id": clinic_id, "now": self._now(), "op_id": op_id,
+                    "worker_id": self.worker_id, "attempt": attempt, **extra})
+                break
+            except Exception as error:  # noqa: BLE001 - rolled back, or an uncertain commit
+                if _is_stale(error):
+                    return _pending_confirmation()
+                if attempt == FINALIZE_ATTEMPTS:
+                    return _unavailable()
+        assert out is not None
+        await self._pause("after_finalize")
+        return _stored(str(out["response_json"]))
 
     async def decline(self, auth: Auth, session_id: str) -> Reply:
         return await self.end(auth, session_id, "declined")

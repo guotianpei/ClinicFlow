@@ -57,8 +57,9 @@ COMMAND_KEYS: Final = MappingProxyType({
     # result.kind in CANDIDATES | UNKNOWN_CALLER | SHARED_PHONE | VERIFIED | VERIFY_FAILED |
     # VERIFY_DECLINED | NEW_PATIENT; patient_ref set for VERIFIED only
     # CP2 AMENDMENT (Codex ALIGN 74ddd8a8; keys unchanged, result kinds additive):
-    # - LOOKUP {kind}: the read-only scope check before any adapter call; takes the session
-    #   lock, writes nothing (not even last_activity_at);
+    # - LOOKUP {kind}: the read-only scope check before any adapter call; writes nothing (not
+    #   even last_activity_at). CP5 amendment L1 (Codex ALIGN): it reads the session row
+    #   WITHOUT the row lock (advisory; B1 rechecks under its lock); every other kind keeps it;
     # - CANDIDATES {kind, patient_ref, verify_digest}: the SINGLE lookup candidate, stored as an
     #   UNVERIFIED hint with verify_digest = sha256("vb1-v1" US session_id US patient_ref US dob)
     #   (US = 0x1f; null when the search returned no DOB);
@@ -82,8 +83,9 @@ COMMAND_KEYS: Final = MappingProxyType({
     # readback: {appointment_ref, start_utc, time_zone, provider_display, location_display}
     "m05_vb_book_finalize_ok": ("clinic_id", "now", "op_id", "worker_id", "attempt",
                                 "readback"),
-    # cause: write_unconfirmed_none_found | write_unconfirmed_ambiguous |
-    # write_unconfirmed_readback | temporarily_unavailable
+    # cause: write_unconfirmed_none_found | write_unconfirmed_ambiguous (from INTENT / UNKNOWN)
+    # | write_unconfirmed_readback (from WRITTEN). CP5 correction: temporarily_unavailable is
+    # transient and never stored (v1r5 5.4), so the gateway refuses it as malformed (P0001)
     "m05_vb_book_finalize_unresolved": ("clinic_id", "now", "op_id", "worker_id", "attempt",
                                         "cause"),
     "m05_vb_handoff_request": ("auth", "now", "session_id", "reason"),

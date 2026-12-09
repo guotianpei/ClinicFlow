@@ -2,7 +2,8 @@
 design pins that no CP2-scope frozen row exercises (found by the CP2 mutation probes):
 
 - LOOKUP is read-only: it takes the session lock but writes nothing, not even
-  `last_activity_at` (pin 1);
+  `last_activity_at` (pin 1); [superseded in part by the CP5 amendment L1: LOOKUP no longer
+  takes the session lock; the no-write assertion below is unchanged];
 - H2 rechecks under its own lock: on a BOOKING session (active operation) with a pending
   reason, handoff_process and a targeted sweep_handoff insert no item and change nothing; the
   finalizer owns that work (pin 3);

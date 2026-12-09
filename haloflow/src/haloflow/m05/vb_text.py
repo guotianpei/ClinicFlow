@@ -11,12 +11,14 @@ the callback sentence exactly when `callback` is set; PENDING_STAFF: the not-boo
 the callback promise with the configured callback text, or the no-time promise when none is
 configured; F-fail (ii) DECLINED / ABANDONED and retryable (iv): no promise).
 
-CP0 skeleton: every function raises `NotImplementedError('VB1 skeleton')`.
+CP0 skeleton: every function raised `NotImplementedError('VB1 skeleton')`. CP5 implements
+`confirmation_text` and `staff_item_text` (design claude_vb1-cp5-design-v1r1 sections 7-8).
 """
 
 from __future__ import annotations
 
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from haloflow.m05.vb_contract import Appointment
 
@@ -36,9 +38,29 @@ CONFIRMATION_KEYS: Final = ("appointment_ref", "start_local", "time_zone", "prov
                             "location_display")
 
 
+#: CP5 (design claude_vb1-cp5-design-v1r1 sections 7-8): the F-ok and F-unres synthetic
+#: sentences; the same bytes as the test-owned pinned table. The F-ok gateway generates its text
+#: from these constants as SQL literals at build time (vb_units).
+BOOKED_SENTENCE: Final = "You're booked with {provider} at {location}, {day} at {time}."
+BOOKED_CALLBACK_SENTENCE: Final = "A staff member will also call you back {callback}."
+UNRESOLVED_TEXT: Final = "I couldn't confirm whether that time was booked."
+#: English day and month words, independent of the process locale (PostgreSQL's plain, non-TM
+#: `Day` / `Month` to_char patterns are English too)
+DAY_NAMES: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+                    "Sunday")
+MONTH_NAMES: Final = ("January", "February", "March", "April", "May", "June", "July", "August",
+                      "September", "October", "November", "December")
+
+
 def confirmation_text(read_back: Appointment, time_zone: str) -> str:
-    """R10: built from the READ-BACK record only (display fields included), never the request."""
-    raise NotImplementedError(SKELETON)
+    """R10: built from the READ-BACK record only (display fields included), never the request.
+    The wall time is the read-back instant in `time_zone` (the binding's zone of the read-back
+    department); the base sentence equals the F-ok gateway's text without a callback."""
+    local = read_back.start_utc.astimezone(ZoneInfo(time_zone))
+    day = f"{DAY_NAMES[local.weekday()]} {MONTH_NAMES[local.month - 1]} {local.day}"
+    return BOOKED_SENTENCE.format(provider=read_back.provider_display,
+                                  location=read_back.location_display, day=day,
+                                  time=f"{local.hour:02d}:{local.minute:02d}")
 
 
 #: CP2 synthetic draft sentences (the same bytes the test-owned table pins for op responses)
@@ -65,6 +87,15 @@ def temporarily_unavailable_text() -> str:
     return UNAVAILABLE_TEXT
 
 
+#: CP5 (v1r5 5.5, R19; design v1r1 section 7): the staff sentence of a `may_land_late` item. The
+#: same sentence for every unresolved cause; no reference value ever enters it.
+STAFF_MAY_LAND_LATE_TEXT: Final = ("booking unconfirmed; an appointment may still appear in the"
+                                   " EMR; check before rebooking")
+STAFF_FOLLOW_UP_TEXT: Final = "staff follow-up requested"
+
+
 def staff_item_text(reason: str, *, may_land_late: bool, appointment_ref: str | None) -> str:
-    """Staff-facing item text; `may_land_late` says a write may still appear in the EMR."""
-    raise NotImplementedError(SKELETON)
+    """Staff-facing item text; `may_land_late` says a write may still appear in the EMR. The
+    reason and the appointment reference are item fields, never part of the sentence."""
+    del reason, appointment_ref  # carried by the item row, not by the text
+    return STAFF_MAY_LAND_LATE_TEXT if may_land_late else STAFF_FOLLOW_UP_TEXT
