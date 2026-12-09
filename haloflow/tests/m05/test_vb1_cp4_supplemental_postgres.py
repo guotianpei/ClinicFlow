@@ -1,9 +1,14 @@
 """SUPPLEMENTAL CP4 evidence (NOT a frozen VB1 test): design claude_vb1-cp4-design-v1r1 section 8
 and the Codex CP4 implementation pins (ALIGN 876985d6). SYNTHETIC ONLY.
 
-Written and frozen BEFORE the CP4 product change; it must collect and execute on the accepted
-CP3 source 0c0b57b (no module-level import of a CP4-only helper). Every row runs on a fresh
-tenant, asserts at its own step and mutates the real command or request the code reads.
+The ORIGINAL rows were written and frozen BEFORE the CP4 product change (commits 3291a4b and
+c283dd5). Later additions and changes, made after the product code and disclosed in the packets:
+ea4a6ed (no_patient replay expectation; E during BOOKING row), a44c454 (rows strengthened after
+the mutation discovery; reference-less success normalisation row), and CP4 v1r1 for Codex F1/F2
+(the blocked-poll row's own bounded completion oracle and the 0.5 s slack; the T16 athena loser
+contention row). The file must collect and execute on the accepted CP3 source 0c0b57b (no
+module-level import of a CP4-only helper). Every row runs on a fresh tenant, asserts at its own
+step and mutates the real command or request the code reads.
 
 1. B1 new-attempt guards, each after R8 (replay of an existing operation first, write-free):
    terminal -> SESSION_CLOSED, active -> BOOKING_IN_PROGRESS, OPEN -> NOT_VERIFIED, pending
@@ -25,7 +30,9 @@ tenant, asserts at its own step and mutates the real command or request the code
 7. Canonical string encoding: the generated SQL expression equals Python's
    json.dumps(ensure_ascii=True) on the edge corpus; end to end through B2 storage and HTTP;
    NUL and lone surrogates fail closed.
-8. Service CP4 steps of rows deferred to CP5: T34, T18, T15a first attempt.
+8. Service CP4 steps of rows deferred to CP5: T34, T18, T15a first attempt, T16 athena loser
+   (OP_CONFLICT under real two-session slot contention, both winner orders; the winner held at
+   after_written).
 """
 
 from __future__ import annotations
@@ -52,7 +59,10 @@ body, run, verified, offer, book = base.body, base.run, base.verified, base.offe
 pytestmark = pytest.mark.postgres
 
 WAIT_SECONDS = 2.0      # v1r5 5.4 / R8: the in-flight wait, real monotonic time
-WAIT_SLACK = 1.5        # generous upper slack for a loaded machine; the lower bound is exact
+#: design v1r1 section 8: PENDING_CONFIRMATION within 2 s + 0.5 s wall time. CP4 v1r1 (Codex F1)
+#: restores the aligned 0.5 s; the first packet used an undisclosed 1.5 s. The lower bound pins
+#: the 2-second deadline exactly (no early answer).
+WAIT_SLACK = 0.5
 
 
 @pytest.fixture
@@ -536,33 +546,46 @@ def test_vb1_cp4_wait_blocked_poll_is_bounded_and_changes_nothing(
     s2.gateways = _BlockFirstPoll(s2.gateways, ref)
 
     async def go() -> dict[str, Any]:
+        """CP4 v1r1 (Codex F1): the test observes completion itself, bounded, while the barrier
+        is still held; nothing on the test side cancels the request (asyncio.wait never
+        cancels), so a PENDING_CONFIRMATION can only come from the service's own deadline."""
         sid, o, task = await _held_original(s1, p, sim)
         ref["sid"] = sid
+        out: dict[str, Any] = {"completed": False}
+        ended: list[float] = []
+        dup_task: Any = None
         try:
             before = v.counters(install, sid, sim)
             t0 = time.monotonic()
-            dup = await book(s2, sid, o)
-            elapsed = time.monotonic() - t0
-            barrier = holder["barrier"]
-            assert len(await barrier.wait_for(1)) == 1  # the abandoned poll is still blocked
-            barrier.release()
-            for _ in range(200):  # let the surviving thread finish (bounded)
-                if not barrier.blocked():
-                    break
-                await asyncio.sleep(0.05)
-            await asyncio.sleep(0.2)
-            after = v.counters(install, sid, sim)
-            p.release("after_lease_check")
-            await asyncio.wait_for(task, 20)
-        finally:
+            dup_task = asyncio.create_task(book(s2, sid, o))
+            dup_task.add_done_callback(lambda _t: ended.append(time.monotonic()))
+            done, _pending = await asyncio.wait({dup_task}, timeout=WAIT_SECONDS + WAIT_SLACK)
+            out["completed"] = dup_task in done
+            if out["completed"]:
+                out["dup"], out["elapsed"] = dup_task.result(), ended[0] - t0
+                barrier = holder["barrier"]
+                # the abandoned poll is still blocked on the row lock, its request answered
+                out["still_blocked"] = len(await barrier.wait_for(1))
+                barrier.release()
+                for _ in range(200):  # let the surviving thread finish (bounded)
+                    if not barrier.blocked():
+                        break
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.2)
+                out["after"], out["before"] = v.counters(install, sid, sim), before
+        finally:  # cleanup only: release the barrier and the original, then settle everything
             if "barrier" in holder:
                 holder["barrier"].close()
-            await v.settle(task)
-        return {"dup": dup, "elapsed": elapsed, "before": before, "after": after}
+            p.release("after_lease_check")
+            await v.settle(task, *([dup_task] if dup_task is not None else []))
+        return out
 
     r = run(go())
+    assert r["completed"], (f"the duplicate request did not complete within {WAIT_SECONDS} s +"
+                            f" {WAIT_SLACK} s while its poll was blocked on the row lock")
     assert body(r["dup"])["kind"] == "PENDING_CONFIRMATION", r["dup"]
-    assert r["elapsed"] < WAIT_SECONDS + WAIT_SLACK, r["elapsed"]
+    assert WAIT_SECONDS <= r["elapsed"] < WAIT_SECONDS + WAIT_SLACK, r["elapsed"]
+    assert r["still_blocked"] == 1
     assert r["after"] == r["before"], "the abandoned poll changed a row"
 
 
@@ -1048,3 +1071,94 @@ def test_vb1_cp4_step_t15a_first_attempt_conflict(install: v.VB1Install, svc: An
                          op_id=v.op_id_of(install, sid, "op-1"), client_op_id="op-1")
     assert fresh and all(o["slot_ref"] != "SLOT-NY-0001" for o in fresh), fresh
     v.assert_session(install, sid, status="VERIFIED", failures=1)
+
+
+@pytest.mark.parametrize("profile", ["athena-sim"])
+@pytest.mark.parametrize("winner", ["first", "second"])
+def test_vb1_cp4_step_t16_athena_loser_conflict_under_contention(
+        install: v.VB1Install, sim: Any, clock: v.FakeClock, profile: str, winner: str) -> None:
+    """CP4 step of the deferred T16 (design v1r1 section 8; added in CP4 v1r1 for Codex F2, after
+    the product code). Two real sessions book the same slot through the simulator's
+    SlotContention seam (keyed by op_ref) with the shared `drive_slot_contention` sequence, both
+    winner orders. The winner is HELD at `after_written` (its B2 committed WRITTEN; F-ok is CP5
+    and is not claimed here). While it is held, the loser's own reply and rows are asserted:
+    OP_CONFLICT stored bytes, retryable, VERIFIED, failures 1, both pointers cleared/kept, two
+    book calls and one appointment. The held winner is then released and its CP5 skeleton
+    outcome is collected explicitly in cleanup. The frozen T16 row is not edited or bypassed."""
+    from haloflow.synthetic.vb_scheduler_sim import SlotContention
+
+    pa, pb = v.Pauses(), v.Pauses()
+    s1, s2 = v.service(install, sim, clock, "w1", pa), v.service(install, sim, clock, "w2", pb)
+    c = SlotContention()
+    sim.contention = c
+    c.hold("entry")
+    c.hold("boundary")
+    pa.hold("after_written")
+    pb.hold("after_written")
+
+    async def go() -> dict[str, Any]:
+        a_sid, b_sid = await verified(s1), await verified(s2)
+        oa, ob = await offer(s1, a_sid), await offer(s2, b_sid)
+        ta = asyncio.create_task(book(s1, a_sid, oa))
+        tb = asyncio.create_task(book(s2, b_sid, ob))
+        out: dict[str, Any] = {}
+        try:
+            async def op_ref(sid: str) -> str:
+                while True:  # B1 commits before book is entered; bounded by wait_for
+                    rows = v.q(install, "SELECT op_ref FROM {schema}.m05_vb_operations WHERE"
+                               " session_id = %s AND client_op_id = 'op-1'", (sid,))
+                    if rows:
+                        return str(rows[0][0])
+                    await asyncio.sleep(0.01)
+
+            ref = {sid: await asyncio.wait_for(op_ref(sid), 20) for sid in (a_sid, b_sid)}
+            await asyncio.wait_for(asyncio.gather(c.reached("entry", ref[a_sid]),
+                                                  c.reached("entry", ref[b_sid])), 20)
+            out["book_calls_at_entry"] = sim.calls["book"]
+            (tw, w_sid, pw), (tl, l_sid) = (((ta, a_sid, pa), (tb, b_sid)) if winner == "first"
+                                            else ((tb, b_sid, pb), (ta, a_sid)))
+            await v.drive_slot_contention(c, ref[w_sid], ref[l_sid])
+            # the winner commits WRITTEN and is held; the loser finishes on its own
+            await asyncio.wait_for(pw.reached("after_written"), 20)
+            done, _pending = await asyncio.wait({tl}, timeout=20)
+            out["loser_done"] = tl in done
+            out["loser"] = (tl.exception() or tl.result()) if tl in done else None
+            out["w_sid"], out["l_sid"] = w_sid, l_sid
+            out["winner_held_done"] = tw.done()
+            out["winner_session"] = v.session_row(install, w_sid)
+            out["winner_op"] = v.op_row(install, v.op_id_of(install, w_sid, "op-1"))
+            out["loser_session"] = v.session_row(install, l_sid)
+            out["loser_op"] = v.op_row(install, v.op_id_of(install, l_sid, "op-1"))
+            out["book_calls"], out["appointments"] = sim.calls["book"], base.n_appointments(sim)
+            pw.release("after_written")  # explicit cleanup of the held winner (CP5 skeleton)
+            out["winner_result"] = (await v.settle(tw))[0]
+        finally:
+            c.release_all()
+            for p in (pa, pb):
+                with contextlib.suppress(KeyError):
+                    p.release("after_written")
+            await v.settle(ta, tb)
+        return out
+
+    r = run(go())
+    assert r["book_calls_at_entry"] == 2, "both contenders must be inside book"
+    assert r["loser_done"], "the loser did not finish while the winner was held at after_written"
+    assert not isinstance(r["loser"], BaseException), f"the loser raised: {r['loser']!r}"
+    loser_op_id = v.op_id_of(install, r["l_sid"], "op-1")
+    v.assert_op_response(r["loser"].body, kind="OP_CONFLICT", retryable=True,
+                         session_after="VERIFIED", callback=None, op_id=loser_op_id,
+                         client_op_id="op-1")
+    assert r["loser"].body == r["loser_op"]["response_json"], "reply is not the stored bytes"
+    assert r["loser_op"]["state"] == "FAILED" and r["loser_op"]["terminal_at"] is not None
+    ls = r["loser_session"]
+    assert (ls["status"], ls["failures"], ls["active_op_id"], ls["last_op_id"]) == (
+        "VERIFIED", 1, None, loser_op_id), ls
+    assert r["book_calls"] == 2 and r["appointments"] == 1, (r["book_calls"], r["appointments"])
+    assert not r["winner_held_done"], "the winner finished while held"
+    ws, wop = r["winner_session"], r["winner_op"]
+    winner_op_id = v.op_id_of(install, r["w_sid"], "op-1")
+    assert (ws["status"], ws["active_op_id"], ws["failures"]) == ("BOOKING", winner_op_id, 0), ws
+    assert wop["state"] == "WRITTEN" and wop["appointment_ref"], wop
+    # cleanup outcome: the released winner reaches the CP5 skeleton (F-ok is not CP4)
+    assert isinstance(r["winner_result"], NotImplementedError), r["winner_result"]
+    v.assert_items(install, r["l_sid"], set())
