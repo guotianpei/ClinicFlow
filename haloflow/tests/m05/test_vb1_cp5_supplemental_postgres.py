@@ -339,8 +339,10 @@ def test_vb1_cp5_l1_session_gateways_still_block(install: v.VB1Install, world: w
                                                  gateway: str) -> None:
     """CP5 L1-B1 / L1-E / L1-H1 (v1r1 3.4(b),(c)): each stays on the session-first path. While
     held: not done, exactly 1 blocked backend, both clinics byte-identical. After release: its
-    effect (B1 claims; E closes DECLINED; H1 adds the reason). Discriminates a dispatch change
-    that unlocks a non-LOOKUP gateway."""
+    effect (B1 claims; E closes DECLINED; H1 adds the reason). RETAINED blocking/effect CONTROL
+    (Codex freeze ruling 29226354): these gateways are unchanged by CP5 and their mutating
+    fixtures could also block at a later write, so this row is not a discriminator of their
+    initial SELECT lock; the D-<kind> rows discriminate the dispatch CP5 changes."""
     me = world.clinics[A]
     sid = me.sessions["ver"]
     name, cmd = {
