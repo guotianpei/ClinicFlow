@@ -15,7 +15,7 @@ the Codex CP3 implementation pins (ALIGN b2b160b4). SYNTHETIC ONLY.
    every canonical element substituted, malformed canonical forms, digest mismatch, a consumed,
    expired, foreign-session or other-patient offer -> OFFER_INVALID; a rule narrowed after the
    mint -> RULE_FAILED; OFFER_INVALID precedes RULE_FAILED; every refusal writes nothing; the
-   valid control reaches exactly the CP4 skeleton (P0001 'VB1 skeleton') with rows unchanged.
+   valid control is the B1 claim (CP4 evolution of the CP3-time skeleton control).
 """
 
 from __future__ import annotations
@@ -265,11 +265,26 @@ def _outcome(install: v.VB1Install, cmd: dict[str, Any]) -> str:
     return str(w.assert_success(out).get("outcome"))
 
 
-def test_vb1_cp3_book_intent_valid_control_reaches_the_cp4_skeleton(install: v.VB1Install,
-                                                                    world: w.World) -> None:
-    before = _snap(install)
-    assert _outcome(install, _intent(world)) == "error P0001 VB1 skeleton"
-    assert _snap(install) == before
+def test_vb1_cp3_book_intent_valid_control_is_claimed(install: v.VB1Install,
+                                                      world: w.World) -> None:
+    """CP4 evolution (Codex CP4 ALIGN 876985d6 pin; replaces the CP3-time control
+    `..._valid_control_reaches_the_cp4_skeleton`): the valid request passing every R6 check is
+    now the B1 claim: one INTENT operation, the offer consumed, the session BOOKING with both
+    pointers on it; the other clinic is unchanged."""
+    me = world.clinics[v.CLINIC_A]
+    other = w.snapshot(install, v.CLINIC_B)
+    out = v.gw(install, "book_intent", _intent(world))
+    value = w.assert_success(out)
+    assert value.get("outcome") == "CLAIMED", value
+    op = str(value["op_id"])
+    assert v.q(install, "SELECT state, client_op_id, offer_id::text FROM"
+               " {schema}.m05_vb_operations WHERE session_id = %s",
+               (me.sessions["ver"],)) == [("INTENT", "world-new-op", me.offers["ver"])]
+    assert v.q(install, "SELECT consumed_by_op::text FROM {schema}.m05_vb_offers WHERE"
+               " offer_id = %s", (me.offers["ver"],)) == [(op,)]
+    row = v.session_row(install, me.sessions["ver"])
+    assert (row["status"], row["active_op_id"], row["last_op_id"]) == ("BOOKING", op, op), row
+    assert w.snapshot(install, v.CLINIC_B) == other
 
 
 @pytest.mark.parametrize("index", range(13), ids=_ELEMENTS)
@@ -379,7 +394,8 @@ def test_vb1_cp3_book_intent_current_rules_decide(install: v.VB1Install, world: 
     """One row per rule clause at B1 (Codex CP3 F1). The world's 'ver' offer is SLOT-NY-0001:
     PR-1, D-NY, L-1, 2027-03-15T14:30Z = 10:30 EDT, 90 min after the world clock. Each patch
     makes exactly one clause false for it ('hours-close': the half-open end 10:30 excludes
-    10:30); the valid control (same offer, unpatched rules) reaches the CP4 skeleton."""
+    10:30); the valid control (same offer, unpatched rules) is the B1 claim
+    (`test_vb1_cp3_book_intent_valid_control_is_claimed`)."""
     v.admin(install, f"UPDATE {{schema}}.m05_vb_clinic_bindings SET rules = {patch}"
             f" WHERE clinic_id = '{v.CLINIC_A}'")
     before = _snap(install)
