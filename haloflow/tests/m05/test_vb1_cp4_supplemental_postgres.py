@@ -870,8 +870,12 @@ def test_vb1_cp4_response_bytes_end_to_end(install: v.VB1Install, sim: Any, cloc
                                            callback: str | None) -> None:
     """F-fail (i) with a client_op_id and a callback_text carrying every escape class: the stored
     bytes, the original reply and an HTTP replay equal Python's canonical encoding."""
-    _owner(install, "UPDATE {schema}.m05_vb_clinic_bindings SET callback_text = %s WHERE"
-           " clinic_id = %s", (callback, v.CLINIC_A))
+    import sa_support as sa  # the admin configuration seam (bindings are not owner-writable)
+
+    sa.admin(install, ("UPDATE " + install.schema + ".m05_vb_clinic_bindings SET callback_text"
+                       " = %s WHERE clinic_id = %s").encode("utf-8"), (callback, v.CLINIC_A))
+    assert v.q(install, "SELECT callback_text FROM {schema}.m05_vb_clinic_bindings WHERE"
+               " clinic_id = %s", (v.CLINIC_A,)) == [(callback,)]
     cop = "c\"o\\p\x7fé\U0001f600"
     p = v.Pauses()
     s1, s2 = v.service(install, sim, clock, "w1", p), v.service(install, sim, clock, "w2")
