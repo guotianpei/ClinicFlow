@@ -1083,8 +1083,11 @@ def test_vb1_cp4_step_t16_athena_loser_conflict_under_contention(
     winner orders. The winner is HELD at `after_written` (its B2 committed WRITTEN; F-ok is CP5
     and is not claimed here). While it is held, the loser's own reply and rows are asserted:
     OP_CONFLICT stored bytes, retryable, VERIFIED, failures 1, both pointers cleared/kept, two
-    book calls and one appointment. The held winner is then released and its CP5 skeleton
-    outcome is collected explicitly in cleanup. The frozen T16 row is not edited or bypassed."""
+    book calls and one appointment. The held winner is then released and its outcome is
+    collected explicitly in cleanup. The frozen T16 row is not edited or bypassed.
+    CP5 evolution (disclosed in the CP5 packet): the cleanup outcome was the CP5 skeleton at CP4;
+    with F-ok implemented the released winner's reply is OP_BOOKED (assertions on the loser and
+    on the held state are unchanged)."""
     from haloflow.synthetic.vb_scheduler_sim import SlotContention
 
     pa, pb = v.Pauses(), v.Pauses()
@@ -1159,6 +1162,8 @@ def test_vb1_cp4_step_t16_athena_loser_conflict_under_contention(
     winner_op_id = v.op_id_of(install, r["w_sid"], "op-1")
     assert (ws["status"], ws["active_op_id"], ws["failures"]) == ("BOOKING", winner_op_id, 0), ws
     assert wop["state"] == "WRITTEN" and wop["appointment_ref"], wop
-    # cleanup outcome: the released winner reaches the CP5 skeleton (F-ok is not CP4)
-    assert isinstance(r["winner_result"], NotImplementedError), r["winner_result"]
+    # cleanup outcome (CP5 evolution): the released winner completes the read-back and F-ok
+    assert not isinstance(r["winner_result"], BaseException), r["winner_result"]
+    assert (r["winner_result"].status, r["winner_result"].kind) == (200, "OP_BOOKED"), \
+        r["winner_result"]
     v.assert_items(install, r["l_sid"], set())
