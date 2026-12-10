@@ -108,7 +108,7 @@ class _FinitePort:
         self.same_left = LIMIT + EXTRA
         self.counts: Counter[str] = Counter()
         self.claimed: list[str] = []
-        self.finished: list[tuple[str, int, str]] = []  # (obs_id, attempt, evidence)
+        self.finished: list[tuple[str, Any, Any]] = []  # (obs_id, attempt, evidence)
         self.abandoned: list[str] = []
         self.last_aged: int | None = None
         self.violations: list[str] = []
@@ -182,8 +182,8 @@ class _NoAdapter:
 
 
 def _sweepers(port: _FinitePort, adapter: _NoAdapter) -> Any:
-    return vb_booking.Sweepers(port, adapter,  # type: ignore[arg-type]
-                               worker_id=WORKER, clinic_id=CLINIC, clock=lambda: NOW)
+    return vb_booking.Sweepers(port, adapter, worker_id=WORKER, clinic_id=CLINIC,
+                               clock=lambda: NOW)
 
 
 def _clean(port: _FinitePort, adapter: _NoAdapter) -> None:
