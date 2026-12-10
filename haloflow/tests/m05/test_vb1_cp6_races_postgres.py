@@ -913,8 +913,13 @@ def test_vb1_cp6_race_p4_duplicate_lr_commit_gate(install: v.VB1Install,
 
         rig.until(dup, f"{dup.name} -> {winner.name} (transactionid {xid})",
                   dup_waits_on_winner_xid)
-        assert winner.pid in rig.blockers(fin), (
-            f"FIN's blockers {rig.names(rig.blockers(fin))} lack the winner {winner.name}")
+        # CP6 test correction c1 (disclosed): FIN queued at step 3 behind LRa's session KEY SHARE
+        # and PostgreSQL keeps it waiting on THAT transaction until it ends, whichever LR won;
+        # the frozen 'contains the winner' held only when LRa won (dev run d1: LRb won, FIN ->
+        # {LRa}). Order-independent form: FIN is blocked by exactly LRa here.
+        assert rig.blockers(fin) == {lra.pid}, (
+            f"FIN's blockers {rig.names(rig.blockers(fin))} are not exactly LRa"
+            f" (winner {winner.name})")
         assert not fin.done(), f"FIN completed while both LRs held the session: {fin.result(0)}"
         winner.commit()
         dup_v = _value(dup.result(), f"duplicate {dup.name}")

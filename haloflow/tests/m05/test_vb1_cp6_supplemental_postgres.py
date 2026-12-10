@@ -403,6 +403,20 @@ def _d1_replays(d: _D1, clock: v.FakeClock) -> list[_Call]:
     return replays
 
 
+def _completed_outcomes(replays: list[_Call]) -> set[Any]:
+    """CP6 test correction c2 (disclosed): the outcomes of the replay reads that COMPLETED. Under
+    the accepted CP4 contract every poll is bounded by the time left, so the LAST poll may be
+    cancelled by the outer deadline (recorded as CancelledError by the tap); no other replay may
+    lack a dict result, and at least one must have completed."""
+    for c in replays[:-1]:
+        assert isinstance(c.result, dict), f"a non-final replay read did not complete: {c.result!r}"
+    last = replays[-1].result
+    assert isinstance(last, dict | asyncio.CancelledError), f"final replay read: {last!r}"
+    done = {c.result.get("outcome") for c in replays if isinstance(c.result, dict)}
+    assert done, "no replay read completed"
+    return done
+
+
 def test_vb1_cp6_d1_stale_l_op_terminal_returns_stored_bytes(install: v.VB1Install, sim: Any,
                                                              clock: v.FakeClock) -> None:
     """CP6 D1-TERM (base 3.3 D1; Codex Q1 ALIGN; T39b requirement): stale L (r9 owns the lease
@@ -447,7 +461,7 @@ def test_vb1_cp6_d1_stale_l_op_non_terminal_pending_after_bounded_wait(
         return d, reply, elapsed, op_before, _d1_replays(d, clock)
 
     d, reply, elapsed, op_before, replays = run(go())
-    assert {c.result.get("outcome") for c in replays} == {"IN_FLIGHT"}, replays
+    assert _completed_outcomes(replays) == {"IN_FLIGHT"}, replays
     assert _kind_of(reply) == (200, "PENDING_CONFIRMATION"), reply
     assert elapsed >= IN_FLIGHT_WAIT_SECONDS - 0.1, f"no bounded wait: {elapsed:.2f}s"
     assert _op_full(install, d.op) == op_before
@@ -573,7 +587,7 @@ def test_vb1_cp6_d1_replay_read_writes_nothing(install: v.VB1Install, sim: Any,
         return before, _snap(install), _d1_replays(d, clock)
 
     before, after, replays = run(go())
-    assert {c.result.get("outcome") for c in replays} == {"REPLAY" if terminal else "IN_FLIGHT"}
+    assert _completed_outcomes(replays) == {"REPLAY" if terminal else "IN_FLIGHT"}
     assert after == before
 
 
