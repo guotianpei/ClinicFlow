@@ -153,6 +153,16 @@ def test_vb1_cp5_r10_match_department_must_be_bound() -> None:
     assert _r10(RECORD, binding=binding) is _kind("MISMATCH")
 
 
+def test_vb1_cp5_r10_match_department_equality_is_its_own_clause() -> None:
+    """CP5 R10-DEPT-EQ (added after implementation; Codex freeze r1 proof-limit note): the record's
+    department is BOUND (D-AZ is one of the binding's departments) but differs from the request's
+    department D-NY -> MISMATCH. Isolates the equality clause from the membership clause (the
+    'department' clause row above violates both)."""
+    binding = replace(BOUND, departments=(DepartmentBinding("D-NY", NY),
+                                          DepartmentBinding("D-AZ", "America/Phoenix")))
+    assert _r10(replace(RECORD, department_id="D-AZ"), binding=binding) is _kind("MISMATCH")
+
+
 def test_vb1_cp5_r10_match_list_filter_ignores_ref() -> None:
     """CP5 R10-LIST: with appointment_ref=None (attribution list filter) a record with any ref
     that matches every bound field is MATCH; the ref clause applies only to the read-back."""

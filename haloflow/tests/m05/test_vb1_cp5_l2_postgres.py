@@ -377,7 +377,8 @@ def _assert_minted_for(install: v.VB1Install, world: w.World, sid: str) -> None:
     (status, patient) = _status_patient(install, sid)
     row, n, other = _full(install, sid), _n_offers(install, sid), w.snapshot(install, v.CLINIC_B)
     ok = w.assert_success(v.gw(install, "offer_mint", cmd))
-    assert (ok["outcome"], ok["minted"], ok["dropped"]) == ("MINTED", [handle], 0), ok
+    assert ok.get("outcome") == "MINTED", f"{status}: mint refused: {ok}"
+    assert (ok["minted"], ok["dropped"]) == ([handle], 0), ok
     assert patient == "P1", (status, patient)
     assert _offer_rows(install, handle) == [(sid, patient, None)]
     assert _n_offers(install, sid) == n + 1
