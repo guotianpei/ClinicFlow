@@ -1427,6 +1427,379 @@ _FINALIZE_UNRESOLVED_BODY: Final = "".join((
 END;
 """))
 
+# --- CP6 (design claude_vb1-cp6-design base + v1r1 + v1r2 + v1r3, Codex ALIGN 794cd062; test
+# freeze r0 + r1, Codex ALIGN 30a4796d) ------------------------------------------------------------
+#
+# Lock graph (v1r1 1.2): config -> session -> offer -> operation -> observation; no body requests
+# a lock on an earlier class while holding a later one, the FK checks of its own inserts
+# included. R and SW abandon lock the session FOR UPDATE first (SKIP LOCKED on a null target);
+# LR takes the session FOR KEY SHARE, then the op FOR SHARE (v1r1 1.4); LP-claim and the late
+# lease check lock only the observation; LP-finish reads the observation's immutable
+# (session_id, op_id) without a lock, then session KEY SHARE, op SHARE, observation FOR UPDATE
+# (v1r1 1.5). Every predicate that decides is evaluated AFTER the locks are held.
+
+_CP6_DECLARE: Final = r"""
+    v_obs record;
+    v_obsid uuid;
+    v_okind text;
+    v_ev text;
+    v_aged integer;
+    v_rule text;
+    v_disp text;
+    v_ireason text;
+    v_disc text;
+    v_iref text;
+"""
+
+#: the late-retry backoff on the STORED attempts of observation alias `o` (v1r3 F1: guards on
+#: `attempts` directly, capped before exponentiation, no `attempts + 1`); equals
+#: vb_booking.late_backoff_seconds(attempts + 1)
+_LATE_BACKOFF_SQL: Final = ("(CASE WHEN o.attempts <= 2 THEN 0 WHEN o.attempts >= 7 THEN 900"
+                            " ELSE 60 * 2 ^ (o.attempts - 3) END)")
+
+#: LP-claim eligibility of observation `o` with its operation `op` (base 2.3, v1r3 F1: no
+#: attempts cutoff; strict `now > lease_until + backoff`)
+_LATE_ELIGIBLE_SQL: Final = (
+    "o.status = 'PENDING' AND op.state IN (" + _in(OP_TERMINAL) + ")"
+    " AND (o.lease_owner IS NULL"
+    " OR v_now > o.lease_until + pg_catalog.make_interval(secs => " + _LATE_BACKOFF_SQL + "))")
+
+_WORKER_IDS: Final = r"""
+    v_clinic := p_command ->> 'clinic_id';
+    v_worker := p_command ->> 'worker_id';
+    IF v_clinic IS NULL OR v_worker IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+"""
+
+_OP_ID: Final = r"""
+    v_txt := p_command ->> 'op_id';
+    IF v_txt IS NULL OR v_txt !~ """ + _UUID_RE + r""" THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    v_opid := v_txt::uuid;
+"""
+
+_OBS_ID: Final = r"""
+    v_txt := p_command ->> 'obs_id';
+    IF v_txt IS NULL OR v_txt !~ """ + _UUID_RE + r""" THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    v_obsid := v_txt::uuid;
+"""
+
+#: the clinic binding in the CP2 LOOKUP `_SCOPE` shape, read without a lock (config)
+_BINDING_SQL: Final = (
+    "(SELECT pg_catalog.jsonb_build_object('practice_id', b.practice_id, 'profile', b.profile)"
+    " || b.binding FROM {schema}.m05_vb_clinic_bindings AS b WHERE b.clinic_id = v_clinic)")
+
+#: R (base 2.1, v1r1 2.4): session FOR UPDATE (SKIP LOCKED on a null target), then op FOR UPDATE;
+#: the full predicate is evaluated after both locks. Effect: the lease only.
+_RECOVER_CLAIM_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, "BEGIN",
+                                      _keys_check("m05_vb_recover_claim"), _WORKER_IDS, r"""
+    IF (p_command ->> 'op_id') IS NULL THEN
+        -- null target: a pick of this clinic only (R14); BOOKING sessions whose active
+        -- operation is non-terminal with an expired lease, oldest lease first
+        SELECT s.* INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+          JOIN {schema}.m05_vb_operations AS o
+            ON o.op_id = s.active_op_id AND o.session_id = s.session_id
+         WHERE s.clinic_id = v_clinic AND s.status = 'BOOKING'
+           AND o.state IN ('INTENT', 'WRITTEN', 'UNKNOWN') AND o.lease_until < v_now
+         ORDER BY o.lease_until, o.op_id
+         LIMIT 1 FOR UPDATE OF s SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('claimed', false);
+        END IF;
+        v_opid := v_s.active_op_id;
+    ELSE""", _OP_ID.replace("\n", "\n    "), r"""
+        SELECT o.session_id INTO v_sid FROM {schema}.m05_vb_operations AS o
+         WHERE o.op_id = v_opid AND o.clinic_id = v_clinic;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+        END IF;
+        SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+         WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+        END IF;
+    END IF;
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_opid AND o.session_id = v_s.session_id AND o.clinic_id = v_clinic
+       FOR UPDATE;
+    -- the deciding predicate, evaluated once both locks are held (v1r1 2.4): the session pick
+    -- was only a pick, and a finalizer may have committed before our session lock was granted
+    IF v_s.status IS DISTINCT FROM 'BOOKING' OR v_s.active_op_id IS DISTINCT FROM v_opid THEN
+        RETURN pg_catalog.jsonb_build_object('claimed', false);
+    END IF;
+    -- DEFENSIVE operation-level re-check (v1r1 2.4, row DR1): every op mutator holds the session
+    -- first, so with the session lock held this is not reachable in production
+    IF v_op.op_id IS NULL OR v_op.state NOT IN ('INTENT', 'WRITTEN', 'UNKNOWN')
+       OR v_op.lease_until IS NULL OR NOT (v_op.lease_until < v_now) THEN
+        RETURN pg_catalog.jsonb_build_object('claimed', false);
+    END IF;
+    UPDATE {schema}.m05_vb_operations AS o
+       SET lease_owner = v_worker, lease_until = v_now + pg_catalog.make_interval(secs => 30)
+     WHERE o.op_id = v_op.op_id RETURNING * INTO v_op;
+    RETURN pg_catalog.jsonb_build_object(
+        'claimed', true, 'op_id', v_op.op_id::text, 'session_id', v_s.session_id::text,
+        'clinic_id', v_clinic, 'state', v_op.state, 'op_ref', v_op.op_ref,
+        'client_op_id', v_op.client_op_id, 'appointment_ref', v_op.appointment_ref,
+        'canonical', v_op.canonical, 'patient_ref', v_s.patient_ref,
+        'binding', """ + _BINDING_SQL + r""");
+END;
+"""))
+
+#: LR (base 2.2 as revised by v1r1 1.4 and v1r2 2): session FOR KEY SHARE, op FOR SHARE, the
+#: test-only pause anchor, then the observation insert (duplicate delivery: nothing). No item,
+#: no change to op, session, outcome or response.
+_LATE_RECEIVE_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, _CP6_DECLARE, "BEGIN",
+                                     _keys_check("m05_vb_late_receive"), _WORKER_IDS,
+                                     _SESSION_ID, _OP_ID, r"""
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_opid AND o.session_id = v_sid AND o.clinic_id = v_clinic FOR SHARE;
+    IF NOT FOUND OR v_op.origin_worker IS DISTINCT FROM v_worker THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    v_okind := p_command ->> 'kind';
+    v_appt := p_command ->> 'appointment_ref';
+    IF pg_catalog.jsonb_typeof(p_command -> 'kind') IS DISTINCT FROM 'string'
+       OR v_okind NOT IN (""" + _in(OBS_KINDS) + r""")
+       OR (v_okind = 'BOOKED' AND (pg_catalog.jsonb_typeof(p_command -> 'appointment_ref')
+                                       IS DISTINCT FROM 'string'
+                                   OR pg_catalog.char_length(v_appt) NOT BETWEEN 1 AND 256))
+       OR (v_okind <> 'BOOKED' AND v_appt IS NOT NULL) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+    -- TEST-ONLY PAUSE ANCHOR (v1r2 2): one uncontended primary-key read in production (nothing
+    -- holds a hook row FOR UPDATE outside the lock-order proof rows); placed after the op lock
+    -- and before the insert
+    PERFORM 1 FROM {schema}.m05_vb_test_hooks AS h
+     WHERE h.gateway = 'm05_vb_late_receive' FOR KEY SHARE;
+    INSERT INTO {schema}.m05_vb_late_observations AS lo (obs_id, clinic_id, session_id, op_id,
+        kind, appointment_ref, received_at, status)
+    VALUES (pg_catalog.gen_random_uuid(), v_clinic, v_sid, v_opid, v_okind, v_appt, v_now,
+            'PENDING')
+    ON CONFLICT (op_id, kind, (COALESCE(appointment_ref, ''))) DO NOTHING;
+    IF v_op.state IN (""" + _in(OP_TERMINAL) + r""") THEN
+        RETURN pg_catalog.jsonb_build_object('terminal', true,
+                                             'response_json', v_op.response_json);
+    END IF;
+    RETURN pg_catalog.jsonb_build_object('terminal', false);
+END;
+"""))
+
+#: LP-claim (base 2.3, v1r3 F1): the observation only, FOR UPDATE (SKIP LOCKED on a null target);
+#: the terminal op is only read. Saturating attempts; always carries aged_pending.
+_LATE_CLAIM_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, _CP6_DECLARE, "BEGIN",
+                                   _keys_check("m05_vb_late_claim"), _WORKER_IDS, r"""
+    SELECT pg_catalog.count(*)::integer INTO v_aged FROM {schema}.m05_vb_late_observations AS o
+     WHERE o.clinic_id = v_clinic AND o.status = 'PENDING'
+       AND o.received_at < v_now - pg_catalog.make_interval(mins => 15);
+    IF (p_command ->> 'obs_id') IS NULL THEN
+        SELECT o.* INTO v_obs FROM {schema}.m05_vb_late_observations AS o
+          JOIN {schema}.m05_vb_operations AS op
+            ON op.op_id = o.op_id AND op.session_id = o.session_id
+         WHERE o.clinic_id = v_clinic AND """ + _LATE_ELIGIBLE_SQL + r"""
+         ORDER BY o.received_at, o.obs_id
+         LIMIT 1 FOR UPDATE OF o SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('claimed', false, 'aged_pending', v_aged);
+        END IF;
+    ELSE""", _OBS_ID.replace("\n", "\n    "), r"""
+        PERFORM 1 FROM {schema}.m05_vb_late_observations AS o
+         WHERE o.obs_id = v_obsid AND o.clinic_id = v_clinic;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+        END IF;
+        SELECT o.* INTO v_obs FROM {schema}.m05_vb_late_observations AS o
+         WHERE o.obs_id = v_obsid AND o.clinic_id = v_clinic FOR UPDATE;
+    END IF;
+    -- the eligibility, evaluated on the locked observation row
+    PERFORM 1 FROM {schema}.m05_vb_late_observations AS o
+      JOIN {schema}.m05_vb_operations AS op
+        ON op.op_id = o.op_id AND op.session_id = o.session_id
+     WHERE o.obs_id = v_obs.obs_id AND """ + _LATE_ELIGIBLE_SQL + r""";
+    IF NOT FOUND THEN
+        RETURN pg_catalog.jsonb_build_object('claimed', false, 'aged_pending', v_aged);
+    END IF;
+    UPDATE {schema}.m05_vb_late_observations AS o
+       SET attempts = CASE WHEN o.attempts < 2147483647 THEN o.attempts + 1
+                           ELSE 2147483647 END,
+           lease_owner = v_worker,
+           lease_until = v_now + pg_catalog.make_interval(secs => 30)
+     WHERE o.obs_id = v_obs.obs_id RETURNING * INTO v_obs;
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_obs.op_id AND o.session_id = v_obs.session_id;
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_obs.session_id AND s.clinic_id = v_clinic;
+    RETURN pg_catalog.jsonb_build_object(
+        'claimed', true, 'aged_pending', v_aged, 'obs_id', v_obs.obs_id::text,
+        'kind', v_obs.kind, 'appointment_ref', v_obs.appointment_ref,
+        'attempts', v_obs.attempts, 'op_id', v_op.op_id::text, 'op_state', v_op.state,
+        'op_appointment_ref', v_op.appointment_ref, 'canonical', v_op.canonical,
+        'session_id', v_s.session_id::text, 'patient_ref', v_s.patient_ref,
+        'binding', """ + _BINDING_SQL + r""");
+END;
+"""))
+
+#: the observation lease checks (v1r1 4.1) on the locked observation v_obs
+_OBS_STALE: Final = r"""
+    IF v_obs.lease_owner IS DISTINCT FROM v_worker OR v_obs.lease_until IS NULL
+       OR v_obs.lease_until < v_now OR v_obs.status IS DISTINCT FROM 'PENDING' THEN
+        """ + _STALE_RAISE + r"""
+    END IF;
+"""
+
+#: late lease check (base 2.4, v1r1 4.1): the observation only; renews like L
+_LATE_LEASE_CHECK_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, _CP6_DECLARE, "BEGIN",
+                                         _keys_check("m05_vb_late_lease_check"), _WORKER_IDS,
+                                         _OBS_ID, r"""
+    SELECT o.* INTO v_obs FROM {schema}.m05_vb_late_observations AS o
+     WHERE o.obs_id = v_obsid AND o.clinic_id = v_clinic FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+""", _OBS_STALE, r"""
+    UPDATE {schema}.m05_vb_late_observations AS o
+       SET lease_until = v_now + pg_catalog.make_interval(secs => 30)
+     WHERE o.obs_id = v_obs.obs_id RETURNING * INTO v_obs;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'RENEWED', 'obs_id', v_obs.obs_id::text,
+        'lease_until', pg_catalog.to_char(v_obs.lease_until AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+END;
+"""))
+
+#: LP-finish (base 2.5, v1r1 1.5 / 4.1, D2): unlocked immutable ids, session KEY SHARE, op SHARE,
+#: observation FOR UPDATE with an equality re-check; stale -> P0003; non-terminal op -> P0001;
+#: the LO1-LO7 rule (the same table as vb_booking.late_rule), the item (fault seam first,
+#: deduplicated on (session, reason, discriminator)) and PROCESSED, in one transaction.
+_LATE_FINISH_BODY: Final = "".join((_WORKER_DECLARE, _CP4_DECLARE, _CP6_DECLARE, "BEGIN",
+                                    _keys_check("m05_vb_late_finish"), _WORKER_HEAD, r"""
+    v_worker := p_command ->> 'worker_id';
+    v_ev := p_command ->> 'evidence';
+    IF pg_catalog.jsonb_typeof(p_command -> 'evidence') IS DISTINCT FROM 'string'
+       OR v_ev NOT IN (""" + _in(EVIDENCE) + r""") THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_COMMAND_MALFORMED';
+    END IF;
+""", _OBS_ID, r"""
+    -- (session_id, op_id) of an observation never change: read without a lock (v1r1 1.5)
+    SELECT o.session_id, o.op_id INTO v_sid, v_opid FROM {schema}.m05_vb_late_observations AS o
+     WHERE o.obs_id = v_obsid AND o.clinic_id = v_clinic;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_sid AND s.clinic_id = v_clinic FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT * INTO v_op FROM {schema}.m05_vb_operations AS o
+     WHERE o.op_id = v_opid AND o.session_id = v_sid AND o.clinic_id = v_clinic FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+    SELECT o.* INTO v_obs FROM {schema}.m05_vb_late_observations AS o
+     WHERE o.obs_id = v_obsid AND o.clinic_id = v_clinic AND o.session_id = v_sid
+       AND o.op_id = v_opid FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'VB_NOT_FOUND';
+    END IF;
+""", _OBS_STALE, r"""
+    IF v_op.state NOT IN (""" + _in(OP_TERMINAL) + r""") THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VB_OP_NOT_TERMINAL';
+    END IF;
+    -- LO1-LO7 (v1r5 5.5; vb_booking.late_rule): VERIFIED carries its stored ref, FAILED none
+    -- (table CHECKs), so every stored input is reachable
+    v_ireason := NULL;
+    v_disc := '';
+    v_iref := NULL;
+    IF v_obs.kind = 'BOOKED' THEN
+        IF v_obs.appointment_ref IS NOT DISTINCT FROM v_op.appointment_ref THEN
+            IF v_op.state = 'VERIFIED' THEN
+                v_rule := 'LO1'; v_disp := 'CONSISTENT';
+            ELSE
+                v_rule := 'LO2'; v_disp := 'KNOWN_UNRESOLVED';
+            END IF;
+        ELSE
+            IF v_op.state = 'VERIFIED' THEN
+                v_rule := 'LO4'; v_disp := 'DIVERGENT';
+            ELSE
+                v_rule := 'LO3'; v_disp := 'LATE_WRITE';
+            END IF;
+            v_ireason := 'late_write_after_resolution';
+            v_disc := v_obs.appointment_ref;
+            v_iref := v_obs.appointment_ref;
+        END IF;
+    ELSIF v_obs.kind IN ('CONFLICT', 'REJECTED') THEN
+        IF v_op.state = 'VERIFIED' THEN
+            v_rule := 'LO5'; v_disp := 'DIVERGENT';
+            v_ireason := 'late_result_contradiction';
+            v_disc := v_op.op_id::text;
+        ELSE
+            v_rule := 'LO6'; v_disp := 'NO_EFFECT';
+        END IF;
+    ELSE
+        v_rule := 'LO7'; v_disp := 'NO_INFO';
+    END IF;
+    IF v_ireason IS NOT NULL THEN
+        SELECT b.callback_text INTO v_cb FROM {schema}.m05_vb_clinic_bindings AS b
+         WHERE b.clinic_id = v_s.clinic_id;
+        PERFORM {schema}.vb_item_fault('m05_vb_late_finish', v_attempt);
+        INSERT INTO {schema}.m05_vb_items AS i (item_id, clinic_id, session_id, reason,
+            discriminator, op_id, appointment_ref, callback_text, created_at)
+        VALUES (pg_catalog.gen_random_uuid(), v_s.clinic_id, v_s.session_id, v_ireason, v_disc,
+                v_op.op_id, v_iref, v_cb, v_now)
+        ON CONFLICT (session_id, reason, discriminator) DO NOTHING;
+        GET DIAGNOSTICS v_n = ROW_COUNT;
+    END IF;
+    UPDATE {schema}.m05_vb_late_observations AS o
+       SET status = 'PROCESSED', disposition = v_disp, evidence = v_ev, processed_at = v_now
+     WHERE o.obs_id = v_obs.obs_id;
+    RETURN pg_catalog.jsonb_build_object(
+        'processed', true, 'status', 'PROCESSED', 'obs_id', v_obs.obs_id::text, 'rule', v_rule,
+        'disposition', v_disp, 'evidence', v_ev, 'item_reason', v_ireason, 'items', v_n);
+END;
+"""))
+
+#: SW abandon (base 2.6, v1r1 2.2 / 2.3): idle OPEN / VERIFIED session without pending reasons
+#: or an active op; the predicate is evaluated on the locked row; the item seam is kept (no item)
+_ABANDON_ELIGIBLE: Final = (
+    "s.status IN ('OPEN', 'VERIFIED')"
+    " AND s.last_activity_at < v_now - pg_catalog.make_interval(mins => 30)"
+    " AND s.handoff_reasons <@ s.handoff_done AND s.active_op_id IS NULL")
+
+_SWEEP_ABANDON_BODY: Final = "".join((_WORKER_DECLARE, "BEGIN",
+                                      _keys_check("m05_vb_sweep_abandon"), _WORKER_HEAD, r"""
+    IF (p_command ->> 'session_id') IS NULL THEN
+        -- null target: the next idle candidate of THIS clinic only (R14)
+        SELECT * INTO v_s FROM {schema}.m05_vb_call_sessions AS s
+         WHERE s.clinic_id = v_clinic AND """ + _ABANDON_ELIGIBLE + r"""
+         ORDER BY s.last_activity_at, s.session_id
+         LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('abandoned', false);
+        END IF;
+    ELSE""", _WORKER_LOCK.replace("\n", "\n    "), r"""
+    END IF;
+    -- the deciding predicate on the locked row (W2: a reason committed by H1 refuses it)
+    PERFORM 1 FROM {schema}.m05_vb_call_sessions AS s
+     WHERE s.session_id = v_s.session_id AND """ + _ABANDON_ELIGIBLE + r""";
+    IF NOT FOUND THEN
+        RETURN pg_catalog.jsonb_build_object('abandoned', false);
+    END IF;
+    PERFORM {schema}.vb_item_fault('m05_vb_sweep_abandon', v_attempt);
+    UPDATE {schema}.m05_vb_call_sessions AS s
+       SET status = 'ABANDONED', outcome_mode = 'SIMULATED', finalized_at = v_now
+     WHERE s.session_id = v_s.session_id;
+    RETURN pg_catalog.jsonb_build_object('abandoned', true, 'session_id', v_s.session_id::text);
+END;
+"""))
+
 _CP2_BODIES: Final = {
     "m05_vb_offer_mint": _OFFER_MINT_BODY,
     "m05_vb_book_intent": _BOOK_INTENT_BODY,
@@ -1440,6 +1813,12 @@ _CP2_BODIES: Final = {
     "m05_vb_book_record": _BOOK_RECORD_BODY,
     "m05_vb_book_finalize_ok": _FINALIZE_OK_BODY,
     "m05_vb_book_finalize_unresolved": _FINALIZE_UNRESOLVED_BODY,
+    "m05_vb_recover_claim": _RECOVER_CLAIM_BODY,
+    "m05_vb_late_receive": _LATE_RECEIVE_BODY,
+    "m05_vb_late_claim": _LATE_CLAIM_BODY,
+    "m05_vb_late_lease_check": _LATE_LEASE_CHECK_BODY,
+    "m05_vb_late_finish": _LATE_FINISH_BODY,
+    "m05_vb_sweep_abandon": _SWEEP_ABANDON_BODY,
 }
 
 GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _CP2_BODIES.get(name, _SKELETON_BODY))
