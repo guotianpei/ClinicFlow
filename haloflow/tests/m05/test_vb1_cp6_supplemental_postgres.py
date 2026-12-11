@@ -382,6 +382,12 @@ async def _d1_setup(install: v.VB1Install, sim: Any, clock: v.FakeClock, *, term
 async def _d1_cleanup(d: _D1) -> None:
     with contextlib.suppress(KeyError):
         d.p.release("before_lease_check")
+    # CP6 test correction c5 (disclosed): a task still running here has already failed the row
+    # (e.g. `_finish`'s own bound); cancel it before settling, so the cleanup cannot time out and
+    # replace the row's own assertion in the report (mutation discovery 2026-12-11:
+    # D1-unbounded-first-read reported the 30 s settle TimeoutError, not 'did not finish').
+    if not d.task.done():
+        d.task.cancel()
     await v.settle(d.task)
 
 
