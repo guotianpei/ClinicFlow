@@ -194,8 +194,12 @@ def main() -> int:
     args = parser.parse_args()
     PROFILE[0] = args.profile
     target = TARGETS[args.profile]
-    tmp_a = Path(tempfile.mkdtemp(prefix="b2prof-a-"))
-    tmp_b = Path(tempfile.mkdtemp(prefix="b2prof-b-"))
+    # The admin DSN's socket directory must have no symlink component (dsn._socket_dir_safe).
+    # Under the pin rows' isolated environment (no TMPDIR) macOS falls back to /tmp, a symlink
+    # to /private/tmp, so the temporary root is resolved first (a no-op where /tmp is real).
+    root = Path(tempfile.gettempdir()).resolve()
+    tmp_a = Path(tempfile.mkdtemp(prefix="b2prof-a-", dir=root))
+    tmp_b = Path(tempfile.mkdtemp(prefix="b2prof-b-", dir=root))
     # The two measurement clusters are removed at exit (CI disk: P01f, B2-P1 and every
     # re-pinned mutant run this script; each stopped cluster otherwise stays on disk).
     for tmp in (tmp_a, tmp_b):
