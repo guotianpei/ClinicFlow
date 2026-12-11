@@ -22,6 +22,14 @@ the real ingress + database); the defective reference drivers of design 5.4 (SIM
 SIM-status-unchecked, SIM-body-kept, SIM-mode-drop, SIM-fixed-ids) fail at the named deciding
 assertion. New production names are imported lazily inside `_production()`.
 
+SIM-10 (Codex CP7a RED review R3, test revision 1): the transcript sanitizers of design 4.1.
+The TEST-SIDE ASGI wrapper `_Rewrite` replaces one key of a REAL reply body: the lookup reply's
+`kind` (an unknown string, a list, a dict, an int, null) and the session reply's `session_id`
+(uppercase, braced, 32-hex, urn, int, list, sentinel string). Wire observations (raw kind as
+seen) and transcript steps (sanitized kind) are separate expectations. The fixed reference
+driver passes; the raw-kind-copy and raw-session-id-copy reference drivers fail the rows'
+deciding assertions.
+
 RED at 016b1d4: `vb_simulator` is the CP0 stub (no SimCaller, different signature), so every
 production SIM row fails with ImportError (absent helper); the controls pass.
 """
@@ -62,7 +70,8 @@ P1_NAME: Final = "Synthetic Alex One"
 SENTINEL: Final = ingress.SENTINEL
 SIMULATED: Final = "SIMULATED"
 
-Exp = tuple[tuple[str, int, str], ...]
+#: (route, status, kind) steps; a WIRE observation may carry a raw non-str kind (SIM-10)
+Exp = tuple[tuple[str, int, Any], ...]
 
 S_OPEN: Final = ("session", 200, "SESSION_OPEN")
 S_LOOKUP: Final = ("lookup", 200, "VERIFY_REQUIRED")
@@ -112,7 +121,7 @@ class _RefCaller:
 class _RefStep:
     route: str
     status: int
-    kind: str
+    kind: Any  # always a closed str code, except in the SIM-10 raw-kind-copy defect
 
 
 @dataclass(frozen=True)
@@ -126,7 +135,7 @@ class _RefStepWithBody(_RefStep):
 class _RefCall:
     script: str
     steps: tuple[_RefStep, ...]
-    session_id: str | None
+    session_id: Any  # str | None, except in the SIM-10 raw-session-id-copy defect
     result: str
     mode: str
 
@@ -151,11 +160,19 @@ def _canonical_uuid(value: Any) -> bool:
 
 def _ref_driver(*, no_stop: bool = False, status_unchecked: bool = False,
                 body_kept: bool = False, mode: str = SIMULATED,
-                fixed_ids: bool = False) -> _Driver:
+                fixed_ids: bool = False, raw_kind_copy: bool = False,
+                raw_session_id_copy: bool = False) -> _Driver:
     """TEST-SIDE reference driver written from design 4.1/4.2. The keyword flags build the
     DEFECTIVE variants of design 5.4: no_stop (SIM-no-stop), status_unchecked
     (SIM-status-unchecked), body_kept (SIM-body-kept), mode (SIM-mode-drop), fixed_ids
-    (SIM-fixed-ids: a constant client_op_id)."""
+    (SIM-fixed-ids: a constant client_op_id); and of Codex R3: raw_kind_copy (the raw reply
+    kind copied into the transcript) and raw_session_id_copy (any session id kept).
+
+    Sanitizers (test revision 1, Codex R3): the kind is kept only if `type(raw) is str` and it
+    is a member of the closed set, else "UNEXPECTED"; the session id only if `type(x) is str`
+    and `str(uuid.UUID(x)) == x` (ValueError caught), else None. A non-str value is never
+    formatted, hashed or tested for set membership. A session step without a usable session
+    id stops fail-closed (STOPPED_UNEXPECTED)."""
     fixed_cop = "00000000-0000-4000-8000-00000000f1f1"
 
     async def run(ingress_app: Any, script: str, *, token: str, called_line: str,
@@ -167,7 +184,7 @@ def _ref_driver(*, no_stop: bool = False, status_unchecked: bool = False,
         headers = {"content-type": "application/json", "authorization": "Bearer " + token,
                    CALLED_LINE_HEADER: called_line}
         steps: list[_RefStep] = []
-        session_id: str | None = None
+        session_id: Any = None
         offer: dict[str, Any] | None = None
 
         def done(result: str) -> _RefCall:
@@ -201,15 +218,27 @@ def _ref_driver(*, no_stop: bool = False, status_unchecked: bool = False,
                 except ValueError:
                     data = None
                 raw_kind = data.get("kind") if isinstance(data, dict) else None
-                kind = raw_kind if raw_kind in _REF_KNOWN_KINDS else "UNEXPECTED"
-                steps.append(_RefStepWithBody(route, resp.status_code, str(kind), resp.text)
-                             if body_kept else _RefStep(route, resp.status_code, str(kind)))
-                if route == "session" and isinstance(data, dict) and _canonical_uuid(
-                        data.get("session_id")):
-                    session_id = str(data["session_id"])
-                same = kind == want_kind and (status_unchecked or resp.status_code == want_status)
+                kind: Any
+                if raw_kind_copy:
+                    kind = raw_kind  # DEFECT (control only)
+                elif type(raw_kind) is str and raw_kind in _REF_KNOWN_KINDS:
+                    kind = raw_kind
+                else:
+                    kind = "UNEXPECTED"
+                steps.append(_RefStepWithBody(route, resp.status_code, kind, resp.text)
+                             if body_kept else _RefStep(route, resp.status_code, kind))
+                if route == "session" and isinstance(data, dict):
+                    raw_sid = data.get("session_id")
+                    if raw_session_id_copy:
+                        session_id = raw_sid  # DEFECT (control only)
+                    elif _canonical_uuid(raw_sid):
+                        session_id = raw_sid
+                same = (type(kind) is str and kind == want_kind
+                        and (status_unchecked or resp.status_code == want_status))
                 if not same and not no_stop:
                     return done("STOPPED_UNEXPECTED")
+                if route == "session" and session_id is None and not no_stop:
+                    return done("STOPPED_UNEXPECTED")  # no usable session id: fail closed
                 if route == "availability":
                     offers = data.get("offers") if isinstance(data, dict) else None
                     if not isinstance(offers, list) or not 0 <= caller.offer_index < len(offers):
@@ -225,7 +254,8 @@ def _ref_driver(*, no_stop: bool = False, status_unchecked: bool = False,
 
     name = "reference" + "".join(f"+{flag}" for flag, on in (
         ("no_stop", no_stop), ("status_unchecked", status_unchecked), ("body_kept", body_kept),
-        ("mode_drop", mode != SIMULATED), ("fixed_ids", fixed_ids)) if on)
+        ("mode_drop", mode != SIMULATED), ("fixed_ids", fixed_ids),
+        ("raw_kind_copy", raw_kind_copy), ("raw_session_id_copy", raw_session_id_copy)) if on)
     return _Driver(name, run, _RefCaller, metric)
 
 
@@ -236,7 +266,7 @@ def _ref_driver(*, no_stop: bool = False, status_unchecked: bool = False,
 class _Exchange:
     route: str
     status: int
-    kind: str | None
+    kind: Any  # the RAW wire kind as seen (any JSON value, None if absent)
     request: bytes
     response: bytes
 
@@ -295,7 +325,7 @@ class _Recorder:
         except ValueError:
             data = None
         kind = data.get("kind") if isinstance(data, dict) else None
-        ex = _Exchange(route, status, None if kind is None else str(kind), request, response)
+        ex = _Exchange(route, status, kind, request, response)
         i = len(self.exchanges)
         self.exchanges.append(ex)
         got = (route, status, ex.kind)
@@ -320,7 +350,8 @@ class _Recorder:
         return None
 
     def observed(self) -> Exp:
-        return tuple((ex.route, ex.status, str(ex.kind)) for ex in self.exchanges)
+        """The WIRE observations (raw kind as seen)."""
+        return tuple((ex.route, ex.status, ex.kind) for ex in self.exchanges)
 
     def request_values(self, route: str, key: str) -> list[str]:
         out: list[str] = []
@@ -379,6 +410,48 @@ class _RaiseOn:
         await self.app(scope, receive, send)
 
 
+class _Rewrite:
+    """TEST-SIDE ASGI wrapper (SIM-10, Codex R3): for `route`, buffers the REAL response,
+    replaces key `key` of its JSON object body with `fn(old value)`, re-encodes it and fixes
+    Content-Length. The status and every other key are kept. `supplied` records each value
+    put on the wire."""
+
+    def __init__(self, app: Any, route: str, key: str, fn: Callable[[Any], Any]) -> None:
+        self.app, self.route, self.key, self.fn = app, route, key, fn
+        self.supplied: list[Any] = []
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope["path"] != f"{PREFIX}/{self.route}":
+            await self.app(scope, receive, send)
+            return
+        start: dict[str, Any] = {}
+        chunks: list[bytes] = []
+
+        async def snd(msg: Any) -> None:
+            if msg["type"] == "http.response.start":
+                start.update(msg)
+                return
+            if msg["type"] != "http.response.body":
+                await send(msg)
+                return
+            chunks.append(bytes(msg.get("body", b"")))
+            if msg.get("more_body", False):
+                return
+            data = json.loads(b"".join(chunks))
+            assert isinstance(data, dict), "SIM-10 rig: the real reply is not a JSON object"
+            new = self.fn(data.get(self.key))
+            self.supplied.append(new)
+            data[self.key] = new
+            body = json.dumps(data).encode()
+            headers = [(k, val) for k, val in start.get("headers", [])
+                       if bytes(k).lower() != b"content-length"]
+            headers.append((b"content-length", str(len(body)).encode()))
+            await send({**start, "headers": headers})
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+
+        await self.app(scope, receive, snd)
+
+
 async def _failing_slots(*_args: Any, **_kwargs: Any) -> Any:
     """TEST-SIDE adapter fault (SIM-7d): the availability search loses its transport."""
     raise ConnectionError("synthetic adapter transport failure")
@@ -420,16 +493,20 @@ async def _drive(drv: _Driver, rec: _Recorder, script: str, *, token: str = TOKE
 
 
 def _check(label: str, result: Any, rec: _Recorder, *, script: str, expected: Exp,
-           outcome: str, requests: int) -> None:
+           outcome: str, requests: int, transcript: Exp | None = None) -> None:
     """The shared transcript checks; the request count comes first (SIM-no-stop and
-    SIM-status-unchecked are decided here)."""
+    SIM-status-unchecked are decided here). `expected` is the WIRE observation (the recorder's
+    per-step expectation); `transcript` the sanitized transcript steps where they can differ
+    (default: equal to the wire, every wire kind being a known str code)."""
+    steps_want = expected if transcript is None else transcript
     assert rec.requests == requests, \
         f"{label}: {requests} requests expected, got {rec.requests} {rec.attempted}"
     assert not rec.failures, f"{label}: per-step check failed: {rec.failures}"
     assert rec.observed() == expected, f"{label}: observed {rec.observed()}, expected {expected}"
     assert isinstance(result.steps, tuple), f"{label}: steps is not a tuple"
     got = tuple((s.route, s.status, s.kind) for s in result.steps)
-    assert got == expected, f"{label}: transcript steps {got}, expected {expected}"
+    assert got == steps_want, f"{label}: transcript steps {got}, expected {steps_want}"
+    assert all(type(s.kind) is str for s in result.steps), f"{label}: non-str transcript kind"
     assert result.result == outcome, f"{label}: result {result.result!r}, expected {outcome!r}"
     assert result.script == script, f"{label}: script {result.script!r}"
     assert result.session_id == rec.session_id, \
@@ -469,19 +546,21 @@ def _scan_logs(caplog: pytest.LogCaptureFixture, forbidden: dict[str, str]) -> N
     ingress._assert_absent(ingress._record_text(caplog.records), forbidden)  # noqa: SLF001
 
 
-def _scan_result(label: str, result: Any, forbidden: dict[str, str]) -> None:
-    """SIM-8: repr(), dataclasses.asdict() and json.dumps(asdict()) carry no forbidden value."""
+def _scan_result(label: str, result: Any, forbidden: dict[str, str],
+                 row: str = "SIM-8") -> None:
+    """SIM-8 (and SIM-10): repr(), dataclasses.asdict() and json.dumps(asdict()) carry no
+    forbidden value."""
     as_dict = dataclasses.asdict(result)
     texts = {"repr": repr(result), "asdict": repr(as_dict), "json": json.dumps(as_dict)}
     leaked = sorted({f"{where}:{name}" for where, text in texts.items()
                      for name, value in forbidden.items() if value and value in text})
-    assert not leaked, f"SIM-8: forbidden values in the {label} transcript: {leaked}"
+    assert not leaked, f"{row}: forbidden values in the {label} transcript: {leaked}"
     fields = tuple(f.name for f in dataclasses.fields(result))
     assert fields == ("script", "steps", "session_id", "result", "mode"), \
-        f"SIM-8: {label} result fields {fields}"
+        f"{row}: {label} result fields {fields}"
     for s in result.steps:
         step_fields = tuple(f.name for f in dataclasses.fields(s))
-        assert step_fields == ("route", "status", "kind"), f"SIM-8: {label} step fields"
+        assert step_fields == ("route", "status", "kind"), f"{row}: {label} step fields"
 
 
 # --- SIM rows as helpers taking the driver --------------------------------------------------------
@@ -824,6 +903,105 @@ def _sim9(drv: _Driver, install: v.VB1Install, sim: Any, clock: v.FakeClock,
     _scan_logs(caplog, forbidden)
 
 
+#: SIM-10 kind forms: the value put in the REAL lookup reply's `kind` (status 200 kept) and the
+#: tokens that must be absent from the result (null has no token: only the safe code is checked)
+KIND_FORMS: Final[dict[str, tuple[Any, tuple[str, ...]]]] = {
+    "unknown_string": ("SENTINEL_KIND_ZQX", ("SENTINEL_KIND_ZQX",)),
+    "list": (["VERIFY_REQUIRED"], ("VERIFY_REQUIRED",)),
+    "dict": ({"kind": "DICT_KIND_SENTINEL_ZQX"}, ("DICT_KIND_SENTINEL_ZQX",)),
+    "int": (7350291468, ("7350291468",)),
+    "null": (None, ()),
+}
+NON_STRING_KIND_FORMS: Final = ("list", "dict", "int", "null")
+#: SIM-10 session-id forms: fn(the real canonical session id) -> the value put on the wire
+SESSION_FORMS: Final[dict[str, Callable[[Any], Any]]] = {
+    "uppercase": lambda s: str(s).upper(),
+    "braced": lambda s: "{" + str(s) + "}",
+    "hex32": lambda s: uuid.UUID(str(s)).hex,
+    "urn": lambda s: uuid.UUID(str(s)).urn,
+    "int": lambda _s: 7350291468,
+    "list": lambda _s: ["SESSION_LIST_SENTINEL_ZQX"],
+    "sentinel": lambda _s: "SESSION_SENTINEL_ZQX",
+}
+SIM10_CASES: Final = (*(f"kind-{k}" for k in KIND_FORMS),
+                      *(f"session-{k}" for k in SESSION_FORMS))
+
+
+def _tokens(value: Any) -> list[str]:
+    """Scan tokens of a supplied wire value (test side only)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, int):
+        return [str(value)]
+    if isinstance(value, list):
+        return [t for x in value for t in _tokens(x)]
+    if isinstance(value, dict):
+        return [t for x in value.values() for t in _tokens(x)]
+    return []
+
+
+def _sim10(drv: _Driver, install: v.VB1Install, sim: Any, clock: v.FakeClock,
+           caplog: pytest.LogCaptureFixture, case: str) -> None:
+    """SIM-10 (Codex R3) transcript sanitizers, book_and_confirm through a labelled
+    `_Rewrite` wrapper:
+    - `kind-<form>`: the REAL lookup reply's kind replaced (status 200 kept). Wire observation
+      (lookup, 200, <raw value>); transcript step (lookup, 200, "UNEXPECTED");
+      STOPPED_UNEXPECTED after exactly 2 requests; session_id the canonical id; no exception
+      escapes the driver.
+    - `session-<form>`: the REAL session reply's session_id replaced by a non-canonical form.
+      result.session_id is None; transcript step (session, 200, SESSION_OPEN); the driver has
+      no usable session id and stops fail-closed (design 4.2 fail-closed rule) with
+      STOPPED_UNEXPECTED after exactly 1 request.
+    In both, the supplied value is absent from repr / asdict / json of the result and from
+    the logs. Deciding assertions: 'session_id' (checked first) and 'transcript steps'."""
+    caplog.set_level(logging.DEBUG)
+    label = f"SIM-10 {case}"
+    what, form = case.split("-", 1)
+    if what == "kind":
+        value, tokens = KIND_FORMS[form]
+        wire: Exp = (S_OPEN, ("lookup", 200, value))
+        transcript: Exp = (S_OPEN, ("lookup", 200, "UNEXPECTED"))
+        route, key, requests = "lookup", "kind", 2
+        fn: Callable[[Any], Any] = lambda _old: json.loads(json.dumps(value))  # noqa: E731
+    else:
+        wire = transcript = (S_OPEN,)
+        route, key, requests, fn = "session", "session_id", 1, SESSION_FORMS[form]
+        tokens = ()
+    rewriters: list[_Rewrite] = []
+
+    def wrap(app: Any) -> Any:
+        rewriters.append(_Rewrite(app, route, key, fn))
+        return rewriters[-1]
+
+    rec = _recorder(install, sim, clock, label, wire, wrap)
+    result = asyncio.run(_drive(drv, rec, "book_and_confirm", phone=P1_PHONE, dob=P1_DOB))
+    assert len(rewriters) == 1 and len(rewriters[0].supplied) == 1, \
+        f"{label} rig: the reply was not rewritten exactly once"
+    supplied = rewriters[0].supplied[0]
+    if what == "session":
+        assert not _canonical_uuid(supplied), f"{label} rig: supplied id is canonical"
+        tokens = tuple(_tokens(supplied))
+        want_sid = None
+    else:
+        want_sid = rec.session_id
+        assert want_sid is not None, f"{label} rig: no canonical session id on the wire"
+    assert result.session_id == want_sid, \
+        f"{label}: session_id {result.session_id!r}, expected {want_sid!r}"
+    assert isinstance(result.steps, tuple), f"{label}: steps is not a tuple"
+    got = tuple((s.route, s.status, s.kind) for s in result.steps)
+    assert got == transcript, f"{label}: transcript steps {got!r}, expected {transcript!r}"
+    _check(label, result, rec, script="book_and_confirm", expected=wire,
+           outcome="STOPPED_UNEXPECTED", requests=requests, transcript=transcript)
+    assert sim.calls["book"] == 0, f"{label}: adapter book called"
+    supplied_forbidden = {f"supplied{n}": t for n, t in enumerate(tokens)}
+    _scan_result(label, result, supplied_forbidden, row="SIM-10")
+    forbidden = _forbidden(install, rec)
+    forbidden.update(supplied_forbidden)
+    _scan_logs(caplog, forbidden)
+
+
 Row = Callable[[_Driver, v.VB1Install, Any, v.FakeClock, pytest.LogCaptureFixture], None]
 ROWS: Final[dict[str, Row]] = {"sim1": _sim1, "sim2": _sim2, "sim3": _sim3, "sim4": _sim4,
                                "sim5": _sim5, "sim6": _sim6, "sim7a": _sim7a, "sim7b": _sim7b,
@@ -996,3 +1174,75 @@ def test_vb1_cp7_sim_control_fixed_ids_fails_sim9(install: v.VB1Install, sim: An
     client_op_id -> SIM-9's 'distinct client_op_id' fails."""
     with pytest.raises(AssertionError, match=r"SIM-9: no distinct client_op_id"):
         _sim9(_ref_driver(fixed_ids=True), install, sim, clock, caplog)
+
+
+# --- SIM-10 (Codex R3): transcript sanitizers; production rows RED at the basis -----------------
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+def test_vb1_cp7_sim10_unknown_kind(install: v.VB1Install, sim: Any, clock: v.FakeClock,
+                                    profile: str, caplog: pytest.LogCaptureFixture) -> None:
+    """SIM-10 unknown kind: lookup reply kind 'SENTINEL_KIND_ZQX' (status 200) -> transcript
+    (lookup, 200, UNEXPECTED), STOPPED_UNEXPECTED, exactly 2 requests; sentinel absent."""
+    _sim10(_production(), install, sim, clock, caplog, "kind-unknown_string")
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+@pytest.mark.parametrize("form", NON_STRING_KIND_FORMS)
+def test_vb1_cp7_sim10_non_string_kind(install: v.VB1Install, sim: Any, clock: v.FakeClock,
+                                       profile: str, form: str,
+                                       caplog: pytest.LogCaptureFixture) -> None:
+    """SIM-10 non-string kind (list, dict, int, null) -> the same safe stop as an unknown
+    string; no exception escapes the driver."""
+    _sim10(_production(), install, sim, clock, caplog, f"kind-{form}")
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+@pytest.mark.parametrize("form", list(SESSION_FORMS))
+def test_vb1_cp7_sim10_noncanonical_session_id(install: v.VB1Install, sim: Any,
+                                               clock: v.FakeClock, profile: str, form: str,
+                                               caplog: pytest.LogCaptureFixture) -> None:
+    """SIM-10 non-canonical session id (uppercase, braced, 32-hex, urn, int, list, sentinel
+    string) -> result.session_id None, transcript (session, 200, SESSION_OPEN), and the
+    FAIL-CLOSED rule (design 4.2): with no usable session id the driver stops
+    STOPPED_UNEXPECTED after exactly 1 request; the supplied value absent."""
+    _sim10(_production(), install, sim, clock, caplog, f"session-{form}")
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+@pytest.mark.parametrize("case", SIM10_CASES)
+def test_vb1_cp7_sim10_control_reference_driver_passes(install: v.VB1Install, sim: Any,
+                                                       clock: v.FakeClock, profile: str,
+                                                       case: str,
+                                                       caplog: pytest.LogCaptureFixture) -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference driver
+    `_ref_driver()`, not production. The corrected reference (type check before the closed-set
+    test; canonical-uuid session id or None; fail-closed without a session id) passes every
+    SIM-10 case on the real ingress and database."""
+    _sim10(_ref_driver(), install, sim, clock, caplog, case)
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+@pytest.mark.parametrize("form", list(KIND_FORMS))
+def test_vb1_cp7_sim10_control_raw_kind_copy_fails(install: v.VB1Install, sim: Any,
+                                                   clock: v.FakeClock, profile: str, form: str,
+                                                   caplog: pytest.LogCaptureFixture) -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference driver
+    `_ref_driver(raw_kind_copy=True)`, not production. Probe raw-kind-copy (Codex R3): the raw
+    reply kind copied into the transcript -> SIM-10's 'transcript steps' fails."""
+    with pytest.raises(AssertionError, match=rf"SIM-10 kind-{form}: transcript steps"):
+        _sim10(_ref_driver(raw_kind_copy=True), install, sim, clock, caplog, f"kind-{form}")
+
+
+@pytest.mark.parametrize("profile", base.PROFILES)
+@pytest.mark.parametrize("form", list(SESSION_FORMS))
+def test_vb1_cp7_sim10_control_raw_session_id_copy_fails(
+        install: v.VB1Install, sim: Any, clock: v.FakeClock, profile: str, form: str,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference driver
+    `_ref_driver(raw_session_id_copy=True)`, not production. Probe raw-session-id-copy (Codex
+    R3): any session id kept -> SIM-10's 'session_id ... expected None' fails."""
+    with pytest.raises(AssertionError,
+                       match=rf"SIM-10 session-{form}: session_id .*, expected None"):
+        _sim10(_ref_driver(raw_session_id_copy=True), install, sim, clock, caplog,
+               f"session-{form}")

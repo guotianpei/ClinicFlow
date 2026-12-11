@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 import pytest
 
@@ -264,24 +264,38 @@ class _RefEvent(enum.Enum):
 class _RefVbLog:
     """TEST-SIDE REFERENCE emitter (not product code). `flaw` selects a deliberate defect:
     code_open, sqlstate_open, raw_render, leak_extra, uuid_parse, bool_count, ignore_unknown,
-    clinic_override, unbound_first_field, exc_info."""
+    clinic_override, unbound_first_field, exc_info, str_coerce (str() of every string-slot value
+    and of the bound clinic before validation), member_first (closed-set membership tested
+    before the type check)."""
 
     def __init__(self, logger: logging.Logger, *, clinic_id: object,
                  flaw: str | None = None) -> None:
         self._logger, self._flaw = logger, flaw
         self._unbound = clinic_id is None
+        if flaw == "str_coerce" and clinic_id is not None:
+            clinic_id = str(clinic_id)
         ok = type(clinic_id) is str and 1 <= len(clinic_id) <= 64
         self._clinic = clinic_id if ok else "INVALID"
 
     def _value(self, event: str, field: str, kind: str, v: object) -> tuple[str, bool]:
         """(rendered, valid). Never formats an invalid input."""
         flaw = self._flaw
+        if flaw == "str_coerce" and kind != "int":
+            v = str(v)
         if kind == "sqlstate":
+            if flaw == "member_first":
+                if v in _KNOWN_SQLSTATES and type(v) is str:
+                    return v, True
+                return "OTHER", False
             if type(v) is str and (v in _KNOWN_SQLSTATES
                                    or (flaw == "sqlstate_open" and len(v) == 5)):
                 return v, True
             return "OTHER", False
         if kind == "code":
+            if flaw == "member_first":
+                if v in _SETS[(event, field)] and type(v) is str:
+                    return v, True
+                return "INVALID", False
             if type(v) is str and (v in _SETS[(event, field)]
                                    or (flaw == "code_open" and re.fullmatch("[A-Z0-9_]+", v))):
                 return v, True
@@ -362,10 +376,37 @@ def _ref_sqlstate_of(e: BaseException, flaw: str | None = None) -> str:
     return "OTHER"
 
 
+@dataclass(frozen=True)
+class _RefReply:
+    """TEST-SIDE reference reply (status and kind only; the body is not under check here)."""
+
+    status: int
+    kind: str
+
+
+#: test-side copy of the frozen AUTH_REFUSALS mapping (agreement asserted in the l5 control)
+_REF_REFUSALS: Final[dict[tuple[str, str], tuple[int, str]]] = {
+    ("P0002", "VB_UNAUTHENTICATED"): (401, "UNAUTHENTICATED"),
+    ("P0002", "VB_UNKNOWN_LINE"): (401, "UNKNOWN_LINE"),
+    ("P0002", "VB_LINE_NOT_PERMITTED"): (403, "LINE_NOT_PERMITTED"),
+    ("P0002", "VB_CLINIC_MISMATCH"): (403, "CLINIC_MISMATCH"),
+    ("P0002", "VB_NOT_FOUND"): (404, "SESSION_NOT_FOUND"),
+}
+
+
+def _ref_reply(error: Exception) -> _RefReply:
+    """The refusal reply mapping, entirely test-side (R1 of the CP7a RED review): no production
+    function is called, so the reference control is isolated from production logging."""
+    s, m = getattr(error, "sqlstate", None), getattr(error, "message", None)
+    if type(s) is str and type(m) is str and (s, m) in _REF_REFUSALS:
+        return _RefReply(*_REF_REFUSALS[(s, m)])
+    return _RefReply(503, "TEMPORARILY_UNAVAILABLE")
+
+
 def _reference(flaw: str | None = None) -> _Impl:
     """The test-side reference (flaw None) or one defective variant of it."""
     def refusal(error: Exception) -> Any:
-        reply = vb._refusal(error)  # the accepted reply mapping (unchanged by CP7a)
+        reply = _ref_reply(error)
         logger = logging.getLogger(_BOOKING_LOGGER)
         if flaw == "error_arg":
             logger.info("vb request_refused %s", error)
@@ -726,11 +767,8 @@ def test_vb1_cp7_ul5_error_class_and_sqlstate_derivation() -> None:
     _check_l5(_production())
 
 
-def test_vb1_cp7_control_l5() -> None:
-    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference
-    _ref_error_class_of / _ref_sqlstate_of / refusal, not production. The reference passes
-    U-L5; LOG-class-name, an accept-any-code sqlstate_of, LOG-exc-info and an error-as-arg
-    variant are rejected."""
+def _control_l5_body() -> None:
+    assert dict(AUTH_REFUSALS) == _REF_REFUSALS, "test-side refusal table drifted"
     _check_l5(_reference())
     with pytest.raises(AssertionError, match=r"\(c\) error_class expected"):
         _check_l5(_reference("class_name"))
@@ -740,6 +778,48 @@ def test_vb1_cp7_control_l5() -> None:
         _check_l5(_reference("exc_info"))
     with pytest.raises(AssertionError, match=r"exc_info is None and args == \(\)"):
         _check_l5(_reference("error_arg"))
+
+
+def test_vb1_cp7_control_l5() -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference
+    _ref_error_class_of / _ref_sqlstate_of / refusal, not production. The reference passes
+    U-L5; LOG-class-name, an accept-any-code sqlstate_of, LOG-exc-info and an error-as-arg
+    variant are rejected. The reference reply is built test-side (`_ref_reply`): no production
+    function is called (R1 of the CP7a RED review)."""
+    _control_l5_body()
+
+
+def _install_refusal_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LABELLED TEST DOUBLE (test-side, not product code): replaces `vb._refusal` with a wrapper
+    that delegates to the real one and ADDITIONALLY emits one E2 record through the test-side
+    reference emitter on the booking logger - the E2 behaviour production must gain."""
+    real = vb._refusal
+
+    def refusal_with_e2(error: Exception) -> vb.Reply:
+        reply = real(error)
+        _RefVbLog(logging.getLogger(_BOOKING_LOGGER), clinic_id=None).emit(
+            _RefEvent.REQUEST_REFUSED, reply=reply.kind, sqlstate=_ref_sqlstate_of(error),
+            error_class=_ref_error_class_of(error))
+        return reply
+
+    monkeypatch.setattr(vb, "_refusal", refusal_with_e2)
+
+
+def test_vb1_cp7_control_l5_isolated_from_production_refusal(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference
+    refusal, not production, while a LABELLED TEST DOUBLE of `vb._refusal` that emits the
+    required E2 is installed (R1 of the CP7a RED review). The double is shown live (calling
+    `vb._refusal` now logs an E2 record), and the unchanged l5 control - including its
+    exact-one-record invariant and every negative control - still passes, so the reference
+    does not depend on whether production `_refusal` logs."""
+    _install_refusal_double(monkeypatch)
+    with _capturing(_BOOKING_LOGGER) as cap:
+        reply = vb._refusal(SentinelZqx("P1555", "double liveness"))
+    assert reply.kind == "TEMPORARILY_UNAVAILABLE"
+    e2 = [r for r in cap.records if r.getMessage().startswith("vb request_refused")]
+    assert len(e2) >= 1, "the labelled double emitted no E2 record"
+    _control_l5_body()
 
 
 # === U-L6: the bound clinic ======================================================================
@@ -808,6 +888,148 @@ def test_vb1_cp7_ul7_scanner_control() -> None:
         logger.info(f"vb op_failed_recorded op_id={_U1}")
     _hygiene(cap.records[0])
     _assert_absent(_record_text(cap.records))
+
+
+# === U-L8: non-string values - type first, never formatted (R2 of the CP7a RED review) =========
+
+
+class _S(str):
+    """A str SUBCLASS carrying a VALID value: `type(v) is str` is false, so it must render the
+    fallback, never its text (design 2.1/2.2: the exact type is checked first)."""
+
+
+class _Booby:
+    """TEST-SIDE HOSTILE VALUE: every formatting, hashing and equality hook records the attempt
+    and raises. A conforming emitter never calls any of them (design 2.1: no str(), no repr(),
+    the type is checked before anything else)."""
+
+    def __init__(self) -> None:
+        self.attempts: list[str] = []
+
+    def _hit(self, name: str) -> NoReturn:
+        self.attempts.append(name)
+        raise RuntimeError(f"booby value: {name} called")
+
+    def __str__(self) -> str:
+        self._hit("__str__")
+
+    def __repr__(self) -> str:
+        self._hit("__repr__")
+
+    def __format__(self, spec: str) -> str:
+        self._hit("__format__")
+
+    def __hash__(self) -> int:
+        self._hit("__hash__")
+
+    def __eq__(self, other: object) -> bool:
+        self._hit("__eq__")
+
+
+_L8_VALUES: Final = ("int5", "none", "bytes", "list", "dict", "str_subclass", "booby")
+_L8_CTOR: Final = "ctor_clinic_id"
+_STD_RECORD_KEYS: Final = frozenset(
+    logging.LogRecord("x", logging.INFO, "p", 1, "m", (), None).__dict__) | {"message", "asctime"}
+
+
+def _l8_value(vname: str, valid_text: str) -> object:
+    """Built inside the test (never a parametrize argument), so pytest never formats it."""
+    values: dict[str, Callable[[], object]] = {
+        "int5": lambda: 5, "none": lambda: None, "bytes": lambda: b"ABANDON",
+        "list": lambda: ["ABANDON"], "dict": lambda: {"ABANDON": 1},
+        "str_subclass": lambda: _S(valid_text), "booby": _Booby}
+    return values[vname]()
+
+
+def _l8_valid_text(event: str, slot: str) -> str:
+    if slot == _L8_CTOR:
+        return _CLINIC
+    kind = dict(_SCHEMA[event][1])[slot]
+    return "P0002" if kind == "sqlstate" else str(_default(event, slot, kind))
+
+
+def _check_l8(impl: _Impl, event: str, slot: str, vname: str) -> None:
+    value = _l8_value(vname, _l8_valid_text(event, slot))
+    base = _defaults(event)
+    if slot == _L8_CTOR:
+        clinic, fields, fallback = value, base, "INVALID"
+        want = _render(event, "INVALID", base)
+    else:
+        kind = dict(_SCHEMA[event][1])[slot]
+        fallback = "OTHER" if kind == "sqlstate" else "INVALID"
+        clinic, fields = _CLINIC, {**base, slot: value}
+        want = _render(event, _CLINIC, {**base, slot: fallback})
+    escaped: str | None = None
+    with _capturing(_CAPTURE_LOGGER) as cap:
+        try:
+            log = impl.vblog(logging.getLogger(_CAPTURE_LOGGER), clinic_id=clinic)
+            log.emit(impl.vbevent[event], **fields)
+        except Exception as error:  # noqa: BLE001 - reported below as an escaped exception
+            escaped = type(error).__name__
+    attempts = list(value.attempts) if isinstance(value, _Booby) else []
+    assert not attempts, f"{event}.{slot}: formatting attempt on the value: {attempts}"
+    assert escaped is None, f"{event}.{slot} value {vname}: exception escaped emit: {escaped}"
+    assert len(cap.records) == 1, \
+        f"{event}.{slot}: exactly one record per emit, got {len(cap.records)}"
+    rec = cap.records[0]
+    _hygiene(rec)
+    # identity is meaningful only for non-interned objects (None and small ints are shared)
+    leaked = value is not None and type(value) is not int and any(
+        v is value for v in rec.__dict__.values())
+    assert not leaked, \
+        f"{event}.{slot} value {vname}: the value object leaked into a record attribute"
+    extra_keys = sorted(set(rec.__dict__) - _STD_RECORD_KEYS)
+    assert not extra_keys, f"{event}.{slot}: extra record attributes {extra_keys}"
+    assert rec.getMessage() == want, \
+        f"{event}.{slot} value {vname}: fallback expected ({fallback})"
+    _assert_absent(_record_text([rec]))
+
+
+_L8_CASES: Final = (
+    [(event, field, vname) for event, field, _k in _STRING_SLOTS for vname in _L8_VALUES]
+    + [(event, _L8_CTOR, vname) for event in _CLINIC_EVENTS for vname in _L8_VALUES])
+
+
+@pytest.mark.parametrize(("event", "slot", "vname"), _L8_CASES,
+                         ids=[f"{e}-{s}-{v}" for e, s, v in _L8_CASES])
+def test_vb1_cp7_ul8_non_string_values(event: str, slot: str, vname: str) -> None:
+    """U-L8 (R2 of the CP7a RED review; design 2.1/2.2 type-first, never-format): every string
+    call-site slot (closed codes, error_class, sqlstate, uuid) and the VbLog constructor clinic
+    receive int 5, None, bytes, a list, a dict, a str subclass carrying a VALID value, and a
+    hostile object -> the field fallback (OTHER for sqlstate, INVALID otherwise and for the
+    clinic), exactly one record, hygiene, no leaked value, no extra attribute, ZERO
+    formatting / hash / eq attempts on the hostile object, and no exception escaping."""
+    _check_l8(_production(), event, slot, vname)
+
+
+def test_vb1_cp7_control_l8() -> None:
+    """FIXTURE-DRIVEN ASSERTION CONTROL (v1r5 9.4): executes the test-side reference _RefVbLog,
+    not production. The reference passes every U-L8 case; a str()-coercing variant
+    (str_coerce) and a membership-before-type variant (member_first) are rejected."""
+    assert len(_L8_CASES) == 25 * 7 + 4 * 7
+    ref = _reference()
+    for case in _L8_CASES:
+        _check_l8(ref, *case)
+    coerce, member = _reference("str_coerce"), _reference("member_first")
+    with pytest.raises(AssertionError, match=r"reason: formatting attempt on the value: "
+                                             r"\['__str__'\]"):
+        _check_l8(coerce, "INGRESS_REJECTED", "reason", "booby")
+    with pytest.raises(AssertionError, match="value str_subclass: fallback expected"):
+        _check_l8(coerce, "SWEEP_PASS", "sweep", "str_subclass")
+    with pytest.raises(AssertionError, match=r"value str_subclass: fallback expected \(OTHER\)"):
+        _check_l8(coerce, "REQUEST_REFUSED", "sqlstate", "str_subclass")
+    with pytest.raises(AssertionError, match="value str_subclass: fallback expected"):
+        _check_l8(coerce, "OP_FINALIZED", "op_id", "str_subclass")
+    with pytest.raises(AssertionError, match="value str_subclass: fallback expected"):
+        _check_l8(coerce, "RECOVERY", _L8_CTOR, "str_subclass")
+    with pytest.raises(AssertionError, match="formatting attempt on the value"):
+        _check_l8(coerce, "SWEEP_PASS", _L8_CTOR, "booby")
+    with pytest.raises(AssertionError, match=r"formatting attempt on the value: \['__hash__'\]"):
+        _check_l8(member, "REQUEST_REFUSED", "error_class", "booby")
+    with pytest.raises(AssertionError, match=r"formatting attempt on the value: \['__hash__'\]"):
+        _check_l8(member, "REQUEST_REFUSED", "sqlstate", "booby")
+    with pytest.raises(AssertionError, match="value list: exception escaped emit: TypeError"):
+        _check_l8(member, "LATE_FINISH", "evidence", "list")
 
 
 # === U-P1: worker clinic provenance ==============================================================

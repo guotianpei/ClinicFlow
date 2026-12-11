@@ -419,7 +419,7 @@ def _forbidden(inst: Any, s: Any = None, *, handles: Iterable[str] = (),
     simulator appointment_ref, the given offer handles and their hashes. The bare patient_ref
     'P1' is not scanned (two characters, not distinctive); the sentinel's ref is."""
     out = {"p1_phone": "+15550100001", "p1_name": "Synthetic Alex One", "p1_dob": "1970-01-01",
-           "p2_phone": "+15550100002", "p2_name": "Synthetic Blair Two",
+           "p2_phone": "+15550100002", "p2_name": "Synthetic Blair Two", "p2_dob": "1971-02-02",
            "s_phone": SENTINEL["phone"], "s_name": SENTINEL["name"], "s_dob": SENTINEL["dob"],
            "s_ref": SENTINEL["patient_ref"], "provider_display": v.PROVIDER_DISPLAY,
            "location_display": v.LOCATION_DISPLAY, "call": CALL_SENTINEL}
