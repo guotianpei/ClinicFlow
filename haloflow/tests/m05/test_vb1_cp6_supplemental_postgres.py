@@ -1383,7 +1383,8 @@ class _OwnerHolder:
             self.conn.close()
 
 
-@pytest.mark.parametrize("variant", ["renewed_while_waiting", "unchanged_control"])
+@pytest.mark.parametrize("variant", ["renewed_while_waiting", "session_left_booking_while_waiting",
+                                     "unchanged_control"])
 def test_vb1_cp6_dr1_recover_claim_rechecks_after_locks(install: v.VB1Install, world: w.World,
                                                         variant: str) -> None:
     """CP6 DR1-<variant> (v1r1 2.4, renamed DR1 in v1r2 4). DEFENSIVE coverage, not a production
@@ -1393,11 +1394,19 @@ def test_vb1_cp6_dr1_recover_claim_rechecks_after_locks(install: v.VB1Install, w
     barrier, BARRIER-NOT-REACHED otherwise). renewed_while_waiting: the holder renews the op
     lease (lease_until = NOW + 30 s, owner w1) and commits -> R evaluates the predicate after
     its locks and returns claimed false, changing nothing. unchanged_control: the holder commits
-    without a change -> claimed true, lease r1 until NOW + 30 s, state INTENT unchanged."""
+    without a change -> claimed true, lease r1 until NOW + 30 s, state INTENT unchanged.
+    session_left_booking_while_waiting (CP6 test addition c4, disclosed): the holder moves the
+    session out of BOOKING (status VERIFIED, non-terminal; active_op_id NULL per I7) and
+    commits while the
+    op stays INTENT with its expired lease -> claimed false, nothing changed. The SESSION part
+    of the post-lock predicate is the only thing that refuses it (the op re-check passes), so
+    this variant discriminates removing the session predicate alone (mutant
+    R-no-session-postlock), which W1 cannot: there the op re-check refuses as well."""
     me = world.clinics[A]
     sid, op = me.sessions["exp"], me.ops["exp"]
     cmd = w.command(world, GW_R, A)
     session_before = _session_full(install, sid)
+    op_before = _op_full(install, op)
 
     async def go() -> dict[str, Any]:
         holder = _OwnerHolder(install, sid)
@@ -1415,6 +1424,10 @@ def test_vb1_cp6_dr1_recover_claim_rechecks_after_locks(install: v.VB1Install, w
             if variant == "renewed_while_waiting":
                 holder.execute("UPDATE {schema}.m05_vb_operations SET lease_until = %s"
                                " WHERE op_id = %s", (NOW + timedelta(seconds=30), op))
+            elif variant == "session_left_booking_while_waiting":
+                holder.execute("UPDATE {schema}.m05_vb_call_sessions SET status ="
+                               " 'VERIFIED', active_op_id = NULL WHERE session_id = %s",
+                               (sid,))
             holder.commit()
             return w.assert_success(await _finish(task))
         finally:
@@ -1427,6 +1440,15 @@ def test_vb1_cp6_dr1_recover_claim_rechecks_after_locks(install: v.VB1Install, w
         assert value.get("claimed") is False and op not in json.dumps(value), value
         assert (row["state"], row["lease_owner"], _parse(row["lease_until"])) == (
             "INTENT", w.WORKER, NOW + timedelta(seconds=30)), row
+    elif variant == "session_left_booking_while_waiting":
+        assert value == {"claimed": False}, f"R claimed an op its session no longer books: {value}"
+        assert row == op_before, row
+        after = _session_full(install, sid)
+        assert (after["status"], after["active_op_id"]) == ("VERIFIED", None), after
+        assert {k: x for k, x in after.items() if k not in ("status", "active_op_id")} == {
+            k: x for k, x in session_before.items() if k not in ("status", "active_op_id")}
+        assert _obs(install, op) == []
+        return
     else:
         assert value.get("claimed") is True, value
         assert (value.get("op_id"), value.get("session_id"), value.get("state")) == (

@@ -796,6 +796,45 @@ def test_vb1_cp6_race_p1_lr_order_paused_lr_vs_funres(install: v.VB1Install, wor
     _p_end_state(install, sim, clock, sid, op, ref, lr_at, before)
 
 
+#: CP6 test addition c4 P1b probe: the session row of LR's command, FOR UPDATE NOWAIT
+SESSION_NOWAIT_PROBE: Final = ("SELECT 1 FROM {schema}.m05_vb_call_sessions WHERE session_id = %s"
+                               " FOR UPDATE NOWAIT")
+OP_FOR_UPDATE: Final = "SELECT 1 FROM {schema}.m05_vb_operations WHERE op_id = %s FOR UPDATE"
+
+
+def test_vb1_cp6_race_p1b_lr_holds_session_while_waiting_on_op(install: v.VB1Install,
+                                                               world: w.World) -> None:
+    """CP6 P1b, LR ORDER discriminator (CP6 test addition c4, disclosed). P1 pauses LR AFTER both
+    of its locks, so an LR that locks op before session holds the same set at the pause and P1
+    cannot separate the orders (mutation discovery 2026-12-11: LR-op-first survived P1). P1b
+    observes LR BETWEEN its two locks, like P5 for LP-finish: OPH (owner) holds the world's
+    'book' op row FOR UPDATE; LR (real body, w1, fresh BOOKED ref) must wait on it:
+    pg_blocking_pids(LR) == {OPH}. PROBE (owner): `SELECT 1 FROM <schema>.m05_vb_call_sessions
+    WHERE session_id = :sid FOR UPDATE NOWAIT` must FAIL with 55P03 (deciding: LR already holds
+    the session FOR KEY SHARE while it waits on the op; the op-first mutant holds nothing on the
+    session and the probe succeeds); PROBE rolls back. OPH commits (no change) -> LR returns
+    {"terminal": false}; LR commits; exactly one PENDING BOOKED observation (ref)."""
+    me = world.clinics[A]
+    sid, op = me.sessions["book"], me.ops["book"]
+    ref = _fresh_ref("P1b")
+    with _Rig(install) as rig:
+        oph = rig.part("OPH", runtime=False)
+        lr, probe = rig.part("LR"), rig.part("PROBE", runtime=False)
+        assert oph.call_sql(OP_FOR_UPDATE, (op,)) == ("ok", [(1,)])
+        lr.start_gw(GW_LR, _lr(sid, op, ref, NOW + timedelta(seconds=5)))
+        rig.barrier(lr, [oph], "LR -> OPH (operation)")
+        nowait = probe.call_sql(SESSION_NOWAIT_PROBE, (sid,))
+        probe.rollback()
+        assert nowait[0] == "error" and nowait[1] == "55P03", (
+            f"LR must hold the session while waiting on the operation: PROBE got {nowait}")
+        oph.commit()
+        lr_v = _value(lr.result(), "LR")
+        lr.commit()
+    assert lr_v == {"terminal": False}, lr_v
+    got = [(o["kind"], o["appointment_ref"], o["status"]) for o in _obs(install, op)]
+    assert got == [("BOOKED", ref, "PENDING")], got
+
+
 def test_vb1_cp6_race_p2_funres_first_lr_terminal(install: v.VB1Install, world: w.World,
                                                   sim: Any, clock: v.FakeClock) -> None:
     """CP6 P2, finalizer first (COMPLETION CONTROL; v1r2 3 P2; base 5.3). FIN (real F-unres
