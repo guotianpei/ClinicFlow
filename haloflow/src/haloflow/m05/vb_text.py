@@ -22,7 +22,6 @@ from zoneinfo import ZoneInfo
 
 from haloflow.m05.vb_contract import Appointment
 
-SKELETON: Final = "VB1 skeleton"
 DRAFT_LABEL: Final = "SYNTHETIC DRAFT"
 
 #: v1r6 A2 fixed draft texts for the retryable F-fail (iv) responses (Codex ALIGN, section 6

@@ -18,7 +18,9 @@ answers END_RECORDED. CP5 (design claude_vb1-cp5-design-v1r1 + v1r2, Codex ALIGN
 e975d2cd) implements the read-back with the R10 predicate `r10_match`, F-ok, request-path
 attribution of an UNKNOWN result (FOUND -> B2 BOOKED(ref) -> read-back; ABSENT / UNDETERMINED
 -> F-unres), F-unres, and the finalize retry; LOOKUP is read without the session lock (L1).
-Everything else stays the skeleton until its checkpoint.
+CP6 implements recovery (R), late receive (LR), the late sweep and SW abandon. CP7a (design
+claude_vb1-cp7a-design-v1r2, Codex ALIGN) adds the outcome metric (R12) and the closed-value
+event log (R13: `VbEvent`, `VbLog`); logging is additive and never changes a booking outcome.
 
 Depends only on `vb_contract` (R16, T31): no `haloflow.synthetic` or vendor import.
 """
@@ -28,9 +30,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 import time as _monotonic_time
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -64,6 +68,8 @@ __all__ = [
     "SlotClass", "UnreachableLateInput", "canonical_bytes", "canonical_digest",
     "classify_attribution", "late_rule", "normalise_book", "R10Match", "r10_match",
     "Auth", "GatewayPort", "Reply", "VoiceBookingService", "RecoveryWorker", "Sweepers",
+    "KNOWN_SQLSTATES", "OutcomeMetric", "TERMINAL_OUTCOMES", "VbEvent", "VbLog",
+    "error_class_of", "outcome_metric", "sqlstate_of",
 ]
 
 SKELETON: Final = "VB1 skeleton"
@@ -248,8 +254,191 @@ class OutcomeMetric:
     open: int
 
 
+#: the non-terminal session statuses (counted as `open`, never as an outcome)
+_OPEN_STATUSES: Final = ("OPEN", "VERIFIED", "BOOKING")
+
+
 def outcome_metric(statuses: Iterable[str]) -> OutcomeMetric:
-    raise NotImplementedError(SKELETON)
+    """R12 / T29: every terminal outcome in TERMINAL_OUTCOMES order (zero if none) and the
+    non-terminal count. Fails closed: a non-str element or an unknown status raises ValueError
+    (never counted as open, never dropped). The type is checked before any comparison."""
+    terminal = dict.fromkeys(TERMINAL_OUTCOMES, 0)
+    open_count = 0
+    for status in statuses:
+        if type(status) is not str:
+            raise ValueError("outcome_metric: a session status is not a str")
+        if status in terminal:
+            terminal[status] += 1
+        elif status in _OPEN_STATUSES:
+            open_count += 1
+        else:
+            raise ValueError("outcome_metric: unknown session status")
+    return OutcomeMetric(terminal, open_count)
+
+
+# --- the event log (R13; CP7a design v1r2 section 2) --------------------------------------------
+#: One emitter, closed values only. Every event has a fixed schema (the call-site fields in render
+#: order and, per field, its value type); a value is checked by its EXACT type first and is never
+#: formatted, hashed or compared before that check; an invalid value is replaced by a fixed token
+#: (`OTHER` in sqlstate slots, `INVALID` elsewhere). The record is one pre-rendered string with no
+#: args, no extra, no exc_info and no stack_info: no exception, request, response or patient value
+#: can reach a handler through it.
+
+_LOG: Final = logging.getLogger(__name__)
+_LOG_LEVEL: Final = logging.INFO
+_INVALID: Final = "INVALID"
+_OTHER: Final = "OTHER"
+_INT_MAX: Final = 1_000_000
+_CLINIC_MAX: Final = 64
+
+
+class VbEvent(Enum):
+    """The VB1 log events (design 2.3); the value is the rendered event name."""
+
+    INGRESS_REJECTED = "ingress_rejected"      # E1 (router, haloflow.synthetic.vb_wiring)
+    REQUEST_REFUSED = "request_refused"        # E2
+    OP_FINALIZED = "op_finalized"              # E3
+    OP_FAILED_RECORDED = "op_failed_recorded"  # E4
+    OP_NOT_COMMITTED = "op_not_committed"      # E5
+    READBACK = "readback"                      # E6
+    ATTRIBUTION = "attribution"                # E7
+    LATE_RECEIVED = "late_received"            # E8
+    RECOVERY = "recovery"                      # E9 (claimed)
+    RECOVERY_NONE = "recovery_none"            # E9 (nothing claimed)
+    LATE_FINISH = "late_finish"                # E10
+    SWEEP_PASS = "sweep_pass"                  # E11
+    LATE_PENDING_AGED = "late_pending_aged"    # E12
+
+
+#: design 2.2: the SQLSTATEs a log may carry (AUTH_REFUSALS, the item fault, the stale lease)
+KNOWN_SQLSTATES: Final = frozenset(
+    {state for state, _message in AUTH_REFUSALS} | {"P0001", "P0003"})
+_ERROR_CLASSES: Final = frozenset({"GATEWAY", "TIMEOUT", "CONNECTION", "OTHER"})
+_REPLY_KINDS: Final = frozenset(
+    {kind for _status, kind in AUTH_REFUSALS.values()} | {"TEMPORARILY_UNAVAILABLE"})
+_PATHS: Final = frozenset({"REQUEST", "RECOVERY"})
+#: slot types other than a closed code set
+_SQLSTATE: Final = "sqlstate"
+_UUID: Final = "uuid"
+_COUNT: Final = "count"
+_Slot = frozenset[str] | str
+#: event -> (renders the bound clinic first, ((call-site field, slot type), ...) in render order)
+_SCHEMAS: Final[dict[VbEvent, tuple[bool, tuple[tuple[str, _Slot], ...]]]] = {
+    VbEvent.INGRESS_REJECTED: (False, (
+        ("reason", frozenset({"ROUTE_UNKNOWN", "BODY_TOO_LARGE", "BAD_REQUEST",
+                              "SERVICE_ERROR"})),)),
+    VbEvent.REQUEST_REFUSED: (False, (
+        ("reply", _REPLY_KINDS), ("sqlstate", _SQLSTATE), ("error_class", _ERROR_CLASSES))),
+    VbEvent.OP_FINALIZED: (False, (
+        ("op_id", _UUID), ("gateway", frozenset({"FINALIZE_OK", "FINALIZE_UNRESOLVED"})),
+        ("path", _PATHS))),
+    VbEvent.OP_FAILED_RECORDED: (False, (("op_id", _UUID),)),
+    VbEvent.OP_NOT_COMMITTED: (False, (
+        ("op_id", _UUID),
+        ("reason", frozenset({"LEASE_STALE", "LEASE_FAILED", "B2_STALE", "B2_EXHAUSTED",
+                              "FINALIZE_STALE", "FINALIZE_EXHAUSTED"})),
+        ("path", _PATHS))),
+    VbEvent.READBACK: (False, (
+        ("op_id", _UUID),
+        ("result", frozenset({"MATCH", "MISMATCH", "UNBOUND", "NOT_APPOINTMENT"})))),
+    VbEvent.ATTRIBUTION: (False, (
+        ("op_id", _UUID), ("decision", frozenset({"FOUND", "ABSENT", "UNDETERMINED"})))),
+    VbEvent.LATE_RECEIVED: (False, (
+        ("op_id", _UUID), ("result", frozenset({"TERMINAL", "NON_TERMINAL", "LR_FAILED"})))),
+    VbEvent.RECOVERY: (True, (
+        ("op_id", _UUID), ("result", frozenset({"COMMITTED", "STOPPED"})))),
+    VbEvent.RECOVERY_NONE: (True, (
+        ("result", frozenset({"NONE_ELIGIBLE", "CLAIM_FAILED"})),)),
+    VbEvent.LATE_FINISH: (False, (
+        ("obs_id", _UUID),
+        ("evidence", frozenset({"MATCHED_ACTIVE", "MISMATCH", "INACTIVE", "NOT_FOUND",
+                                "UNKNOWN", "NOT_RUN"})),
+        ("result", frozenset({"PROCESSED", "LEASE_STALE", "FINISH_STALE", "ITEM_FAULT",
+                              "ERROR_END"})))),
+    VbEvent.SWEEP_PASS: (True, (
+        ("sweep", frozenset({"ABANDON", "HANDOFF", "LATE"})), ("count", _COUNT),
+        ("ended", frozenset({"DRAINED", "ERROR", "BOUND"})))),
+    VbEvent.LATE_PENDING_AGED: (True, (("count", _COUNT),)),
+}
+
+
+def _canonical_uuid(value: str) -> bool:
+    """`value` (already known to be exactly a str) is a canonical lowercase dashed UUID."""
+    if len(value) != 36:
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _slot_value(slot: _Slot, value: object) -> str:
+    """The rendered value of one slot, or its fixed fallback. The exact type is checked FIRST
+    (a str subclass, bytes, a container or any other object is never hashed, compared or
+    formatted); only an exact str / int reaches a membership, parse or range test."""
+    if isinstance(slot, frozenset):
+        return value if type(value) is str and value in slot else _INVALID
+    if slot == _SQLSTATE:
+        return value if type(value) is str and value in KNOWN_SQLSTATES else _OTHER
+    if slot == _UUID:
+        return value if type(value) is str and _canonical_uuid(value) else _INVALID
+    if type(value) is int and 0 <= value <= _INT_MAX:
+        return str(value)
+    return _INVALID
+
+
+class VbLog:
+    """The VB1 event emitter (design 2.1). The clinic is BOUND at construction (the worker's own
+    configured clinic; None for the request path and the router) and is never a call-site
+    field. `emit` raises TypeError only for a programming error (not a VbEvent, an unknown or a
+    missing field); it never raises on a field value."""
+
+    def __init__(self, logger: logging.Logger, *, clinic_id: str | None) -> None:
+        self._logger = logger
+        self._clinic: str = (clinic_id if type(clinic_id) is str
+                             and 1 <= len(clinic_id) <= _CLINIC_MAX else _INVALID)
+
+    def emit(self, event: VbEvent, **fields: object) -> None:
+        if type(event) is not VbEvent:
+            raise TypeError("VbLog.emit: the event is not a VbEvent")
+        has_clinic, schema = _SCHEMAS[event]
+        names = {name for name, _slot in schema}
+        if set(fields) != names:
+            raise TypeError(f"VbLog.emit: the fields of {event.name} do not match its schema")
+        parts = [f" {name}={_slot_value(slot, fields[name])}" for name, slot in schema]
+        if has_clinic:
+            parts.insert(0, f" clinic={self._clinic}")
+        self._logger.log(_LOG_LEVEL, "vb " + event.value + "".join(parts))
+
+
+def error_class_of(e: BaseException) -> str:
+    """The error class DERIVED by isinstance only (design 2.2, R3.1); the exception's text and
+    type name are never read: GATEWAY (a str `sqlstate` attribute), TIMEOUT, CONNECTION
+    (ConnectionError / OSError), else OTHER."""
+    try:
+        state = getattr(e, "sqlstate", None)
+    except Exception:  # noqa: BLE001 - a hostile attribute is no sqlstate
+        state = None
+    if isinstance(state, str):
+        return "GATEWAY"
+    if isinstance(e, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(e, OSError):  # ConnectionError is an OSError
+        return "CONNECTION"
+    return "OTHER"
+
+
+def sqlstate_of(e: BaseException) -> str:
+    """The exception's `sqlstate` only if it is exactly a str in KNOWN_SQLSTATES, else OTHER."""
+    try:
+        state = getattr(e, "sqlstate", None)
+    except Exception:  # noqa: BLE001 - a hostile attribute is no sqlstate
+        return _OTHER
+    return state if type(state) is str and state in KNOWN_SQLSTATES else _OTHER
+
+
+#: the request path's emitter (unbound: the request path logs no clinic id)
+_REQUEST_LOG: Final = VbLog(_LOG, clinic_id=None)
 
 
 # --- orchestrator (v1r5 sections 5.2 to 5.5; v1r6 A1/A2) --------------------------------------
@@ -479,9 +668,11 @@ def _refusal(error: Exception) -> Reply:
     """Map a gateway error to a reply by its EXACT (SQLSTATE, message) pair (Codex CP2 pin):
     the five request-path refusals; anything else (connection loss with an unknown commit
     outcome, item fault, malformed, unexpected) is TEMPORARILY_UNAVAILABLE with no promise and
-    no detail."""
+    no detail. Logs E2 with the mapped reply kind and the derived codes only (CP7a 2.3)."""
     pair = (str(getattr(error, "sqlstate", "")), str(getattr(error, "message", "")))
     status, kind = AUTH_REFUSALS.get(pair, _UNAVAILABLE)
+    _REQUEST_LOG.emit(VbEvent.REQUEST_REFUSED, reply=kind, sqlstate=sqlstate_of(error),
+                      error_class=error_class_of(error))
     if kind == _UNAVAILABLE[1]:
         return _reply(status, kind, text=vb_text.temporarily_unavailable_text())
     return _reply(status, kind)
@@ -693,13 +884,19 @@ class _Resolver:
     `_StaleLease` / `_Stop` / `_StaleB2` / `_B2Exhausted`; each caller decides what they mean
     (the request path: D1 replay read, LR; R: count 0). Request-only behaviour (LR, D1) is not
     here. Both subclasses hold gateways, adapter, worker_id, clock and pause as attributes read at
-    call time."""
+    call time. CP7a: every non-commit exit logs E5, a RETURNED finalizer E3, the read-back E6 and
+    the attribution E7, with the subclass's `_path` (REQUEST / RECOVERY)."""
 
     gateways: GatewayPort
     adapter: SchedulingAdapter
     worker_id: str
     clock: Clock
     pause: Pause | None
+    _log: VbLog
+    _path: str
+
+    def _not_committed(self, op_id: str, reason: str) -> None:
+        self._log.emit(VbEvent.OP_NOT_COMMITTED, op_id=op_id, reason=reason, path=self._path)
 
     def _now(self) -> str:
         return _iso(self.clock())
@@ -722,8 +919,10 @@ class _Resolver:
                                    "appointment_ref": normalised.appointment_ref}})
             except Exception as error:  # noqa: BLE001 - rolled back, or an uncertain commit
                 if _is_stale(error):
+                    self._not_committed(op_id, "B2_STALE")
                     raise _StaleB2(normalised) from None
                 if attempt == B2_ATTEMPTS:
+                    self._not_committed(op_id, "B2_EXHAUSTED")
                     raise _B2Exhausted(normalised) from None
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -735,22 +934,29 @@ class _Resolver:
                                              "op_id": op_id, "worker_id": self.worker_id})
         except Exception as error:  # noqa: BLE001 - L failed: no further adapter call
             if _is_stale(error):
+                self._not_committed(op_id, "LEASE_STALE")
                 raise _StaleLease from None
+            self._not_committed(op_id, "LEASE_FAILED")
             raise _Stop(_unavailable()) from None
 
     async def _read_back(self, clinic_id: str, binding: ClinicBinding, op_id: str, ref: str,
                          canon: tuple[str, ...]) -> _Done:
         """WRITTEN(ref) -> ONE read (L, get_appointment), R10 in Python, then F-ok with the five
         read-back values or F-unres write_unconfirmed_readback. The read result is kept in
-        memory: a finalize retry never reads again (design 5)."""
+        memory: a finalize retry never reads again (design 5). CP7a E6 logs the ONE R10 result
+        (NOT_APPOINTMENT, with no R10 call, when the read returned no Appointment)."""
         await self._lease(clinic_id, op_id)
         try:
             record = await self.adapter.get_appointment(binding, ref)
         except Exception:  # noqa: BLE001 - transport: unknown, never a confirmation
             record = Unknown("transport")
+        match: R10Match | None = None
+        if isinstance(record, Appointment):
+            match = r10_match(record, binding=binding, canonical=canon, appointment_ref=ref)
+        self._log.emit(VbEvent.READBACK, op_id=op_id,
+                       result="NOT_APPOINTMENT" if match is None else match.value)
         readback: dict[str, str] | None = None
-        if isinstance(record, Appointment) and r10_match(
-                record, binding=binding, canonical=canon, appointment_ref=ref) is R10Match.MATCH:
+        if isinstance(record, Appointment) and match is R10Match.MATCH:
             dept = binding.department(record.department_id)
             assert dept is not None  # R10 MATCH requires the department to be bound
             readback = {"appointment_ref": record.appointment_ref,
@@ -799,7 +1005,8 @@ class _Resolver:
                        canon: tuple[str, ...], decision: Attribution,
                        candidate: Appointment | None) -> _Done:
         """FOUND -> B2 BOOKED(ref) -> read-back; ABSENT -> F-unres none_found; UNDETERMINED ->
-        F-unres ambiguous."""
+        F-unres ambiguous. CP7a E7 logs the classifier's decision."""
+        self._log.emit(VbEvent.ATTRIBUTION, op_id=op_id, decision=decision.value)
         if decision is Attribution.FOUND and candidate is not None:
             ref = candidate.appointment_ref
             out = await self._b2(clinic_id, op_id, Normalised(NormalisedKind.BOOKED, ref))
@@ -818,7 +1025,8 @@ class _Resolver:
         `before_finalize_retry`, the same in-memory result, no adapter call. Stale (P0003) ->
         PENDING_CONFIRMATION (an earlier uncertain commit lands here too, never a success);
         exhausted -> 503 with nothing stored (a later R resolves it). Only a returned committed
-        state is `committed`."""
+        state is `committed`. CP7a: E3 only once the call RETURNED (committed); a stale or
+        exhausted finalizer logs E5."""
         out: dict[str, Any] | None = None
         for attempt in range(1, FINALIZE_ATTEMPTS + 1):
             if attempt > 1:
@@ -830,16 +1038,22 @@ class _Resolver:
                 break
             except Exception as error:  # noqa: BLE001 - rolled back, or an uncertain commit
                 if _is_stale(error):
+                    self._not_committed(op_id, "FINALIZE_STALE")
                     return _Done(_pending_confirmation(), False)
                 if attempt == FINALIZE_ATTEMPTS:
+                    self._not_committed(op_id, "FINALIZE_EXHAUSTED")
                     return _Done(_unavailable(), False)
         assert out is not None
+        self._log.emit(VbEvent.OP_FINALIZED, op_id=op_id, path=self._path,
+                       gateway="FINALIZE_OK" if gateway == _GW_FOK else "FINALIZE_UNRESOLVED")
         await self._pause("after_finalize")
         return _Done(_stored(str(out["response_json"])), True)
 
 
 class VoiceBookingService(_Resolver):
     """The request orchestrator: several gateway calls per request, adapter calls between."""
+
+    _path = "REQUEST"
 
     def __init__(self, gateways: GatewayPort, adapter: SchedulingAdapter, *, worker_id: str,
                  clock: Clock, pause: Pause | None = None) -> None:
@@ -848,6 +1062,7 @@ class VoiceBookingService(_Resolver):
         self.worker_id = worker_id
         self.clock = clock
         self.pause = pause
+        self._log = VbLog(_LOG, clinic_id=None)  # the request path logs no clinic id
 
     # --- helpers ------------------------------------------------------------------------------
 
@@ -1148,6 +1363,7 @@ class VoiceBookingService(_Resolver):
             out = await self._b2(clinic_id, op_id, normalised)
             outcome = out.get("outcome")
             if outcome == "FAILED":
+                self._log.emit(VbEvent.OP_FAILED_RECORDED, op_id=op_id)  # F-fail committed
                 return _stored(str(out["response_json"]))
             canon = _r10_canonical(scope, fields)
             if outcome == "WRITTEN" and normalised.appointment_ref is not None:
@@ -1175,16 +1391,20 @@ class VoiceBookingService(_Resolver):
                             normalised: Normalised) -> Reply:
         """LR as the origin worker (spec 5.4): the result this worker holds becomes a durable
         late observation. Terminal -> the stored bytes; NON_TERMINAL or an LR failure ->
-        PENDING_CONFIRMATION (no promise; a later R or sweep resolves it)."""
+        PENDING_CONFIRMATION (no promise; a later R or sweep resolves it). CP7a E8 logs which
+        (LR returns no observation id, so none is logged)."""
         try:
             out = await self.gateways.call(_GW_LR, {
                 "clinic_id": str(scope["clinic_id"]), "session_id": str(scope["session_id"]),
                 "op_id": op_id, "worker_id": self.worker_id, "kind": normalised.kind.value,
                 "appointment_ref": normalised.appointment_ref, "now": self._now()})
         except Exception:  # noqa: BLE001 - the L-limit: no promise either way
+            self._log.emit(VbEvent.LATE_RECEIVED, op_id=op_id, result="LR_FAILED")
             return _pending_confirmation()
         if out.get("terminal") is True and isinstance(out.get("response_json"), str):
+            self._log.emit(VbEvent.LATE_RECEIVED, op_id=op_id, result="TERMINAL")
             return _stored(str(out["response_json"]))
+        self._log.emit(VbEvent.LATE_RECEIVED, op_id=op_id, result="NON_TERMINAL")
         return _pending_confirmation()
 
     async def decline(self, auth: Auth, session_id: str) -> Reply:
@@ -1231,6 +1451,8 @@ class RecoveryWorker(_Resolver):
     and is not the origin worker) and never issues a replay read: a stale lease, a stale B2 or
     exhausted retries stop it with 0, and a later R resumes."""
 
+    _path = "RECOVERY"
+
     def __init__(self, gateways: GatewayPort, adapter: SchedulingAdapter, *, worker_id: str,
                  clinic_id: str, clock: Clock, pause: Pause | None = None) -> None:
         self.gateways = gateways
@@ -1239,17 +1461,22 @@ class RecoveryWorker(_Resolver):
         self.clinic_id = clinic_id  # worker-path gateways are clinic-scoped (vb_commands)
         self.clock = clock
         self.pause = pause
+        #: CP7a: bound to the configured worker clinic, never to a claim's clinic (design 2.1)
+        self._log = VbLog(_LOG, clinic_id=clinic_id)
 
     async def recover_once(self) -> int:
         """One claim (null target). 1 only when a finalizer returned its committed terminal
-        state; 0 when nothing was eligible or the resolution stopped."""
+        state; 0 when nothing was eligible or the resolution stopped. CP7a E9: CLAIM_FAILED /
+        NONE_ELIGIBLE without an op, else COMMITTED (`done.committed`) or STOPPED."""
         try:
             claim = await self.gateways.call(_GW_R, {
                 "clinic_id": self.clinic_id, "now": self._now(), "op_id": None,
                 "worker_id": self.worker_id})
         except Exception:  # noqa: BLE001 - nothing claimed (or uncertain): a later R retries
+            self._log.emit(VbEvent.RECOVERY_NONE, result="CLAIM_FAILED")
             return 0
         if claim.get("claimed") is not True:
+            self._log.emit(VbEvent.RECOVERY_NONE, result="NONE_ELIGIBLE")
             return 0
         clinic_id, op_id = str(claim["clinic_id"]), str(claim["op_id"])
         binding = _binding(claim)
@@ -1264,7 +1491,10 @@ class RecoveryWorker(_Resolver):
                 await self._pause("recovery_after_attribution")
                 done = await self._resolve(clinic_id, binding, op_id, canon, decision, candidate)
         except (_StaleLease, _Stop, _StaleB2, _B2Exhausted):
+            self._log.emit(VbEvent.RECOVERY, op_id=op_id, result="STOPPED")
             return 0
+        self._log.emit(VbEvent.RECOVERY, op_id=op_id,
+                       result="COMMITTED" if done.committed else "STOPPED")
         return 1 if done.committed else 0
 
 
@@ -1299,26 +1529,37 @@ class Sweepers:
         self.clock = clock
         self.pause = pause
         self._aged_pending = 0  # the gauge: aged_pending of the last LP-claim call
+        #: CP7a: bound to the configured worker clinic, never to a claim's clinic (design 2.1)
+        self._log = VbLog(_LOG, clinic_id=clinic_id)
 
     async def _pause(self, name: str) -> None:
         if self.pause is not None:
             await self.pause(name)
+
+    def _pass_end(self, sweep: str, count: int, ended: str) -> None:
+        """E11 at the end of every pass: the returned count and how the pass ended (DRAINED:
+        nothing more; ERROR: an error ended it; BOUND: `_SWEEP_MAX` calls made)."""
+        self._log.emit(VbEvent.SWEEP_PASS, sweep=sweep, count=count, ended=ended)
 
     async def sweep_abandon(self) -> int:
         """SW abandon with a null target (this clinic only, SKIP LOCKED in the gateway) until
         nothing is eligible, at most `_SWEEP_MAX` calls. Returns the number of sessions whose
         ABANDONED committed. A gateway error ends the pass; the candidate stays eligible."""
         done = 0
+        ended = "BOUND"
         for _ in range(_SWEEP_MAX):
             try:
                 out = await self.gateways.call(_GW_SWEEP_ABANDON, {
                     "clinic_id": self.clinic_id, "now": _iso(self.clock()), "session_id": None,
                     "worker_id": self.worker_id, "attempt": 1})
             except Exception:  # noqa: BLE001 - rolled back; retried by a later pass
+                ended = "ERROR"
                 break
             if out.get("abandoned") is not True:
+                ended = "DRAINED"
                 break
             done += 1
+        self._pass_end("ABANDON", done, ended)
         return done
 
     async def sweep_handoff(self) -> int:
@@ -1327,17 +1568,21 @@ class Sweepers:
         candidates whose H2 COMMITTED. A failing candidate ends the pass (its marker stays for
         a later sweep), so a repeatedly failing candidate never loops."""
         done: set[str] = set()
+        ended = "BOUND"
         for _ in range(_SWEEP_MAX):
             try:
                 out = await self.gateways.call(_GW_SWEEP_HANDOFF, {
                     "clinic_id": self.clinic_id, "now": _iso(self.clock()), "session_id": None,
                     "worker_id": self.worker_id, "attempt": 1})
             except Exception:  # noqa: BLE001 - rolled back; retried by a later pass
+                ended = "ERROR"
                 break
             sid = out.get("session_id")
             if not out.get("processed") or sid is None or sid in done:
+                ended = "DRAINED"
                 break
             done.add(str(sid))
+        self._pass_end("HANDOFF", len(done), ended)
         return len(done)
 
     async def sweep_late(self) -> int:
@@ -1348,19 +1593,23 @@ class Sweepers:
         continues: it stays PENDING with the attempts its claim set and becomes eligible after
         lease + backoff. A claim error, or any other lease-check / finish error, ends the pass.
         There is no seen-id policy (v1r2 4). Returns the number of observations whose PROCESSED
-        committed."""
+        committed. CP7a: E10 per claimed observation (its evidence stays NOT_RUN until
+        computed), E11 at the end of the pass, E12 once per pass while the gauge is > 0."""
         done = 0
+        ended = "BOUND"
         for _ in range(_SWEEP_MAX):
             try:
                 claim = await self.gateways.call(_GW_LATE_CLAIM, {
                     "clinic_id": self.clinic_id, "now": _iso(self.clock()), "obs_id": None,
                     "worker_id": self.worker_id})
             except Exception:  # noqa: BLE001 - rolled back; a later pass retries
+                ended = "ERROR"  # nothing claimed: no observation id, no E10
                 break
             aged = claim.get("aged_pending")
             if isinstance(aged, int) and not isinstance(aged, bool):
                 self._aged_pending = aged
             if claim.get("claimed") is not True:
+                ended = "DRAINED"
                 break
             obs_id = str(claim["obs_id"])
             await self._pause("late_between_claim_and_finish")
@@ -1372,7 +1621,10 @@ class Sweepers:
                         "obs_id": obs_id, "worker_id": self.worker_id})
                 except Exception as error:  # noqa: BLE001
                     if _is_stale(error):
+                        self._late_finish(obs_id, evidence, "LEASE_STALE")
                         continue  # another worker owns it now: no read, next claim
+                    self._late_finish(obs_id, evidence, "ERROR_END")
+                    ended = "ERROR"
                     break
                 evidence = await self._evidence(claim)
             await self._pause("late_before_finish")
@@ -1381,11 +1633,24 @@ class Sweepers:
                     "clinic_id": self.clinic_id, "now": _iso(self.clock()), "obs_id": obs_id,
                     "worker_id": self.worker_id, "attempt": 1, "evidence": evidence})
             except Exception as error:  # noqa: BLE001
-                if _is_stale(error) or _is_item_fault(error):
+                if _is_stale(error):
+                    self._late_finish(obs_id, evidence, "FINISH_STALE")
                     continue  # rolled back; eligible again after lease + backoff
+                if _is_item_fault(error):
+                    self._late_finish(obs_id, evidence, "ITEM_FAULT")
+                    continue  # rolled back; eligible again after lease + backoff
+                self._late_finish(obs_id, evidence, "ERROR_END")
+                ended = "ERROR"
                 break
+            self._late_finish(obs_id, evidence, "PROCESSED")
             done += 1
+        self._pass_end("LATE", done, ended)
+        if self._aged_pending > 0:
+            self._log.emit(VbEvent.LATE_PENDING_AGED, count=self._aged_pending)
         return done
+
+    def _late_finish(self, obs_id: str, evidence: str, result: str) -> None:
+        self._log.emit(VbEvent.LATE_FINISH, obs_id=obs_id, evidence=evidence, result=result)
 
     async def _evidence(self, claim: dict[str, Any]) -> str:
         binding = _binding({"clinic_id": self.clinic_id, "binding": claim["binding"]})

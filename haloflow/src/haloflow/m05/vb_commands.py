@@ -10,8 +10,14 @@ Identity:
   clinic from the line (R1) and never trusts a body clinic.
 - WORKER-path gateways carry `clinic_id` and `worker_id` (internal workers run per clinic).
 - Every command carries `now` (ISO-8601 UTC, the service clock; leases derive from it).
-- Gateways that insert items also carry `attempt` (1-based; in-place retries pass 2, 3). The
-  stateless item-fault seam compares it with `m05_vb_test_hooks` (Codex CP0 F3).
+- Gateways that insert items also carry `attempt` (1-based). B2 and the finalizers (F-ok,
+  F-unres) retry in place with attempts 1, 2, 3 on BOTH the request path and recovery (R shares
+  the `_Resolver` B2/finalizer code). LP-finish is called once per observation claim with
+  attempt 1; a retry is a later LP-claim, and the observation's `attempts` counter (set by the
+  claim) carries the history and drives the backoff. H2 is called once with attempt 1 from the
+  request path and once per candidate from SW handoff; SW abandon calls with attempt 1 per
+  candidate. The stateless item-fault seam compares `attempt` with `m05_vb_test_hooks` (Codex
+  CP0 F3).
 
 Scope refusal (one specified error for every out-of-scope or unknown id; foreign and unknown
 are indistinguishable): SQLSTATE `P0002`, message `VB_NOT_FOUND`. A refused call changes no row.

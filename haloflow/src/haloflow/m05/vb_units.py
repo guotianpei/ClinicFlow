@@ -1,4 +1,4 @@
-"""Voice booking V1 (VB1): per-tenant units t220..t238. SYNTHETIC ONLY. CP0 SKELETON.
+"""Voice booking V1 (VB1): per-tenant units t220..t238. SYNTHETIC ONLY.
 
 Governing: consolidated package v1r5 (sections 5, 8, 9) plus the v1r6 delta; Codex ALIGN for
 CP0 (relay 20261206T044448Z); structure corrections C1..C4
@@ -20,9 +20,9 @@ CP0 (relay 20261206T044448Z); structure corrections C1..C4
   The runtime role holds no table privilege; the owner holds exact DML; the trigger function
   is closed to PUBLIC.
 - t221..t238: one typed SECURITY DEFINER gateway per unit (C1), EXECUTE to the runtime only.
-  At CP0 every body raised `P0001 'VB1 skeleton'`. CP2 implements session_open, verify_record,
-  handoff_request (H1), handoff_process (H2), session_end (E) and sweep_handoff (SW handoff);
-  the other twelve bodies remain the skeleton until their checkpoints.
+  At CP0 every body raised `P0001 'VB1 skeleton'`; CP2 to CP6 implemented all eighteen
+  (`_BODIES`). The skeleton body remains only as the fallback of a gateway without a body
+  (none at CP6).
 """
 
 from __future__ import annotations
@@ -1800,7 +1800,7 @@ _SWEEP_ABANDON_BODY: Final = "".join((_WORKER_DECLARE, "BEGIN",
 END;
 """))
 
-_CP2_BODIES: Final = {
+_BODIES: Final = {
     "m05_vb_offer_mint": _OFFER_MINT_BODY,
     "m05_vb_book_intent": _BOOK_INTENT_BODY,
     "m05_vb_session_open": _SESSION_OPEN_BODY,
@@ -1821,7 +1821,7 @@ _CP2_BODIES: Final = {
     "m05_vb_sweep_abandon": _SWEEP_ABANDON_BODY,
 }
 
-GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _CP2_BODIES.get(name, _SKELETON_BODY))
+GATEWAYS: Final = tuple((f"t{221 + i}_{name}", name, _BODIES.get(name, _SKELETON_BODY))
                         for i, (name, _tx) in enumerate(GATEWAY_NAMES))
 assert not re.search(r"__[A-Z_]+__", T220_SQL)
 

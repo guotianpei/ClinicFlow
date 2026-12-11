@@ -11,26 +11,33 @@ Contract (frozen at CP0):
 CP2: the body is validated locally first (cap 413, strict JSON object with exactly the route's
 keys and types 400 BAD_REQUEST); then the route's ONE service method runs, which authenticates
 in the gateway (401/403/404 by exact code/message pair). The raw token, the request body and
-the reply body are never logged; no database detail is ever put in a reply. Availability and a
-new booking stay later checkpoints (their authentication gate is live): a valid request there
-answers 501 `{"error": "VB1 skeleton"}`.
+the reply body are never logged; no database detail is ever put in a reply. CP7a (design
+claude_vb1-cp7a-design-v1r2 2.3): every local rejection and every service exception logs one
+closed-code E1 `INGRESS_REJECTED` record (reason ROUTE_UNKNOWN, BODY_TOO_LARGE, BAD_REQUEST or
+SERVICE_ERROR; no body is parsed for diagnostics, no exception detail is logged); ANY service
+exception (NotImplementedError included) answers 503 `{"kind":"TEMPORARILY_UNAVAILABLE"}`
+(fail closed; the CP0 501 skeleton handler is gone).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import Any, Final
 
 from fastapi import APIRouter, Request
 from starlette.responses import JSONResponse, Response
+
+from haloflow.m05.vb_booking import VbEvent, VbLog
 
 PREFIX: Final = "/synthetic/v1/voice/tool"
 ROUTES: Final = ("session", "lookup", "verify", "availability", "book", "decline", "handoff",
                  "end")
 CALLED_LINE_HEADER: Final = "x-haloflow-called-line"
 BODY_CAP: Final = 16 * 1024
-SKELETON: Final = "VB1 skeleton"
+#: E1 emitter (logger `haloflow.synthetic.vb_wiring`, unbound: the router logs no clinic id)
+_LOG: Final = VbLog(logging.getLogger(__name__), clinic_id=None)
 
 _BOOK_FIELDS: Final = ("visit_type_id", "provider_id", "department_id", "location_id",
                        "slot_ref", "start_utc", "end_utc")
@@ -54,6 +61,11 @@ class _BadRequest(Exception):
 
 def _bad(status: int = 400) -> Response:
     return JSONResponse({"kind": "BAD_REQUEST"}, status_code=status)
+
+
+def _rejected(reason: str) -> None:
+    """E1: one closed reason code; nothing about the request or an exception is logged."""
+    _LOG.emit(VbEvent.INGRESS_REJECTED, reason=reason)
 
 
 def _no_constants(name: str) -> Any:
@@ -150,22 +162,25 @@ def create_vb_ingress_router(service: Any) -> APIRouter:
 
     async def handle(route: str, request: Request) -> Response:
         if route not in ROUTES:
+            _rejected("ROUTE_UNKNOWN")
             return JSONResponse({"kind": "NOT_FOUND"}, status_code=404)
         declared = request.headers.get("content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > BODY_CAP):
+            _rejected("BODY_TOO_LARGE")
             return _bad(413)
         raw = await _read_capped(request)
         if raw is None:
+            _rejected("BODY_TOO_LARGE")
             return _bad(413)
         try:
             data = _parse(route, raw)
         except _BadRequest:
+            _rejected("BAD_REQUEST")
             return _bad(400)
         try:
             reply = await _dispatch(service, route, _auth(request), data)
-        except NotImplementedError:
-            return JSONResponse({"error": SKELETON}, status_code=501)
-        except Exception:  # noqa: BLE001 - no detail leaves the process
+        except Exception:  # noqa: BLE001 - fail closed: no detail leaves the process or the log
+            _rejected("SERVICE_ERROR")
             return JSONResponse({"kind": "TEMPORARILY_UNAVAILABLE"}, status_code=503)
         return Response(content=reply.body, status_code=reply.status,
                         media_type="application/json")
