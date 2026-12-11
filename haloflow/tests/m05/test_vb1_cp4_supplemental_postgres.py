@@ -106,6 +106,18 @@ def _gw_names(service: Any) -> list[str]:
     return list(service.gateways.calls)
 
 
+def _assert_one_lr_after_b2(names: list[str]) -> None:
+    """CP6 test correction c3 (disclosed): at CP4 these two rows pinned 'no LR' because late
+    receive was CP6 scope. The aligned CP6 contract (design v1r1 'Kept'; freeze rows stale-B2 x12
+    and exhausted x4) sends exactly one LR after the last B2 attempt for a stale B2 and for an
+    exhausted definitive (REJECTED here) result; the reply, op row, session and items assertions
+    of both rows are unchanged."""
+    assert names.count("m05_vb_late_receive") == 1, names
+    assert "m05_vb_book_record" in names, names
+    last_b2 = len(names) - 1 - names[::-1].index("m05_vb_book_record")
+    assert names.index("m05_vb_late_receive") > last_b2, names
+
+
 async def _iv_session(service: Any, s: Any, cop: str = "op-1") -> tuple[str, dict[str, Any], Any]:
     """A VERIFIED session holding one terminal (iv) operation `cop` (REJECTED, retryable)."""
     sid = await verified(service)
@@ -876,7 +888,7 @@ def test_vb1_cp4_b2_retries_exhausted_is_503_nothing_committed_one_book(
     v.assert_items(install, sid, set())
     assert sim.calls["book"] == 1
     assert p.seen.count("before_b2_retry") == 2, p.seen
-    assert "m05_vb_late_receive" not in _gw_names(s1)
+    _assert_one_lr_after_b2(_gw_names(s1))
 
 
 def test_vb1_cp4_b2_stale_is_pending_confirmation_no_resend(install: v.VB1Install, sim: Any,
@@ -901,7 +913,7 @@ def test_vb1_cp4_b2_stale_is_pending_confirmation_no_resend(install: v.VB1Instal
     (op,) = v.ops_of(install, sid)
     assert (op["state"], op["response_json"]) == ("INTENT", None)
     assert sim.calls["book"] == 1
-    assert "m05_vb_late_receive" not in _gw_names(s1)
+    _assert_one_lr_after_b2(_gw_names(s1))
     assert "before_b2_retry" not in p.seen, "a P0003 refusal was retried"
 
 
