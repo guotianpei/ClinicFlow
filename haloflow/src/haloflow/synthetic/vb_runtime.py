@@ -306,7 +306,6 @@ class TaintedAdapter:
     def __init__(self, voice: VbRuntime, sim: Any) -> None:
         self._voice = voice
         self._sim = sim
-        sim.guard_check = self._guard_check
 
     def capabilities(self) -> Any:
         return self._sim.capabilities()
@@ -340,24 +339,24 @@ class TaintedAdapter:
 
     async def book(self, b: ClinicBinding, slot_ref: str, patient_ref: str,
                    visit: VisitBinding, op_ref: str) -> BookRaw:
+        """After the own B1 commit (the service calls book only then): a fresh taint read, then
+        the kv fence, then the simulator's book. A refusal never reaches the simulator (no
+        scheduler call, no write). The checks run per book, outside the simulator's slot guard,
+        so concurrent books of one lifespan each pass their own read and fence; the simulator's
+        slot guard still decides occupancy between them."""
         await book_pause("after_b1")
-        raw: BookRaw = await self._sim.book(b, slot_ref, patient_ref, visit, op_ref)
-        return raw
-
-    async def _guard_check(self, b: ClinicBinding, slot: Slot, patient_ref: str
-                           ) -> BookRaw | None:
-        """Inside the slot guard, after the own B1 commit: fresh taint read, then the kv fence;
-        the simulator's insert follows with no await in between."""
         ts = await self._voice.taint_read()
         if ts is None:
             return BookRaw(BookRawKind.GENERIC)
-        if _key(slot) in ts.slots or slot.slot_ref in ts.refs:
+        slot = self._slot(b, slot_ref)
+        if slot_ref in ts.refs or (slot is not None and _key(slot) in ts.slots):
             return BookRaw(BookRawKind.OCCUPIED)
         await book_pause("after_taint")
         if not await self._voice.fence():
             return BookRaw(BookRawKind.GENERIC)
         await book_pause("after_fence")
-        return None
+        raw: BookRaw = await self._sim.book(b, slot_ref, patient_ref, visit, op_ref)
+        return raw
 
     def _foreign_ref(self, ref: str) -> bool:
         m = _GENERIC_REF.match(ref)

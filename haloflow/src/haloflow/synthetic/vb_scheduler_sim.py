@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 from collections import Counter
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final, Literal
@@ -42,7 +41,6 @@ from haloflow.m05.vb_contract import (
 )
 
 Profile = Literal["athena-sim", "generic-sim"]
-GuardCheck = Callable[[ClinicBinding, Slot, str], Awaitable[BookRaw | None]]
 
 #: Labels carried into evidence (R21).
 HYPOTHETICAL: Final = frozenset({"athena-sim.can_read_correlation",
@@ -139,15 +137,11 @@ class VbSchedulerSim:
     """One simulator instance per test; `profile` fixes the declared capabilities."""
 
     def __init__(self, profile: Profile, clinics: dict[str, SimClinic], *,
-                 ref_tag: str | None = None,
-                 guard_check: GuardCheck | None = None) -> None:
-        # VB1 CP7b (design v1r4 4.1/4.2; defaults keep every existing behaviour):
-        # `ref_tag` puts the lifespan id into generic refs (APPT-<clinic>-<L>-<n>);
-        # `guard_check` runs INSIDE the slot guard, after the occupancy check and before the
-        # write (the voice runtime's per-book taint re-read and kv fence); a BookRaw it returns
-        # is the answer and nothing is written; None lets the write proceed with no await.
+                 ref_tag: str | None = None) -> None:
+        # VB1 CP7b (design v1r4 4.1/4.2; the default keeps every existing behaviour):
+        # `ref_tag` puts the lifespan id into generic refs (APPT-<clinic>-<L>-<n>). The taint
+        # and fence checks live in the voice runtime's adapter wrapper, before `book`.
         self.ref_tag = ref_tag
-        self.guard_check = guard_check
         self.profile: Profile = profile
         self._caps = PROFILES[profile]
         self.clinics = clinics
@@ -274,12 +268,6 @@ class VbSchedulerSim:
                 return BookRaw(BookRawKind.OCCUPIED)
             if self.contention is not None:
                 await self.contention.point("boundary", op_ref)
-            if self.guard_check is not None:
-                refused = await self.guard_check(b, slot, patient_ref)
-                if refused is not None:
-                    return refused
-                if self._slot_index(clinic).get(slot_ref) is not None:   # pragma: no cover
-                    return BookRaw(BookRawKind.OCCUPIED)                  # guard held: no change
             corr = op_ref if self._caps.can_send_correlation else None
             appt = self._insert(clinic, slot, patient_ref, corr, "active")
         if self._fire("ack_lost_after_commit"):
