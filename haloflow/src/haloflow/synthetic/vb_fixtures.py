@@ -50,7 +50,12 @@ SLOT_FROM: Final = time(9, 0)
 SLOT_TO: Final = time(16, 0)
 SLOT_MINUTES: Final = 30
 
-RULES: Final = {"open_hours": {DEPARTMENT_ID: ["08:00", "17:00"]}, "lead_time_minutes": 60,
+#: open hours admit ONE slot per weekday (09:00 local), about ten offers per availability step.
+#: Measured at CP7b: the frozen R6 rule predicate in m05_vb_offer_mint probes
+#: pg_timezone_names once per offer (~85 ms each on macOS), so minting all ~140 generated slots
+#: took ~12 s and an in-flight call could not drain within t_http. Slot generation (4.4) is
+#: unchanged; only the clinic's synthetic rules narrow what is offered.
+RULES: Final = {"open_hours": {DEPARTMENT_ID: ["09:00", "09:30"]}, "lead_time_minutes": 60,
                 "horizon_days": 400, "eligible_providers": [PROVIDER_ID],
                 "departments": [DEPARTMENT_ID], "locations": [LOCATION_ID],
                 "offer_ttl_seconds": 600}

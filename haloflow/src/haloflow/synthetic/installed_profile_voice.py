@@ -13,7 +13,7 @@ point, i.e. the ready view without the row contents of the runtime-mutable table
 # ruff: noqa: E501
 from typing import Final
 
-PROFILE_ID: Final = "ac9e88add641565981f695d5b0226ef959a46136b9a94bd3b67886a4aecd9af1"
+PROFILE_ID: Final = "2c3a13b458fe5c557cb2fcd87681f301ad4ccb9ed610f8b0b3831a611e8a995e"
 POINTS: Final[tuple[str, ...]] = (
     "06f8b8beba0e18a13547e6c1be028ea3e8996c684612ebe7230c56f8894215c9",
     "27e5aa93027ea6324a5015c1f61c2e9daaa49bfc6b1cc31a4cc6781959fd6be2",
@@ -466,12 +466,12 @@ POINTS: Final[tuple[str, ...]] = (
     "18dbac1728e8d0504bdec295da120025575afd96d59f65f43f61dddd68416b83",
     "48a931ac79080476e2dfd7b61bdbd609adf4ba22cdd1b776a995c0e60cd78426",
     "47592fa86290ef4a544dd5b194549be3d6829a68053c4ed01fd7ac64a3cbefd7",
-    "caf20a83522010baab3613ec79896d6ed96455ba5fc5d9f094b667282629289a",
-    "d7a75fd1ef200b490bc335b5a6512ae3376c3f362186f9ae79115f81862ad944",
-    "e21bdba77992b04e7efb6da3d89fe94214f879402ee2061cc571939c0e9a174d",
-    "67568213cff8801e556dc60922f4960baf5fb9fa4ab423e7763f0f086114a81e",
-    "373fae36581d8dcc257b350bd8cf8119137f2cafea027452f64b4c5253233e61",
-    "373fae36581d8dcc257b350bd8cf8119137f2cafea027452f64b4c5253233e61",
+    "3ca2a1c56c7ed63b9551e4e070b332fa3a71f992693ae918218084029027a0ca",
+    "3ebf0e62430205660bda7c1771f957f53251668f3975b86a336b18b8c0216875",
+    "d6690d859baec16b1be64e22d70664ba383e05704bebf24a59f13bd007438acd",
+    "1430ea2327130475ee934a9611a35af90af5875333436a5094471806c42c1594",
+    "011f0b96f6f1bfe3520f4604844838b26fa0aa6cff97243d636400eade7a4d1d",
+    "011f0b96f6f1bfe3520f4604844838b26fa0aa6cff97243d636400eade7a4d1d",
 )
 LABELS: Final[tuple[str, ...]] = (
     "reserve.after_commit",
@@ -999,4 +999,4 @@ COMPLETION: Final[dict[str, int]] = {
     "staff.t3b": 455,
     "ready": 456,
 }
-SEALED_READY_DIGEST: Final = "f591c9f37b58b27f56d383ccd9c5d2cdd655ec8c783a1c05b312d534d3af2008"
+SEALED_READY_DIGEST: Final = "f2cb2b3b6626502fca7dcb12c7effc22e7135d1d99032816498457b9029f9174"
