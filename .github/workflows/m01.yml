@@ -1,30 +1,70 @@
 name: M01 tenant isolation
 
 on:
+  # CS (change-scoped CI, plan v2 section 2; CS CP0 v1r2): no paths filter, so every PR event
+  # reaches the resolve job; suppression happens only through the docs-only row inside it.
   pull_request:
-    paths:
-      - "haloflow/**"
-      - ".github/workflows/m01.yml"
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   push:
     branches:
       - main
       - feature/m01-tenant-context
+  # FULL run for an exact PR head (row 2). The resolve job refuses a head that is not the PR's
+  # current head, a non-mergeable PR or a stale merge commit.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        required: true
+        type: string
+      head:
+        description: "The PR's current head SHA (40 hex)"
+        required: true
+        type: string
 
-# Only FIRST-attempt pull_request runs of the same PR share a group and cancel an older
-# head's run; every re-run attempt, every push (main, feature) and any other event gets a
-# unique run-id + attempt group with cancel-in-progress false, so it is never cancelled and
-# never cancels the latest candidate. Gate, trace, reachability and mutation semantics are
-# unchanged. Design: claude_ci-concurrency-proposal-v1r1-2026-11-10.md (Codex ALIGN
-# 20261110T235734Z).
-concurrency:
-  group: >-
-    m01-${{ github.workflow }}-${{
-    (github.event_name == 'pull_request' && github.run_attempt == '1')
-    && format('pr-{0}', github.event.pull_request.number)
-    || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+# Concurrency is job-level (CS C1): each execution job's group carries the PR, the resolved mode,
+# the job and its matrix slots, so a SCOPED run never cancels a FULL one and sibling matrix jobs
+# never cancel each other. First-attempt PR events cancel the older run's same job; pushes,
+# dispatches and re-run attempts get unique non-cancelling groups. resolve and the aggregate
+# have no group.
 
 jobs:
+  # CS resolve (CS CP0 v1r2 section 3): proves the tested revision (phase A, fatal) and then
+  # selects FULL / SCOPED / NONE / STALE (phase B, failures fall back to FULL). No tests.
+  resolve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tested_sha: ${{ steps.resolve.outputs.tested_sha }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      tested_parents: ${{ steps.resolve.outputs.tested_parents }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      row: ${{ steps.resolve.outputs.row }}
+      reason: ${{ steps.resolve.outputs.reason }}
+      paths: ${{ steps.resolve.outputs.paths }}
+      event: ${{ steps.resolve.outputs.event }}
+      resolved_at: ${{ steps.resolve.outputs.resolved_at }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: resolve
+        working-directory: haloflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUTS_PR: ${{ inputs.pr }}
+          INPUTS_HEAD: ${{ inputs.head }}
+        run: >-
+          python3 -I ci/ci_resolve.py
+          --event-path "$GITHUB_EVENT_PATH"
+          --event-name "$GITHUB_EVENT_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          --github-sha "${{ github.sha }}"
+          --inputs-pr "$INPUTS_PR"
+          --inputs-head "$INPUTS_HEAD"
+          --output "$GITHUB_OUTPUT"
+
   # Split 2026-11-14 (claude_ci-job-split-v1-2026-11-14.md): the single job reached the
   # GitHub-hosted 6h job limit (run 43507449720, cancelled in b2_mutants). The same steps,
   # unchanged and in their original order, now run in three parallel jobs with the
@@ -36,6 +76,11 @@ jobs:
   # group, at the same commit with the same verified install and PostgreSQL 17; every
   # runner, specimen, baseline, post-run and marker is unchanged. The self-test stays here.
   verify-m01:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'FULL' }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.run_attempt == '1') && format('m01-{0}-pr-{1}-{2}-verify-m01-{3}-{4}', github.workflow, github.event.pull_request.number, needs.resolve.outputs.mode, '-', '-') || format('m01-{0}-run-{1}-{2}-verify-m01-{3}-{4}', github.workflow, github.run_id, github.run_attempt, '-', '-') }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -62,9 +107,28 @@ jobs:
       # L-1W harness may create its token-named synthetic LOGIN roles here
       # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
       HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      # CS identity (CS CP0 v1r2 section 4): the resolved immutable revision, for checkout,
+      # identity staging, the installer's source label and RF evidence.
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      TESTED_PARENTS: ${{ needs.resolve.outputs.tested_parents }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      # CS identity, first step after checkout: HEAD must be the resolved tested commit and its
+      # parents (read from the commit object, shallow-safe) the resolved parents. Staged
+      # outside verify-evidence so the installer's empty-directory freshness check holds.
+      - name: Record tested identity
+        run: >-
+          python3 -I ci/ci_identity.py stage --kind full
+          --tested "$TESTED_SHA" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --expect-parents "$TESTED_PARENTS"
+          --job verify-m01 --rows - --part -
+          --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          --out "$RUNNER_TEMP/cs-identity/identity.json"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -84,7 +148,7 @@ jobs:
           --locks locks
           --evidence "$RUNNER_TEMP/verify-evidence"
           --envdir "$RUNNER_TEMP/verify-env"
-          --source-revision "$GITHUB_SHA"
+          --source-revision "$TESTED_SHA"
       - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
       # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
       # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
@@ -106,20 +170,21 @@ jobs:
       # commands from these markers and fails closed if one is missing,
       # duplicated or does not start with the expected tool (CP2-2a I-9, 2A-C10).
       # gate-reachability: lint
-      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
       # gate-reachability: type
-      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf tests/cs
       # The FULL set. No -m "not postgres" here: the service above exists for these.
       # gate-reachability: test
-      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf -q -rA
+      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs -q -rA
         id: pytest
         # The JUnit report, the session record (ci/ci_pytest_session.py: pytest's
         # own final exit status and collected count) and the node record
         # (ci/ci_pytest_nodes.py, RF: exact collected node ids and per-phase
         # signatures) are requested through this step's environment only, so the gated
         # one-line command above (resolved by gate-reachability) is unchanged by them and
-        # the later reachability specimen runs cannot overwrite any file. ci/ holds only
-        # the two plugins and the manifest.
+        # the later reachability specimen runs cannot overwrite any file. ci/ holds the
+        # two plugins, the manifest and the CS modules (ci_select_mode, ci_resolve,
+        # ci_identity, scope-map.json): no pytest hooks, unique names, nothing shadowed.
         env:
           PYTHONPATH: ${{ github.workspace }}/haloflow/ci
           CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
@@ -135,7 +200,7 @@ jobs:
       - if: ${{ !cancelled() }}
         env:
           PYTEST_OUTCOME: ${{ steps.pytest.outcome }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         run: >-
           python3 -I scripts/ci_test_report.py
           --junit "$RUNNER_TEMP/verify-evidence/pytest/junit.xml"
@@ -143,7 +208,7 @@ jobs:
           --manifest ci/expected-red.json
           --out "$RUNNER_TEMP/verify-evidence/pytest/classification.json"
           --pytest-outcome "$PYTEST_OUTCOME"
-          --source-sha "$GITHUB_SHA"
+          --source-sha "$TESTED_SHA"
           --head-sha "$HEAD_SHA"
           --nodes "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
           --require-nodes
@@ -166,6 +231,12 @@ jobs:
           --venv "$VENV"
           --workflow ../.github/workflows/m01.yml
           --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-selftest"
+      # CS identity record of this job/matrix entry/attempt (FULL namespace).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-full-identity-verify-m01---${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cs-identity/identity.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -182,6 +253,11 @@ jobs:
   # runs each and passed the 6h limit (run 47611158934). Each is split into --part a
   # (baseline + m02 specimen) and --part b (m01 specimen + post-run), two runs per job.
   verify-m01-reach:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'FULL' }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.run_attempt == '1') && format('m01-{0}-pr-{1}-{2}-verify-m01-reach-{3}-{4}', github.workflow, github.event.pull_request.number, needs.resolve.outputs.mode, matrix.rows, matrix.part) || format('m01-{0}-run-{1}-{2}-verify-m01-reach-{3}-{4}', github.workflow, github.run_id, github.run_attempt, matrix.rows, matrix.part) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
     strategy:
       fail-fast: false
       matrix:
@@ -218,9 +294,28 @@ jobs:
       # L-1W harness may create its token-named synthetic LOGIN roles here
       # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
       HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      # CS identity (CS CP0 v1r2 section 4): the resolved immutable revision, for checkout,
+      # identity staging, the installer's source label and RF evidence.
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      TESTED_PARENTS: ${{ needs.resolve.outputs.tested_parents }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      # CS identity, first step after checkout: HEAD must be the resolved tested commit and its
+      # parents (read from the commit object, shallow-safe) the resolved parents. Staged
+      # outside verify-evidence so the installer's empty-directory freshness check holds.
+      - name: Record tested identity
+        run: >-
+          python3 -I ci/ci_identity.py stage --kind full
+          --tested "$TESTED_SHA" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --expect-parents "$TESTED_PARENTS"
+          --job verify-m01-reach --rows "${{ matrix.rows }}" --part "${{ matrix.part }}"
+          --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          --out "$RUNNER_TEMP/cs-identity/identity.json"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -240,7 +335,7 @@ jobs:
           --locks locks
           --evidence "$RUNNER_TEMP/verify-evidence"
           --envdir "$RUNNER_TEMP/verify-env"
-          --source-revision "$GITHUB_SHA"
+          --source-revision "$TESTED_SHA"
       - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
       # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
       # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
@@ -264,6 +359,12 @@ jobs:
           --venv "$VENV"
           --workflow ../.github/workflows/m01.yml
           --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}-${{ matrix.part }}"
+      # CS identity record of this job/matrix entry/attempt (FULL namespace).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-full-identity-verify-m01-reach-${{ matrix.rows }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cs-identity/identity.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -271,6 +372,11 @@ jobs:
           path: ${{ runner.temp }}/verify-evidence
 
   verify-m01-mutation:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'FULL' }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.run_attempt == '1') && format('m01-{0}-pr-{1}-{2}-verify-m01-mutation-{3}-{4}', github.workflow, github.event.pull_request.number, needs.resolve.outputs.mode, '-', '-') || format('m01-{0}-run-{1}-{2}-verify-m01-mutation-{3}-{4}', github.workflow, github.run_id, github.run_attempt, '-', '-') }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -297,9 +403,28 @@ jobs:
       # L-1W harness may create its token-named synthetic LOGIN roles here
       # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
       HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      # CS identity (CS CP0 v1r2 section 4): the resolved immutable revision, for checkout,
+      # identity staging, the installer's source label and RF evidence.
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      TESTED_PARENTS: ${{ needs.resolve.outputs.tested_parents }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      # CS identity, first step after checkout: HEAD must be the resolved tested commit and its
+      # parents (read from the commit object, shallow-safe) the resolved parents. Staged
+      # outside verify-evidence so the installer's empty-directory freshness check holds.
+      - name: Record tested identity
+        run: >-
+          python3 -I ci/ci_identity.py stage --kind full
+          --tested "$TESTED_SHA" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --expect-parents "$TESTED_PARENTS"
+          --job verify-m01-mutation --rows - --part -
+          --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          --out "$RUNNER_TEMP/cs-identity/identity.json"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -319,7 +444,7 @@ jobs:
           --locks locks
           --evidence "$RUNNER_TEMP/verify-evidence"
           --envdir "$RUNNER_TEMP/verify-env"
-          --source-revision "$GITHUB_SHA"
+          --source-revision "$TESTED_SHA"
       - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
       # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
       # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
@@ -561,6 +686,12 @@ jobs:
           $VENV/bin/python -I scripts/b1_mutants.py
           --pytest "$VENV/bin/pytest"
           --evidence "$RUNNER_TEMP/verify-evidence/b1-mutation"
+      # CS identity record of this job/matrix entry/attempt (FULL namespace).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-full-identity-verify-m01-mutation---${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cs-identity/identity.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -568,6 +699,11 @@ jobs:
           path: ${{ runner.temp }}/verify-evidence
 
   verify-m01-b2-mutation:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'FULL' }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.run_attempt == '1') && format('m01-{0}-pr-{1}-{2}-verify-m01-b2-mutation-{3}-{4}', github.workflow, github.event.pull_request.number, needs.resolve.outputs.mode, '-', '-') || format('m01-{0}-run-{1}-{2}-verify-m01-b2-mutation-{3}-{4}', github.workflow, github.run_id, github.run_attempt, '-', '-') }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -594,9 +730,28 @@ jobs:
       # L-1W harness may create its token-named synthetic LOGIN roles here
       # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
       HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      # CS identity (CS CP0 v1r2 section 4): the resolved immutable revision, for checkout,
+      # identity staging, the installer's source label and RF evidence.
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      TESTED_PARENTS: ${{ needs.resolve.outputs.tested_parents }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      # CS identity, first step after checkout: HEAD must be the resolved tested commit and its
+      # parents (read from the commit object, shallow-safe) the resolved parents. Staged
+      # outside verify-evidence so the installer's empty-directory freshness check holds.
+      - name: Record tested identity
+        run: >-
+          python3 -I ci/ci_identity.py stage --kind full
+          --tested "$TESTED_SHA" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --expect-parents "$TESTED_PARENTS"
+          --job verify-m01-b2-mutation --rows - --part -
+          --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          --out "$RUNNER_TEMP/cs-identity/identity.json"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -616,7 +771,7 @@ jobs:
           --locks locks
           --evidence "$RUNNER_TEMP/verify-evidence"
           --envdir "$RUNNER_TEMP/verify-env"
-          --source-revision "$GITHUB_SHA"
+          --source-revision "$TESTED_SHA"
       - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
       # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
       # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
@@ -652,23 +807,164 @@ jobs:
           $VENV/bin/python -I scripts/b3_mutants.py
           --pytest "$VENV/bin/pytest"
           --evidence "$RUNNER_TEMP/verify-evidence/b3-mutation"
+      # CS identity record of this job/matrix entry/attempt (FULL namespace).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-full-identity-verify-m01-b2-mutation---${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cs-identity/identity.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: verify-evidence-b2-mutation-${{ github.run_id }}
           path: ${{ runner.temp }}/verify-evidence
 
+
+  # CS advisory job (SCOPED, row 7): draft PRs whose changed paths are all mapped. Lint and type
+  # over the full CI scope, pytest over the selected paths, the RF node record as evidence. It
+  # is outside verify-m01-all and never produces a gate.
+  verify-m01-scoped:
+    name: verify-m01-scoped (advisory)
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'SCOPED' }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.run_attempt == '1') && format('m01-{0}-pr-{1}-{2}-verify-m01-scoped-{3}-{4}', github.workflow, github.event.pull_request.number, needs.resolve.outputs.mode, '-', '-') || format('m01-{0}-run-{1}-{2}-verify-m01-scoped-{3}-{4}', github.workflow, github.run_id, github.run_attempt, '-', '-') }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_m01
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_m01"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    defaults:
+      run:
+        working-directory: haloflow
+
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_m01
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      TESTED_PARENTS: ${{ needs.resolve.outputs.tested_parents }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      # CS identity, first step after checkout: HEAD must be the resolved tested commit and its
+      # parents (read from the commit object, shallow-safe) the resolved parents. Staged
+      # outside verify-evidence so the installer's empty-directory freshness check holds.
+      - name: Record tested identity
+        run: >-
+          python3 -I ci/ci_identity.py stage --kind advisory
+          --tested "$TESTED_SHA" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --expect-parents "$TESTED_PARENTS"
+          --job verify-m01-scoped --rows - --part -
+          --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          --out "$RUNNER_TEMP/cs-identity/identity.json"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/verify-evidence"
+          --envdir "$RUNNER_TEMP/verify-env"
+          --source-revision "$TESTED_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      - name: PostgreSQL 17 binaries for B2 per-case clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf tests/cs
+      - name: Scoped tests (advisory)
+        id: pytest
+        env:
+          SCOPED_PATHS: ${{ needs.resolve.outputs.paths }}
+          PYTHONPATH: ${{ github.workspace }}/haloflow/ci
+          CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
+          CI_PYTEST_NODES_FILE: ${{ runner.temp }}/verify-evidence/pytest/nodes.json
+          PYTEST_ADDOPTS: >-
+            -p ci_pytest_session
+            -p ci_pytest_nodes
+        run: |
+          mapfile -t paths < <(python3 -I -c 'import json, os; print("\n".join(json.loads(os.environ["SCOPED_PATHS"])))')
+          test "${#paths[@]}" -gt 0
+          "$VENV/bin/pytest" "${paths[@]}" -q -rA
+      - if: ${{ !cancelled() }}
+        run: >-
+          python3 -I scripts/ci_compare_nodes.py
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-advisory-identity-verify-m01-scoped-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cs-identity/identity.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-scoped-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-evidence
+
+  # CS aggregate (C2; CS CP0 v1r2 section 4): runs on every mode and succeeds only for a FULL
+  # run whose every execution job succeeded and whose nine identity records match resolve.
   verify-m01-all:
     if: ${{ always() }}
-    needs: [verify-m01, verify-m01-reach, verify-m01-mutation, verify-m01-b2-mutation]
+    needs: [resolve, verify-m01, verify-m01-reach, verify-m01-mutation, verify-m01-b2-mutation]
     runs-on: ubuntu-24.04
     steps:
-      - name: All verification jobs succeeded
+      - name: Resolved FULL run
         env:
-          R_GATES: ${{ needs.verify-m01.result }}
-          R_REACH: ${{ needs.verify-m01-reach.result }}
-          R_MUT: ${{ needs.verify-m01-mutation.result }}
-          R_B2: ${{ needs.verify-m01-b2-mutation.result }}
+          RESOLVE_RESULT: ${{ needs.resolve.result }}
+          RESOLVE_MODE: ${{ needs.resolve.outputs.mode }}
+          RESOLVE_TESTED: ${{ needs.resolve.outputs.tested_sha }}
         run: |
-          echo "verify-m01=$R_GATES verify-m01-reach=$R_REACH verify-m01-mutation=$R_MUT verify-m01-b2-mutation=$R_B2"
-          test "$R_GATES" = success && test "$R_REACH" = success && test "$R_MUT" = success && test "$R_B2" = success
+          echo "resolve=$RESOLVE_RESULT mode=$RESOLVE_MODE tested=$RESOLVE_TESTED"
+          if [ "$RESOLVE_RESULT" != "success" ]; then echo "resolve failed"; exit 1; fi
+          if [ "$RESOLVE_MODE" != "FULL" ]; then echo "not a FULL run ($RESOLVE_MODE)"; exit 1; fi
+          if ! printf '%s' "$RESOLVE_TESTED" | grep -Eq '^[0-9a-f]{40}$'; then echo "bad tested_sha"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      - name: Checkout is the tested revision
+        env:
+          RESOLVE_TESTED: ${{ needs.resolve.outputs.tested_sha }}
+        run: test "$(git rev-parse HEAD)" = "$RESOLVE_TESTED"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cs-full-identity-*-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/cs-full-ids
+          merge-multiple: false
+      - name: Identities and results bound to resolve
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: >-
+          python3 -I haloflow/ci/ci_identity.py check
+          --dir "$RUNNER_TEMP/cs-full-ids"
+          --needs "$NEEDS_JSON"
+          --run-id "$GITHUB_RUN_ID"
+          --attempt "$GITHUB_RUN_ATTEMPT"
