@@ -1,0 +1,869 @@
+"""VB1 CP7b PostgreSQL rows: voice lifecycle start and stop, partial start at every
+acquisition point, the four loops, the drain order, supervised administrative operations on a
+real server (lock waits, cancellation, late acquisition), quiescence, F1 adopted-kv poisoning,
+attestation parity and the voice budget. SYNTHETIC ONLY. RED BY DESIGN.
+
+Design: claude_vb1-cp7b-design-v1r4-2026-12-11.md (ALIGNED, Codex 81e5e05f). Every production
+name used here is listed in the CP7b test API contract (cp7b_test_api_contract.md, including
+"## Added by helper B"). Production modules are imported inside each row, so an absent module
+or profile fails that row in its own body. Each row installs its own voice profile on its own
+fresh cluster (`pg`). Races use real sessions and barriers (pg_blocking_pids, pg_locks
+waiters, test seams that await events); no sleep is used as synchronisation.
+
+Rows -> design sections -> mutants discriminated (design 8):
+- names_visible_then_gone (2.1 naming, 3.4 quiesce): <app>/v<L>, /lease, /kv, /taint while
+  running, /adm during an operation; none after the stop -> mutant "pool name not
+  lifespan-scoped", "kv closed before lease".
+- partial_start[point] (3.1, R2): a failure after each acquisition point reaches revoke,
+  close, quiesce and lease cleanup (not terminal), and a later start succeeds -> mutants
+  "empty-set guard removed", "revoke skipped on partial start", "kv closed outside the lease
+  step".
+- loops_and_worker_failed (3.2): four loop tasks, run_once, a dead loop -> VOICE_WORKER_FAILED.
+- http_drained_before_revoke (2.4, 3.1) -> mutant "revoke before the HTTP drain".
+- lock_wait_revoke_row_lock (R3 real lock wait): the revoke UPDATE blocked by a held row lock
+  ends within budget by lock_timeout/cancellation while the blocker holds; skipped/uncertain;
+  drained (NOT terminal) -> mutants "server-side options dropped", "timeout_at instead of the
+  supervisor".
+- lock_wait_kx_* / lock_wait_row_at_start (R3 real-server lock waits): K_X held exclusive and
+  the integration row FOR UPDATE held, at start and at stop.
+- acquisition_cancelled (R3): the caller cancelled during the kv acquisition -> closed, no
+  named backend, K_V free -> mutant "abandoned check removed from the transfer".
+- late_acquisition_closed (R3): a kv acquisition finishing after its deadline is closed and
+  a second session then obtains K_V -> same mutant.
+- tail_hold_terminal / tail_unset_control (R3 terminal unconfirmed cleanup) -> mutants
+  "pending not joined at quiesce", "kv closed on terminal".
+- f1_kv_poisoned_* (3.4 F1): delayed fence misses FENCE_S while an in-flight HTTP request
+  holds the drain -> RUNTIME_LEASE_LOST; K_V stays held until the lease step, free after;
+  the terminal variant keeps it held -> mutant "a poisoned kv closed when its use ends".
+- f1_kv_backend_terminated (2.1 involuntary loss): next fence false, a successor may acquire.
+- f1_queued_use_behind_poison (3.4): the queued fence fails closed without entering its body.
+- attest_parity (3.4): admin_op_connect refuses with admin_connect's code on the same
+  mismatch (a non-loopback server address).
+- budget_56s_voice_refused (3.3 budget).
+- driver_identity_capture (3.4): psycopg version, impl, libpq (CONTROL; recorded).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import sys
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import b2_support as s
+import b3a_support as b3
+import el4_support as e4
+import psycopg
+import pytest
+
+pytestmark = pytest.mark.postgres
+
+VOICE = "voice"
+APP = "cp7b-lc"
+CLINIC = "syn-voice-clinic"
+SLACK = 1.0
+LOOPS = ("recover", "abandon", "handoff", "late")
+# 3.1 acquisition points, in order; hooks.FAULT "b3.start.voice.<point>" fires right after
+# each (contract addition). Points at or after "rotate" have a committed credential row.
+POINTS = ("kv", "credential", "rotate", "taint", "taint_read", "adapter", "service",
+          "ingress", "recover", "abandon", "handoff", "late")
+
+
+# ---------------------------------------------------------------------------- fixtures
+
+@pytest.fixture(autouse=True)
+def _haloflow_loggers_enabled() -> Iterator[None]:
+    manager = logging.Logger.manager
+    names = [n for n, lg in list(manager.loggerDict.items())
+             if (n == "haloflow" or n.startswith("haloflow."))
+             and isinstance(lg, logging.Logger) and lg.disabled]
+    for n in names:
+        logging.getLogger(n).disabled = False
+    try:
+        yield
+    finally:
+        for n in names:
+            logging.getLogger(n).disabled = True
+
+
+@pytest.fixture(autouse=True)
+def _seams_reset() -> Iterator[None]:
+    yield
+    hooks = sys.modules.get("haloflow.synthetic.hooks")
+    if hooks is not None:
+        hooks.FAULT = None
+        hooks.AFAULT = None
+    adm = sys.modules.get("haloflow.synthetic.vb_admin")
+    if adm is not None:
+        adm.TAIL_HOLD = None
+        adm.BODY_HOLD = None
+    rt = sys.modules.get("haloflow.synthetic.vb_runtime")
+    if rt is not None:
+        rt.BOOK_PAUSE = None
+
+
+@pytest.fixture
+def pg(tmp_path: Path) -> Iterator[s.PgCluster]:
+    import shutil
+
+    with s.cluster(tmp_path) as c:
+        yield c
+    s.reap()
+    shutil.rmtree(tmp_path / "pg", ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------- helpers
+
+def _install(pg: s.PgCluster, tmp_path: Path) -> b3.Install:
+    return e4.install(pg, tmp_path, VOICE)
+
+
+def _q(inst: b3.Install, text: str, params: Any = None) -> list[tuple[Any, ...]]:
+    return e4.q(inst, text, params)
+
+
+def _creds(inst: b3.Install) -> dict[str, tuple[Any, ...]]:
+    rows = _q(inst, "SELECT credential_id::text, valid_from, valid_until"
+              " FROM {s}.m05_vb_integrations")
+    return {str(r[0]): r for r in rows}
+
+
+def _target_oid(inst: b3.Install) -> int:
+    ((oid,),) = inst.admin("SELECT oid FROM pg_database WHERE datname = %s", (s.TARGET_DB,),
+                           db="postgres")
+    return int(oid)
+
+
+def _kv_free(inst: b3.Install) -> bool:
+    k = s.mod("vb_runtime").K_V_CLASS
+    oid = _target_oid(inst)
+    with inst.c.connect("postgres") as a:
+        got = bool(a.execute("SELECT pg_try_advisory_lock(%s, %s)", (k, oid)).fetchone()[0])  # type: ignore[index]
+        if got:
+            a.execute("SELECT pg_advisory_unlock(%s, %s)", (k, oid))
+    return got
+
+
+def _names(inst: b3.Install, prefix: str) -> list[str]:
+    with inst.c.connect("postgres") as a:
+        return sorted(str(r[0]) for r in a.execute(
+            "SELECT application_name FROM pg_stat_activity"
+            " WHERE starts_with(application_name, %s)", (prefix,)).fetchall())
+
+
+def _lc(inst: b3.Install, app: str = APP, **kw: Any) -> Any:
+    return e4.lifecycle(inst, profile=VOICE, app_name=app, **kw)
+
+
+def _prefix(lc: Any) -> str:
+    return f"{lc.application_name}/v{lc.voice.lifespan}"
+
+
+async def _stop(lc: Any) -> Any:
+    if lc.state == "RUNNING":
+        lc.request_stop("TEST")
+    return await asyncio.wait_for(lc.wait_stopped(), 90)
+
+
+async def _until(pred: Callable[[], Any], timeout: float = 30) -> Any:
+    """Bounded polling of an INDEPENDENT server observation (barrier, as RowLockBarrier)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while True:
+        v = await asyncio.to_thread(pred)
+        if v:
+            return v
+        assert loop.time() < end, "barrier not reached"
+        await asyncio.sleep(0.02)
+
+
+def _body_hold(fn: Callable[[str], Awaitable[None]]) -> None:
+    s.mod("vb_admin").BODY_HOLD = fn
+
+
+def _tail_hold(fn: Callable[[str], Awaitable[None]]) -> None:
+    s.mod("vb_admin").TAIL_HOLD = fn
+
+
+async def _resist(release: asyncio.Event) -> None:
+    """Hold until `release`, absorbing cancellation (an unresponsive tail)."""
+    while not release.is_set():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(release.wait())
+
+
+class Holder:
+    """A test session holding a lock in an open transaction (target database). `blocked()`
+    lists (pid, application_name) of backends blocked by it, directly or transitively
+    (pg_blocking_pids, as vb1_support.RowLockBarrier)."""
+
+    def __init__(self, inst: b3.Install, statement: str, params: Any = None) -> None:
+        self.inst = inst
+        self.conn = psycopg.connect(inst.c.dsn())
+        self.pid = int(self.conn.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
+        self.conn.execute(statement.replace("{s}", inst.schema), params)
+
+    def blocked(self) -> list[tuple[int, str]]:
+        with self.inst.c.connect("postgres") as probe:
+            rows = probe.execute("SELECT pid, application_name, pg_blocking_pids(pid)"
+                                 " FROM pg_stat_activity"
+                                 " WHERE cardinality(pg_blocking_pids(pid)) > 0").fetchall()
+        reached, changed = {self.pid}, True
+        while changed:
+            changed = False
+            for pid, _app, blockers in rows:
+                if int(pid) not in reached and reached & {int(b) for b in blockers}:
+                    reached.add(int(pid))
+                    changed = True
+        return [(int(p), str(a)) for p, a, _b in rows if int(p) in reached - {self.pid}]
+
+    def holding(self) -> bool:
+        return not self.conn.closed and \
+            self.conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+
+    def release(self) -> None:
+        if not self.conn.closed:
+            self.conn.rollback()
+            self.conn.close()
+
+
+def _adm_blocked(h: Holder, suffix: str = "/adm") -> list[tuple[int, str]]:
+    return [x for x in h.blocked() if x[1].endswith(suffix)]
+
+
+def _server_log(inst: b3.Install) -> str:
+    return (inst.c.root / "log").read_text(errors="replace")
+
+
+# ---------------------------------------------------------------------------- start / stop
+
+def test_cp7b_lc_names_visible_then_gone(pg: s.PgCluster, tmp_path: Path) -> None:
+    """2.1 naming + 3.4: while running, <app>/v<L> (pool), /lease, /kv and /taint are present
+    (L = 12 hex, worker vb1sim-<L>); /adm is present during an operation (held at the revoke
+    body); after the stop no backend with the prefix remains and K_V is free."""
+    inst = _install(pg, tmp_path)
+    seen: dict[str, Any] = {}
+
+    async def at_revoke(name: str) -> None:
+        if name == "revoke":
+            seen["during_revoke"] = await asyncio.to_thread(_names, inst, seen["prefix"])
+
+    async def body() -> Any:
+        lc = _lc(inst)
+        await lc.start()
+        v = lc.voice
+        assert len(v.lifespan) == 12 and int(v.lifespan, 16) >= 0
+        assert v.worker_id == f"vb1sim-{v.lifespan}"
+        assert lc.application_name == APP
+        seen["prefix"] = p = _prefix(lc)
+        names = set(_names(inst, p))
+        assert {p, p + "/lease", p + "/kv", p + "/taint"} <= names, names
+        assert names <= {p, p + "/lease", p + "/kv", p + "/taint", p + "/adm"}, names
+        assert not _kv_free(inst)
+        _body_hold(at_revoke)
+        return await _stop(lc)
+
+    res = asyncio.run(body())
+    assert res.disposition == "drained", res
+    assert seen["prefix"] + "/adm" in seen["during_revoke"]
+    s.wait_for(lambda: _names(inst, seen["prefix"]) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_cp7b_lc_partial_start_each_point(pg: s.PgCluster, tmp_path: Path, point: str) -> None:
+    """3.1 + R2: a failure right after acquisition point `point` -> start fails
+    (LifecycleStartFailed, class name only), the STARTUP_FAILED drain revokes a committed row
+    (points from `rotate`), closes, quiesces and releases K_V and K_S; not terminal; then a
+    later start succeeds and stops cleanly."""
+    inst = _install(pg, tmp_path)
+    lcm = s.mod("lifecycle")
+    calls: list[tuple[Any, ...]] = []
+
+    def fault(p: str, _info: Any) -> None:
+        if p == f"b3.start.voice.{point}":
+            raise RuntimeError("cp7b partial start")
+
+    s.mod("hooks").FAULT = fault
+    lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+    with pytest.raises(lcm.LifecycleStartFailed) as ei:
+        asyncio.run(lc.start())
+    s.mod("hooks").FAULT = None
+    assert ei.value.cause == "RuntimeError"
+    assert lc.state == "FAILED" and calls == []
+    assert lc.voice is not None                            # registered before acquiring
+    prefix = _prefix(lc)
+    rows = _creds(inst)
+    if POINTS.index(point) >= POINTS.index("rotate"):
+        (row,) = rows.values()
+        assert row[0] == str(lc.voice.credential_id)
+        assert row[2] is not None, "the drain must revoke a committed credential"
+    else:
+        assert rows == {}
+    if POINTS.index(point) >= POINTS.index("recover"):
+        assert all(t.done() for t in lc.voice.tasks.values())
+    assert lc.voice.ops.pending == set()
+    s.wait_for(lambda: _names(inst, prefix) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
+
+    async def later() -> Any:
+        lc2 = _lc(inst, APP + "2")
+        await lc2.start()
+        return await _stop(lc2)
+
+    assert asyncio.run(later()).disposition == "drained"
+
+
+def test_cp7b_lc_loops_and_worker_failed(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.2: the four loop tasks exist and run; run_once drives each step; a loop task that
+    ends while stop is unset -> request_stop("VOICE_WORKER_FAILED"), drained."""
+    inst = _install(pg, tmp_path)
+
+    async def body() -> Any:
+        lc = _lc(inst)
+        await lc.start()
+        v = lc.voice
+        assert set(v.tasks) == set(LOOPS)
+        assert not any(t.done() for t in v.tasks.values())
+        assert not v.stop.is_set()
+        for name in LOOPS:
+            await asyncio.wait_for(v.run_once(name), 30)
+        assert lc.state == "RUNNING"
+        v.tasks["late"].cancel()
+        res = await asyncio.wait_for(lc.wait_stopped(), 90)
+        assert v.stop.is_set() and all(t.done() for t in v.tasks.values())
+        return res
+
+    res = asyncio.run(body())
+    assert res.reason == "VOICE_WORKER_FAILED" and res.disposition == "drained", res
+
+
+def test_cp7b_lc_http_drained_before_revoke(pg: s.PgCluster, tmp_path: Path) -> None:
+    """2.4 / 3.1: with one admitted request in flight, the revoke body is entered only after
+    that request left (order oracle) -> mutant "revoke before the HTTP drain"."""
+    inst = _install(pg, tmp_path)
+    order: list[str] = []
+    inflight_at_revoke: list[int] = []
+
+    async def body() -> Any:
+        lc = _lc(inst)
+        await lc.start()
+
+        async def at_revoke(name: str) -> None:
+            if name == "revoke":
+                order.append("revoke")
+                inflight_at_revoke.append(lc.http_in_flight)
+
+        def leave() -> None:
+            order.append("http_left")
+            lc.http_leave()
+
+        _body_hold(at_revoke)
+        assert lc.http_enter()
+
+        def fault(p: str, _info: Any) -> None:
+            if p == "b3.stop.http":
+                order.append("http_step")
+                asyncio.get_running_loop().call_later(0.5, leave)
+
+        s.mod("hooks").FAULT = fault
+        return await _stop(lc)
+
+    res = asyncio.run(body())
+    assert res.disposition == "drained", res
+    assert order == ["http_step", "http_left", "revoke"], order
+    assert inflight_at_revoke == [0]
+
+
+# ---------------------------------------------------------------------------- real lock waits
+
+def test_cp7b_lc_lock_wait_revoke_row_lock(pg: s.PgCluster, tmp_path: Path) -> None:
+    """R3 real lock wait (NOT terminal): a test session holds the own integration row FOR
+    UPDATE from just before the pool step; the revoke's UPDATE (/adm) is blocked (barrier:
+    pg_blocking_pids); it ends within ADMIN_OP_S by the server lock_timeout and cancellation
+    while the blocker STILL holds; revoke recorded skipped/uncertain; the drain completes."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    calls: list[tuple[Any, ...]] = []
+    holder: list[Holder] = []
+
+    async def body() -> tuple[Any, float, bool]:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        cid = str(lc.voice.credential_id)
+
+        def fault(p: str, _info: Any) -> None:
+            if p == "b3.stop.pool":
+                holder.append(Holder(inst, "SELECT 1 FROM {s}.m05_vb_integrations"
+                                     " WHERE credential_id = %s FOR UPDATE", (cid,)))
+
+        s.mod("hooks").FAULT = fault
+        lc.request_stop("TEST")
+        await _until(lambda: holder and _adm_blocked(holder[0]), 30)
+        t_block = time.monotonic()
+        await _until(lambda: [e for e in lc.voice.events if e in (
+            "VOICE_REVOKE_SKIPPED", "VOICE_REVOKE_UNCERTAIN")], adm.ADMIN_OP_S + 5)
+        elapsed = time.monotonic() - t_block
+        still = holder[0].holding() and not _adm_blocked(holder[0])
+        res = await asyncio.wait_for(lc.wait_stopped(), 90)
+        assert holder[0].holding()                      # the blocker held throughout
+        return res, elapsed, still
+
+    try:
+        res, elapsed, still = asyncio.run(body())
+    finally:
+        for h in holder:
+            h.release()
+    assert elapsed <= adm.ADMIN_OP_S + SLACK, elapsed
+    assert still
+    assert calls == [] and res.disposition != "terminal", (calls, res)
+    (row,) = _creds(inst).values()
+    assert row[2] is None                                # the revoke did not apply
+    log = _server_log(inst)
+    assert "lock timeout" in log or "canceling statement" in log
+
+
+def test_cp7b_lc_lock_wait_kx_at_stop(pg: s.PgCluster, tmp_path: Path) -> None:
+    """R3 real-server lock wait: K_X held exclusive by a test session from just before the
+    pool step; the revoke's guard (shared K_X, /adm) waits (barrier: pg_locks waiter blocked
+    by the holder); it ends within ADMIN_OP_S; skipped/uncertain; drained, not terminal."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    k_x = s.mod("guard").K_X
+    calls: list[tuple[Any, ...]] = []
+    holder: list[Holder] = []
+
+    async def body() -> tuple[Any, float]:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+
+        def fault(p: str, _info: Any) -> None:
+            if p == "b3.stop.pool":
+                holder.append(Holder(inst, "SELECT pg_advisory_xact_lock(%s)", (k_x,)))
+
+        s.mod("hooks").FAULT = fault
+        lc.request_stop("TEST")
+        await _until(lambda: holder and _adm_blocked(holder[0]), 30)
+        t_block = time.monotonic()
+        await _until(lambda: [e for e in lc.voice.events if e in (
+            "VOICE_REVOKE_SKIPPED", "VOICE_REVOKE_UNCERTAIN")], adm.ADMIN_OP_S + 5)
+        elapsed = time.monotonic() - t_block
+        assert holder[0].holding()
+        return await asyncio.wait_for(lc.wait_stopped(), 90), elapsed
+
+    try:
+        res, elapsed = asyncio.run(body())
+    finally:
+        for h in holder:
+            h.release()
+    assert elapsed <= adm.ADMIN_OP_S + SLACK, elapsed
+    assert calls == [] and res.disposition != "terminal", (calls, res)
+    (row,) = _creds(inst).values()
+    assert row[2] is None
+
+
+@pytest.mark.parametrize("lock", ["kx", "row"])
+def test_cp7b_lc_lock_wait_at_start(pg: s.PgCluster, tmp_path: Path, lock: str) -> None:
+    """R3 real-server lock waits at start: right after the kv acquisition a test session
+    holds K_X exclusive, or the line's existing integration row FOR UPDATE; the rotate (/adm)
+    blocks (barrier) and ends within ADMIN_OP_S; the start fails, not terminal; the rows are
+    unchanged; K_V is released by the drain."""
+    inst = _install(pg, tmp_path)
+    e4.first_start(inst, VOICE)                       # an existing (ended) row of the line
+    adm = s.mod("vb_admin")
+    k_x = s.mod("guard").K_X
+    before = _creds(inst)
+    calls: list[tuple[Any, ...]] = []
+    holder: list[Holder] = []
+
+    def fault(p: str, _info: Any) -> None:
+        if p == "b3.start.voice.kv" and not holder:
+            if lock == "kx":
+                holder.append(Holder(inst, "SELECT pg_advisory_xact_lock(%s)", (k_x,)))
+            else:
+                holder.append(Holder(inst, "SELECT 1 FROM {s}.m05_vb_integrations"
+                                     " FOR UPDATE"))
+
+    async def body() -> tuple[BaseException | None, float, Any]:
+        s.mod("hooks").FAULT = fault
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        task = asyncio.get_running_loop().create_task(lc.start())
+        await _until(lambda: holder and _adm_blocked(holder[0]), 30)
+        t_block = time.monotonic()
+        err: BaseException | None = None
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 60)
+        except Exception as e:  # noqa: BLE001 - the row asserts the failure below
+            err = e
+        return err, time.monotonic() - t_block, lc
+
+    try:
+        err, elapsed, lc = asyncio.run(body())
+    finally:
+        for h in holder:
+            h.release()
+    assert err is not None and lc.state == "FAILED"
+    # the rotate (<= ADMIN_OP_S) and the drain's no-op revoke (<= ADMIN_OP_S, it may wait on
+    # K_X too) plus the bounded close steps
+    assert elapsed <= 2 * adm.ADMIN_OP_S + lc.config.t_quiesce + SLACK, elapsed
+    assert calls == []
+    assert _creds(inst) == before
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst)
+
+
+# ---------------------------------------------------------------------------- acquisition
+
+def test_cp7b_lc_acquisition_cancelled(pg: s.PgCluster, tmp_path: Path) -> None:
+    """R3: the start caller is cancelled while the kv acquisition body is pending -> the
+    connection is closed, not transferred; no named backend remains; K_V is free; nothing
+    written."""
+    inst = _install(pg, tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(name: str) -> None:
+        if name == "kv":
+            entered.set()
+            await _resist(release)
+
+    async def body() -> Any:
+        _body_hold(hold)
+        lc = _lc(inst)
+        task = asyncio.get_running_loop().create_task(lc.start())
+        await asyncio.wait_for(entered.wait(), 60)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await lc.voice.ops.join(5) is True
+        assert lc.voice.kv is None
+        return lc
+
+    lc = asyncio.run(body())
+    assert lc.state == "FAILED"
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
+    assert _creds(inst) == {}
+
+
+def test_cp7b_lc_late_acquisition_closed(pg: s.PgCluster, tmp_path: Path) -> None:
+    """R3: the kv acquisition body is held past ADMIN_OP_S (absorbing the cancel) and released
+    when the STARTUP_FAILED drain reaches quiesce: the late acquisition completes its try-lock
+    and is closed by the transfer rule (never adopted); the drain completes (not terminal);
+    a second session then obtains K_V."""
+    inst = _install(pg, tmp_path)
+    release = asyncio.Event()
+    calls: list[tuple[Any, ...]] = []
+
+    async def hold(name: str) -> None:
+        if name == "kv":
+            await _resist(release)
+
+    def fault(p: str, _info: Any) -> None:
+        if p == "b3.stop.quiesce":
+            release.set()
+
+    async def body() -> tuple[str, Any]:
+        _body_hold(hold)
+        s.mod("hooks").FAULT = fault
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        errors = s.mod("errors")
+        lcm = s.mod("lifecycle")
+        code = ""
+        try:
+            await lc.start()
+        except (errors.SyntheticRefused, lcm.LifecycleStartFailed) as e:
+            code = str(getattr(e, "code", getattr(e, "cause", "")))
+        return code, lc
+
+    code, lc = asyncio.run(body())
+    assert code, "start must fail at the kv deadline"
+    assert release.is_set() and calls == []
+    assert lc.voice.kv is None and lc.voice.ops.pending == set()
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst)
+
+
+# ---------------------------------------------------------------------------- quiescence
+
+def test_cp7b_lc_tail_hold_terminal(pg: s.PgCluster, tmp_path: Path) -> None:
+    """R3 terminal unconfirmed cleanup: TAIL_HOLD holds the revoke's completion/disposal tail
+    (absorbing the cancel) past t_quiesce -> terminal POOL_NOT_QUIESCENT; the task is still in
+    `pending`; the adopted kv is NOT closed and a second session's try-lock on K_V is false.
+    Server timeouts stay enabled. (Cleanup afterwards: release, join, lease_close.)"""
+    inst = _install(pg, tmp_path)
+    release = asyncio.Event()
+    calls: list[tuple[Any, ...]] = []
+
+    async def tail(name: str) -> None:
+        if name == "revoke":
+            await _resist(release)
+
+    async def body() -> None:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        _tail_hold(tail)
+        lc.request_stop("TEST")
+        res = await asyncio.wait_for(lc.wait_stopped(), 90)
+        try:
+            assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
+            assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
+            assert len(lc.voice.ops.pending) >= 1
+            assert lc.voice.kv is not None and lc.voice.kv.closed is False
+            assert await asyncio.to_thread(_kv_free, inst) is False
+        finally:
+            release.set()
+            await lc.voice.ops.join(5)
+            if lc.voice.kv is not None and not lc.voice.kv.closed:
+                await lc.voice.kv.lease_close()
+
+    asyncio.run(body())
+
+
+def test_cp7b_lc_tail_unset_control_drains(pg: s.PgCluster, tmp_path: Path) -> None:
+    """Control for the row above: the same stop with TAIL_HOLD unset drains cleanly: no
+    `pending`, no named backend, K_V free."""
+    inst = _install(pg, tmp_path)
+    calls: list[tuple[Any, ...]] = []
+
+    async def body() -> Any:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        assert s.mod("vb_admin").TAIL_HOLD is None
+        res = await _stop(lc)
+        assert lc.voice.ops.pending == set()
+        return res, lc
+
+    res, lc = asyncio.run(body())
+    assert res.disposition == "drained" and calls == [], (res, calls)
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst)
+
+
+# ---------------------------------------------------------------------------- F1 kv
+
+def _f1_config() -> Any:
+    return s.mod("lifecycle").LifecycleConfig(t_http=5)
+
+
+def test_cp7b_lc_f1_kv_poisoned_held_until_lease_step(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.4 F1: a delayed fence (BODY_HOLD sleeps past FENCE_S; its cancellation finishes at
+    once) while an admitted HTTP request holds the drain -> fence False, kv poisoned,
+    stop requested RUNTIME_LEASE_LOST; a second session's try-lock on K_V is false during the
+    HTTP hold, at the quiesce step and at the lease step's start; true after the stop."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    calls: list[tuple[Any, ...]] = []
+    seen: dict[str, bool] = {}
+
+    async def slow(name: str) -> None:
+        if name == "fence":
+            await asyncio.sleep(adm.FENCE_S + 1)
+
+    def fault(p: str, _info: Any) -> None:
+        if p in ("b3.stop.quiesce", "b3.stop.lease"):
+            seen[p] = _kv_free(inst)
+
+    async def body() -> Any:
+        lc = _lc(inst, config=_f1_config(), fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        assert lc.http_enter()
+        _body_hold(slow)
+        t0 = time.monotonic()
+        assert await lc.voice.fence() is False
+        assert time.monotonic() - t0 <= adm.FENCE_S + SLACK
+        assert lc.voice.kv.poisoned is True and lc.voice.kv.closed is False
+        assert lc.stop_code == "RUNTIME_LEASE_LOST"
+        s.mod("hooks").FAULT = fault
+        seen["http_hold"] = await asyncio.to_thread(_kv_free, inst)
+        assert await lc.voice.fence() is False                 # every later check fails
+        lc.http_leave()
+        return await asyncio.wait_for(lc.wait_stopped(), 90)
+
+    res = asyncio.run(body())
+    assert calls == [] and res.disposition != "terminal", (calls, res)
+    assert res.reason == "RUNTIME_LEASE_LOST"
+    assert seen == {"http_hold": False, "b3.stop.quiesce": False, "b3.stop.lease": False}, seen
+    assert _kv_free(inst)
+
+
+def test_cp7b_lc_f1_kv_poisoned_terminal_stays_held(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.4 F1 terminal variant: the fence's tail is held (TAIL_HOLD, absorbing the cancel)
+    past t_quiesce -> poisoned, RUNTIME_LEASE_LOST, terminal POOL_NOT_QUIESCENT; kv is not
+    closed voluntarily and K_V stays held (try-lock false) after the terminal."""
+    inst = _install(pg, tmp_path)
+    release = asyncio.Event()
+    calls: list[tuple[Any, ...]] = []
+
+    async def tail(name: str) -> None:
+        if name == "fence":
+            await _resist(release)
+
+    async def body() -> None:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        _tail_hold(tail)
+        assert await lc.voice.fence() is False
+        assert lc.voice.kv.poisoned is True
+        res = await asyncio.wait_for(lc.wait_stopped(), 90)
+        try:
+            assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
+            assert res.reason == "RUNTIME_LEASE_LOST"
+            assert lc.voice.kv.closed is False
+            assert await asyncio.to_thread(_kv_free, inst) is False
+        finally:
+            release.set()
+            await lc.voice.ops.join(5)
+            await lc.voice.kv.lease_close()
+
+    asyncio.run(body())
+    assert len(calls) == 1
+
+
+def test_cp7b_lc_f1_kv_backend_terminated(pg: s.PgCluster, tmp_path: Path) -> None:
+    """2.1 / 3.4 involuntary loss: pg_terminate_backend on the kv backend -> the next fence is
+    False, stop RUNTIME_LEASE_LOST, and a successor session may acquire K_V at once."""
+    inst = _install(pg, tmp_path)
+
+    async def body() -> Any:
+        lc = _lc(inst)
+        await lc.start()
+        (pid,) = b3.backends(inst, _prefix(lc) + "/kv")
+        assert s.terminate_backend(inst.c, pid)
+        await _until(lambda: b3.backends(inst, _prefix(lc) + "/kv") == [], 30)
+        assert await asyncio.to_thread(_kv_free, inst) is True       # successor may acquire
+        assert await lc.voice.fence() is False
+        assert lc.stop_code == "RUNTIME_LEASE_LOST"
+        return await asyncio.wait_for(lc.wait_stopped(), 90)
+
+    res = asyncio.run(body())
+    assert res.reason == "RUNTIME_LEASE_LOST"
+
+
+def test_cp7b_lc_f1_queued_use_behind_poison(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.4: a second fence queued behind the poisoning use fails closed WITHOUT entering its
+    body (the BODY_HOLD seam sees exactly one fence) and without a statement on kv."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    entered: list[str] = []
+    b3.trace_on(inst)
+
+    async def slow(name: str) -> None:
+        if name == "fence":
+            entered.append(name)
+            await asyncio.sleep(adm.FENCE_S + 1)
+
+    async def body() -> None:
+        lc = _lc(inst)
+        await lc.start()
+        (pid,) = b3.backends(inst, _prefix(lc) + "/kv")
+        _body_hold(slow)
+        first = asyncio.get_running_loop().create_task(lc.voice.fence())
+        await asyncio.sleep(0)
+        second = asyncio.get_running_loop().create_task(lc.voice.fence())
+        assert await first is False
+        assert await second is False
+        assert entered == ["fence"]
+        time.sleep(0.3)                                    # server log flush, not a barrier
+        kv_stmts = b3.trace(inst, _prefix(lc) + "/kv").get(pid, [])
+        assert not [x for x in kv_stmts if "pg_locks" in x], kv_stmts
+        await _stop(lc)
+
+    asyncio.run(body())
+
+
+# ---------------------------------------------------------------------------- parity, budget
+
+def test_cp7b_lc_attest_parity_admin_op_connect(tmp_path: Path) -> None:
+    """3.4: admin_op_connect refuses with attest.admin_connect's code on the same mismatch (a
+    server reached at a non-loopback address -> TARGET_MISMATCH); no backend remains."""
+    adm = s.mod("vb_admin")
+    attest = s.mod("attest")
+    dsn = s.mod("dsn")
+    errors = s.mod("errors")
+    ip = s.non_loopback_ipv4()
+    with s.cluster(tmp_path, listen=ip) as c:
+        ep = dsn.AdminEndpoint(host=ip, port=c.port, target=s.TARGET_DB, user="postgres")
+        with pytest.raises(errors.SyntheticRefused) as want:
+            attest.admin_connect(ep, s.TARGET_DB)
+
+        async def op() -> str:
+            try:
+                conn = await adm.admin_op_connect(ep, adm.ADMIN_OP_S, read_only=True,
+                                                  application_name="cp7b-parity/adm")
+            except errors.SyntheticRefused as e:
+                return str(e.code)
+            await conn.close()
+            raise AssertionError("admin_op_connect accepted a mismatched endpoint")
+
+        assert asyncio.run(op()) == want.value.code == "TARGET_MISMATCH"
+        with c.connect("postgres") as a:
+            assert a.execute("SELECT count(*) FROM pg_stat_activity WHERE application_name"
+                             " = 'cp7b-parity/adm'").fetchone() == (0,)
+
+
+def test_cp7b_lc_admin_op_connect_server_options(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.4: the operation connection carries the server options (statement_timeout,
+    lock_timeout, idle_in_transaction_session_timeout = budget ms;
+    client_connection_check_interval = 200; default_transaction_read_only) -> mutant "the
+    server-side options dropped"."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    ep = s.mod("dsn").parse_admin_dsn(inst.env["HALOFLOW_SYNTHETIC_ADMIN_DSN"], {})
+
+    async def body(read_only: bool) -> dict[str, str]:
+        conn = await adm.admin_op_connect(ep, adm.ADMIN_OP_S, read_only=read_only,
+                                          application_name="cp7b-opts/adm")
+        try:
+            out = {}
+            for k in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout",
+                      "client_connection_check_interval", "default_transaction_read_only",
+                      "application_name"):
+                cur = await conn.execute("SELECT current_setting(%s)", (k,))
+                out[k] = str((await cur.fetchone())[0])  # type: ignore[index]
+            return out
+        finally:
+            await conn.close()
+
+    ms = f"{int(adm.ADMIN_OP_S * 1000)}ms"
+    for ro in (True, False):
+        got = asyncio.run(body(ro))
+        assert got["statement_timeout"] == got["lock_timeout"] \
+            == got["idle_in_transaction_session_timeout"] == ms.replace("000ms", "s"), got
+        assert got["client_connection_check_interval"] == "200ms", got
+        assert got["default_transaction_read_only"] == ("on" if ro else "off"), got
+        assert got["application_name"] == "cp7b-opts/adm"
+
+
+def test_cp7b_lc_budget_56s_voice_refused(pg: s.PgCluster, tmp_path: Path) -> None:
+    """3.3 budget: the 56 s custom configuration (t_lease=23; accepted for eligibility) is
+    refused for the voice start with BUDGET_TOTAL_EXCEEDED before any connection: no named
+    backend, no credential row, K_S free."""
+    inst = _install(pg, tmp_path)
+    lcm = s.mod("lifecycle")
+    errors = s.mod("errors")
+    cfg = lcm.LifecycleConfig(t_lease=23)              # accepted by the existing checks
+    assert cfg.t_total + 2 * cfg.eligibility_stop_timeout_s == 56
+    lc = _lc(inst, config=cfg)
+    with pytest.raises(errors.SyntheticRefused) as ei:
+        asyncio.run(lc.start())
+    assert ei.value.code == "BUDGET_TOTAL_EXCEEDED"
+    assert _names(inst, APP) == [] and _creds(inst) == {}
+    assert b3.ks_free(inst)
+
+
+def test_cp7b_lc_driver_identity_capture() -> None:
+    """3.4 CONTROL (capture row): the driver identity recorded in every RED/GREEN capture;
+    the installed driver meets the voice requirement (libpq >= 17, cancel_safe)."""
+    import psycopg as pq_mod
+
+    ident = {"psycopg": pq_mod.__version__, "impl": pq_mod.pq.__impl__,
+             "libpq": pq_mod.pq.version()}
+    print("CP7B-DRIVER-IDENTITY", ident)
+    assert ident["libpq"] >= 170000
+    assert pq_mod.capabilities.has_cancel_safe()
