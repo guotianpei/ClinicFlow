@@ -104,12 +104,16 @@ def jobs() -> dict[str, Any]:
 
 
 def write_shim(directory: Path, name: str, scenario: Path) -> None:
-    """An executable ``gh``/``git`` replaying ``scenario`` by **exact, complete argv**.
+    """An executable ``gh``/``git`` replaying ``scenario`` by **exact, complete argv array**.
 
-    ``scenario`` is JSON: {"<tool> <arg1> <arg2> ...": {"out", "code", "bytes"}} (args joined by
-    single spaces). There is no prefix matching: a call with any different, missing or extra
-    argument is unmatched, exits 97 and is logged as such. Every call (matched or not) is
-    appended to ``calls.jsonl`` beside the scenario as {"cmd": "<tool> <args...>", "matched"}.
+    ``scenario`` is JSON: {"<tool> <arg1> <arg2> ...": {"out", "code", "bytes"}}. Each key is the
+    canonical command line of a pinned command; its argv array is ``key.split(" ")`` (pinned
+    arguments never contain whitespace, see ``argv_of``). The shim compares the **list**
+    ``[tool, *sys.argv[1:]]`` with each key's array, so two arguments never equal one argument
+    containing a space ("--no-tags --depth=2" as one element does not match). There is no prefix
+    matching: any different, missing, merged, split or extra argument is unmatched, exits 97 and
+    is logged as such. Every call is appended to ``calls.jsonl`` beside the scenario as
+    {"argv": [tool, args...], "matched": bool} (lossless; CS RED v1r2, Codex R2).
     """
     shim = directory / name
     log = scenario.parent / "calls.jsonl"
@@ -117,12 +121,13 @@ def write_shim(directory: Path, name: str, scenario: Path) -> None:
         f"#!{sys.executable}\n"
         "import json, sys\n"
         f"sc = json.load(open({str(scenario)!r}))\n"
-        f"key = ' '.join([{name!r}] + sys.argv[1:])\n"
-        "hit = sc.get(key)\n"
+        "table = [(k.split(' '), v) for k, v in sc.items()]\n"
+        f"argv = [{name!r}] + sys.argv[1:]\n"
+        "hit = next((v for k, v in table if k == argv), None)\n"
         f"with open({str(log)!r}, 'a') as fh:\n"
-        "    fh.write(json.dumps({'cmd': key, 'matched': hit is not None}) + '\\n')\n"
+        "    fh.write(json.dumps({'argv': argv, 'matched': hit is not None}) + '\\n')\n"
         "if hit is None:\n"
-        "    sys.stderr.write('shim: unmatched ' + key + '\\n')\n"
+        "    sys.stderr.write('shim: unmatched ' + json.dumps(argv) + '\\n')\n"
         "    sys.exit(97)\n"
         "out = hit.get('out', '')\n"
         "if hit.get('bytes'):\n"
@@ -133,6 +138,13 @@ def write_shim(directory: Path, name: str, scenario: Path) -> None:
         encoding="utf-8",
     )
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def argv_of(command: str) -> list[str]:
+    """The argv array of a pinned command line; refuses any ambiguous spelling."""
+    parts = command.split(" ")
+    assert all(p and not any(c.isspace() for c in p) for p in parts), command
+    return parts
 
 
 def run_resolve_cli(
@@ -149,6 +161,8 @@ def run_resolve_cli(
     bindir = tmp / "bin"
     bindir.mkdir(exist_ok=True)
     sc = tmp / "scenario.json"
+    for key in scenario:
+        argv_of(key)
     sc.write_text(json.dumps(scenario), encoding="utf-8")
     write_shim(bindir, "gh", sc)
     write_shim(bindir, "git", sc)
@@ -186,19 +200,24 @@ def run_resolve_cli(
 
 
 def calls(tmp: Path) -> list[str]:
-    """The ordered gh/git call log of the last ``run_resolve_cli`` in ``tmp``."""
-    log = tmp / "calls.jsonl"
-    if not log.exists():
-        return []
+    """The ordered gh/git call log of the last ``run_resolve_cli`` in ``tmp``.
+
+    Each entry is returned as its canonical command line only after asserting the call matched
+    and that the recorded argv array equals ``argv_of`` of that line, so the rendering is
+    lossless (no recorded argument contains whitespace).
+    """
     out: list[str] = []
-    for line in log.read_text(encoding="utf-8").splitlines():
-        rec = json.loads(line)
-        assert rec["matched"], f"unmatched (wrong or extra argv) call: {rec['cmd']}"
-        out.append(str(rec["cmd"]))
+    for rec in raw_calls(tmp):
+        argv = [str(a) for a in rec["argv"]]
+        assert rec["matched"], f"unmatched (wrong, merged or extra argv) call: {argv!r}"
+        line = " ".join(argv)
+        assert argv_of(line) == argv, argv
+        out.append(line)
     return out
 
 
 def raw_calls(tmp: Path) -> list[dict[str, Any]]:
+    """The lossless call records: {"argv": [tool, args...], "matched": bool}."""
     log = tmp / "calls.jsonl"
     if not log.exists():
         return []

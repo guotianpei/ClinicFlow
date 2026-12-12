@@ -306,36 +306,54 @@ def test_cs_c17_superseded_head_stale(tmp_path: Path) -> None:
 # --- the replay itself discriminates (controls for R2) ----------------------------------------
 
 
+DIFF_OPTS = [
+    "-z",
+    "--name-status",
+    "--find-renames",
+    "--find-copies",
+    "--no-color",
+    "--no-ext-diff",
+]
+
+
 @pytest.mark.parametrize(
     "argv",
     [
         # two-dot range instead of three-dot
-        f"diff -z --name-status --find-renames --find-copies --no-color --no-ext-diff {B}..{H}",
+        ["diff", *DIFF_OPTS, f"{B}..{H}"],
         # missing -z
-        f"diff --name-status --find-renames --find-copies --no-color --no-ext-diff {B}...{H}",
+        ["diff", *DIFF_OPTS[1:], f"{B}...{H}"],
         # --name-only instead of --name-status
-        f"diff -z --name-only --find-renames --find-copies --no-color --no-ext-diff {B}...{H}",
+        ["diff", "-z", "--name-only", *DIFF_OPTS[2:], f"{B}...{H}"],
         # missing --find-copies
-        f"diff -z --name-status --find-renames --no-color --no-ext-diff {B}...{H}",
+        ["diff", *DIFF_OPTS[:3], *DIFF_OPTS[4:], f"{B}...{H}"],
         # wrong operands
-        f"diff -z --name-status --find-renames --find-copies --no-color --no-ext-diff {H}...{B}",
+        ["diff", *DIFF_OPTS, f"{H}...{B}"],
         # wrong fetched revision / missing option / extra argument
-        f"fetch --no-tags --depth=2 origin {M} {H} {H2}",
-        f"fetch --depth=2 origin {M} {H} {B}",
-        f"fetch --no-tags --depth=2 origin {M} {H} {B} extra",
-        f"merge-base {H} {B}",
-        f"cat-file -p {M}",
+        ["fetch", "--no-tags", "--depth=2", "origin", M, H, H2],
+        ["fetch", "--depth=2", "origin", M, H, B],
+        ["fetch", "--no-tags", "--depth=2", "origin", M, H, B, "extra"],
+        ["merge-base", H, B],
+        ["cat-file", "-p", M],
+        # merged arguments: same characters when joined with spaces, different argv (v1r2)
+        ["fetch", "--no-tags --depth=2", "origin", M, H, B],
+        ["fetch", "--no-tags", "--depth=2", f"origin {M}", H, B],
+        ["diff", "-z --name-status", *DIFF_OPTS[2:], f"{B}...{H}"],
+        ["merge-base", f"{B} {H}"],
+        ["cat-file", f"commit {M}"],
+        # split argument
+        ["diff", *DIFF_OPTS, B, f"...{H}"],
     ],
 )
-def test_cs_c18_shim_refuses_wrong_git_argv(tmp_path: Path, argv: str) -> None:
+def test_cs_c18_shim_refuses_wrong_git_argv(tmp_path: Path, argv: list[str]) -> None:
     sc = tmp_path / "scenario.json"
     sc.write_text(json.dumps(scenario()), encoding="utf-8")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     write_shim(bindir, "git", sc)
-    p = subprocess.run([str(bindir / "git"), *argv.split(" ")], capture_output=True)
+    p = subprocess.run([str(bindir / "git"), *argv], capture_output=True)
     assert p.returncode == 97
-    assert raw_calls(tmp_path) == [{"cmd": "git " + argv, "matched": False}]
+    assert raw_calls(tmp_path) == [{"argv": ["git", *argv], "matched": False}]
     with pytest.raises(AssertionError):
         calls(tmp_path)
 
@@ -346,6 +364,9 @@ def test_cs_c19_shim_accepts_exact_argv_control(tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     write_shim(bindir, "git", sc)
-    p = subprocess.run([str(bindir / "git"), *diff_cmd(B, H).split(" ")[1:]], capture_output=True)
+    p = subprocess.run([str(bindir / "git"), "diff", *DIFF_OPTS, f"{B}...{H}"], capture_output=True)
     assert p.returncode == 0 and p.stdout == bytes.fromhex(z("M", M05))
+    assert raw_calls(tmp_path) == [
+        {"argv": ["git", "diff", *DIFF_OPTS, f"{B}...{H}"], "matched": True}
+    ]
     assert calls(tmp_path) == [diff_cmd(B, H)]
