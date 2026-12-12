@@ -668,13 +668,16 @@ class VbRuntime:
         cid = self.credential_id
         committing = [False]
 
-        async def body(op: Op) -> None:
+        async def body(_op: Op) -> None:
             conn = await admin_op_connect(self._endpoint, ADMIN_OP_S, read_only=False,
                                           application_name=self.name("adm"))
             try:
                 await body_hold("revoke")
-                if op.abandoned:
-                    return None
+                # No early return on `op.abandoned` (F1, delayed old revoke): a revoke body still
+                # running after its deadline completes its UPDATE, which names ONLY this
+                # lifespan's own credential id, so it can never end a successor's row. A body the
+                # deadline's cancel reaches writes nothing. The connection's server timeouts
+                # (ADMIN_OP_S) still bound every statement. The task stays owned until quiesce.
                 from haloflow.synthetic.guard import guard_async
 
                 await conn.set_autocommit(False)
@@ -694,6 +697,9 @@ class VbRuntime:
             await self.ops.run("revoke", body, ADMIN_OP_S)
         except asyncio.CancelledError:
             raise
+        except AdminDeadline:
+            # the body may still be running and may still write: the outcome is not known
+            self.events.append("VOICE_REVOKE_UNCERTAIN")
         except Exception:  # noqa: BLE001 - recorded as a closed event, never a detail
             self.events.append("VOICE_REVOKE_UNCERTAIN" if committing[0]
                                else "VOICE_REVOKE_SKIPPED")
