@@ -26,8 +26,10 @@ Row -> design section:
 - page_form_admission_closed .................... 5 (admission / drain)
 - page_private_tool_prefix_absent ............... 0 D5, 5 (private ingress unserved)
 - page_voice_routes_absent_other_profiles[*] .... 5 (absent from default/eligibility/fax)
-- page_metric_scoped_schema_and_clinic .......... 0 D7 (attested schema + configured clinic)
-- page_metric_unavailable_on_failed_read ........ 0 D7 ("unavailable" on a failed read)
+- page_metric_scoped_schema_and_clinic .......... 0 D7 (attested schema + configured clinic;
+                                                    rendered data-metric DOM values; stripped-page
+                                                    control fails extraction)
+- page_metric_unavailable_on_failed_read ........ 0 D7 (data-metric="unavailable", no counts)
 """
 
 from __future__ import annotations
@@ -581,19 +583,179 @@ def _seed_metric_rows(inst: b3.Install) -> None:
                 (clinic, f"seed-{status}-{clinic}-{i}", line_id, status,
                  "SIMULATED" if terminal else None, terminal))
 
-    put(CLINIC, str(line), "DECLINED", 2)
-    put(CLINIC, str(line), "OPEN", 1)
+    for status, n in SEED_TERMINAL.items():
+        put(CLINIC, str(line), status, n)
+    put(CLINIC, str(line), "OPEN", SEED_OPEN)
     put("syn-other-clinic", "L-OTHER-9", "OPEN", 4)
+    put("syn-other-clinic", "L-OTHER-9", "DECLINED", 6)
+    put("syn-other-clinic", "L-OTHER-9", "REFUSED", 9)
     inst.admin("CREATE TABLE public.m05_vb_call_sessions (clinic_id text, status text)")
     inst.admin("INSERT INTO public.m05_vb_call_sessions SELECT %s, 'REFUSED'"
                " FROM generate_series(1, 7)", (CLINIC,))
+    inst.admin("INSERT INTO public.m05_vb_call_sessions SELECT %s, 'OPEN'"
+               " FROM generate_series(1, 8)", (CLINIC,))
+
+
+#: configured-clinic seed counts, pairwise distinct (a swapped status/element is visible); REFUSED
+#: is 0 here but 9 in the other clinic and 7 in the public shadow, OPEN is 1 here but 4 / 8 there
+SEED_TERMINAL = {"BOOKED_VERIFIED": 3, "PENDING_STAFF": 5, "DECLINED": 2, "REFUSED": 0,
+                 "ABANDONED": 11}
+SEED_OPEN = 1
+POPULATION = f"{CLINIC}:terminal"
+_VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+                   "source", "track", "wbr"})
+
+
+class _MetricDom:
+    """Parsed D7 metric observables (contract "RED round 2 decisions"): every element carrying
+    `data-metric` (kind, data-outcome, its text, whether inside a population container) and
+    every `data-metric-population` value. Parsed with html.parser; wording is never matched."""
+
+    def __init__(self, raw: str) -> None:
+        from html.parser import HTMLParser
+
+        self.elements: list[dict[str, Any]] = []
+        self.populations: list[str] = []
+        dom = self
+        open_: list[dict[str, Any]] = []      # elements still collecting text
+        stack: list[bool] = []                # per open tag: is it a population container
+
+        class _P(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                a = {k: (v or "") for k, v in attrs}
+                is_pop = "data-metric-population" in a
+                if is_pop:
+                    dom.populations.append(a["data-metric-population"])
+                if "data-metric" in a:
+                    el = {"kind": a["data-metric"], "outcome": a.get("data-outcome"),
+                          "text": "", "in_population": any(stack) or is_pop,
+                          "depth": len(stack)}
+                    dom.elements.append(el)
+                    if tag not in _VOID:
+                        open_.append(el)
+                if tag not in _VOID:
+                    stack.append(is_pop)
+
+            def handle_startendtag(self, tag: str,
+                                   attrs: list[tuple[str, str | None]]) -> None:
+                a = {k: (v or "") for k, v in attrs}
+                if "data-metric-population" in a:
+                    dom.populations.append(a["data-metric-population"])
+                if "data-metric" in a:
+                    dom.elements.append({"kind": a["data-metric"],
+                                         "outcome": a.get("data-outcome"), "text": "",
+                                         "in_population": any(stack), "depth": len(stack)})
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag in _VOID or not stack:
+                    return
+                stack.pop()
+                while open_ and open_[-1]["depth"] >= len(stack):
+                    open_.pop()
+
+            def handle_data(self, data: str) -> None:
+                for el in open_:
+                    el["text"] += data
+
+        p = _P()
+        p.feed(raw)
+        p.close()
+
+    def kind(self, k: str) -> list[dict[str, Any]]:
+        return [e for e in self.elements if e["kind"] == k]
+
+
+def _int_text(el: dict[str, Any]) -> int:
+    t = str(el["text"]).strip()
+    assert t.isascii() and t.isdigit(), ("metric element text is not an integer", el)
+    return int(t)
+
+
+def _extract_metric(raw: str) -> tuple[dict[str, int], int, list[str]]:
+    """STRICT extraction: exactly one `data-metric="outcome"` element per TERMINAL_OUTCOMES status
+    (no other outcome values), exactly one `data-metric="open"`, each inside a
+    `data-metric-population` container, integer text. Returns (terminal, open, populations).
+    Raises AssertionError on any missing/duplicate/non-integer element."""
+    from haloflow.m05 import vb_booking
+
+    dom = _MetricDom(raw)
+    outcomes = dom.kind("outcome")
+    seen = [e["outcome"] for e in outcomes]
+    assert sorted(map(str, seen)) == sorted(vb_booking.TERMINAL_OUTCOMES), seen
+    opens = dom.kind("open")
+    assert len(opens) == 1, opens
+    for el in (*outcomes, *opens):
+        assert el["in_population"], ("metric element outside the population container", el)
+    assert dom.populations, "no data-metric-population container"
+    return ({str(e["outcome"]): _int_text(e) for e in outcomes}, _int_text(opens[0]),
+            dom.populations)
+
+
+def _strip_metric(raw: str) -> str:
+    """TEST-SIDE control: the fetched page re-emitted WITHOUT its `data-metric` elements (and
+    their contents); everything else is kept verbatim."""
+    from html.parser import HTMLParser
+
+    out: list[str] = []
+    skip: list[int] = []                    # depth counter while inside a stripped element
+
+    class _P(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            void = tag in _VOID
+            if skip:
+                if not void:
+                    skip[-1] += 1
+                return
+            if any(k == "data-metric" for k, _v in attrs):
+                if not void:
+                    skip.append(1)
+                return
+            out.append(self.get_starttag_text() or "")
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if skip or any(k == "data-metric" for k, _v in attrs):
+                return
+            out.append(self.get_starttag_text() or "")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in _VOID:
+                return
+            if skip:
+                skip[-1] -= 1
+                if skip[-1] == 0:
+                    skip.pop()
+                return
+            out.append(f"</{tag}>")
+
+        def handle_data(self, data: str) -> None:
+            if not skip:
+                out.append(data)
+
+        def handle_entityref(self, name: str) -> None:
+            if not skip:
+                out.append(f"&{name};")
+
+        def handle_charref(self, name: str) -> None:
+            if not skip:
+                out.append(f"&#{name};")
+
+        def handle_decl(self, decl: str) -> None:
+            out.append(f"<!{decl}>")
+
+    p = _P(convert_charrefs=False)
+    p.feed(raw)
+    p.close()
+    return "".join(out)
 
 
 def test_cp7b_page_metric_scoped_schema_and_clinic(pg: s.PgCluster, tmp_path: Path) -> None:
     """A (D7). The metric is outcome_metric over m05_vb_call_sessions.status of the ATTESTED
-    schema and the CONFIGURED clinic only: equal to the independent admin computation (2
-    DECLINED, 1 OPEN), never counting the other clinic's 4 OPEN or the public shadow's 7
-    REFUSED; the page shows it (not "unavailable")."""
+    schema and the CONFIGURED clinic only: equal to the independent admin computation
+    (SEED_TERMINAL, SEED_OPEN), never counting the other clinic's 4 OPEN / 6 DECLINED / 9 REFUSED
+    or the public shadow's 7 REFUSED / 8 OPEN. The page RENDERS it (parsed DOM, contract data
+    attributes): one integer element per TERMINAL_OUTCOMES status equal to the seeded count, the
+    open count, the `<clinic>:terminal` population, and no unavailable marker. Control: the same
+    page with its metric elements stripped fails the extraction helper (not vacuous)."""
     from haloflow.m05 import vb_booking
 
     page_mod = s.mod("vb_sim_page")
@@ -606,12 +768,23 @@ def test_cp7b_page_metric_scoped_schema_and_clinic(pg: s.PgCluster, tmp_path: Pa
                 inst, "SELECT status FROM {s}.m05_vb_call_sessions WHERE clinic_id = %s",
                 (CLINIC,))]
             want = vb_booking.outcome_metric(statuses)
-            assert (want.terminal["DECLINED"], want.open) == (2, 1)
+            assert want.terminal == {k: SEED_TERMINAL[k] for k in vb_booking.TERMINAL_OUTCOMES}
+            assert want.open == SEED_OPEN
             got = await page_mod.read_metric(lc)
             assert got == want, (got, want)
             r, pg_ = await _page(app)
             _assert_simulated_html(r, pg_)
-            assert "unavailable" not in pg_.text.lower(), pg_.text[:400]
+            terminal, open_count, pops = _extract_metric(pg_.raw)
+            assert terminal == want.terminal, (terminal, want.terminal)
+            assert open_count == want.open, (open_count, want.open)
+            assert pops == [POPULATION], pops
+            assert _MetricDom(pg_.raw).kind("unavailable") == []
+            # missing-render control: the extraction helper rejects a page without the elements
+            stripped = _strip_metric(pg_.raw)
+            assert stripped != pg_.raw and _MetricDom(stripped).elements == []
+            assert "restart" in _data_boundaries(stripped)       # the rest of the page survives
+            with pytest.raises(AssertionError):
+                _extract_metric(stripped)
 
     run(body())
 
@@ -619,7 +792,8 @@ def test_cp7b_page_metric_scoped_schema_and_clinic(pg: s.PgCluster, tmp_path: Pa
 def test_cp7b_page_metric_unavailable_on_failed_read(pg: s.PgCluster, tmp_path: Path) -> None:
     """A (D7). A failed metric read (the sessions table held ACCESS EXCLUSIVE by a test session,
     so the supervised read misses its budget) answers None and the page still renders, labelled
-    SIMULATED, showing "unavailable", within a bounded time; released, the metric is back."""
+    SIMULATED, with the `data-metric="unavailable"` marker and NO count elements (parsed DOM;
+    wording not pinned), within a bounded time; released, the counts are rendered again."""
     page_mod = s.mod("vb_sim_page")
     inst = voice_install(pg, tmp_path)
 
@@ -634,11 +808,19 @@ def test_cp7b_page_metric_unavailable_on_failed_read(pg: s.PgCluster, tmp_path: 
                 r, pg_ = await _page(app)
                 elapsed = time.monotonic() - t0
                 _assert_simulated_html(r, pg_)
-                assert "unavailable" in pg_.text.lower(), pg_.text[:400]
+                dom = _MetricDom(pg_.raw)
+                assert len(dom.kind("unavailable")) == 1, dom.elements
+                assert dom.kind("outcome") == [] and dom.kind("open") == [], dom.elements
+                with pytest.raises(AssertionError):
+                    _extract_metric(pg_.raw)
                 assert elapsed < 15, elapsed
                 blocker.rollback()
-            assert await page_mod.read_metric(lc) is not None
+            want = await page_mod.read_metric(lc)
+            assert want is not None
             r, pg_ = await _page(app)
-            assert "unavailable" not in pg_.text.lower()
+            terminal, open_count, pops = _extract_metric(pg_.raw)
+            assert (terminal, open_count) == (want.terminal, want.open)
+            assert pops == [POPULATION], pops
+            assert _MetricDom(pg_.raw).kind("unavailable") == []
 
     run(body())

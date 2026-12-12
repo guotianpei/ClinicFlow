@@ -39,6 +39,12 @@ Rows -> design sections -> mutants discriminated (design 8):
   responses, repr -> mutant "token persisted / logged".
 - rotate_commit_uncertain / rotate_deadline_before_sql (2.2, 3.4): STARTUP_FAILED with
   VOICE_CREDENTIAL_UNCERTAIN; the next start retires; a never-committed id is a no-op.
+  rotate_commit_uncertain and revoke_uncertain_commit are POST-COMMIT CONTROLS (TAIL_HOLD).
+- commit_in_flight_seam_control[variant] (CONTROL, passes at RED): the test-side driver seam.
+- rotate_commit_in_flight / revoke_commit_in_flight [before_send|after_ack x released|terminal]
+  (R5, 2.2/2.4/3.4): cancellation while COMMIT itself is pending; op pending and K_V excluded
+  until joined; late durable result; terminal retains K_V -> mutant "cancellation inside
+  commit treated as not-committed / closed early".
 """
 
 from __future__ import annotations
@@ -604,7 +610,9 @@ def test_cp7b_cred_revoke_skipped_then_retired(pg: s.PgCluster, tmp_path: Path) 
 
 
 def test_cp7b_cred_revoke_uncertain_commit(pg: s.PgCluster, tmp_path: Path) -> None:
-    """3.4 commit uncertainty at revoke: the seam is TAIL_HOLD (contract placement, lead
+    """POST-COMMIT CONTROL (TAIL_HOLD; R5: NOT a commit-in-flight observation - see
+    test_cp7b_cred_revoke_commit_in_flight for cancellation during COMMIT).
+    3.4 commit uncertainty at revoke: the seam is TAIL_HOLD (contract placement, lead
     decision 2026-12-12: awaited after the operation's SQL and its COMMIT, before its finally
     disposes the connection), here held past ADMIN_OP_S (a cancellable hold, so the tail ends
     at the cancel) -> VOICE_REVOKE_UNCERTAIN recorded, the drain continues and completes; the
@@ -943,7 +951,9 @@ def test_cp7b_cred_plaintext_absent_everywhere(pg: s.PgCluster, tmp_path: Path,
 # ---------------------------------------------------------------------------- commit uncertainty
 
 def test_cp7b_cred_rotate_commit_uncertain(pg: s.PgCluster, tmp_path: Path) -> None:
-    """2.2 + 3.4: the seam is TAIL_HOLD (contract placement, lead decision 2026-12-12:
+    """POST-COMMIT CONTROL (TAIL_HOLD; R5: NOT a commit-in-flight observation - see
+    test_cp7b_cred_rotate_commit_in_flight for cancellation during COMMIT).
+    2.2 + 3.4: the seam is TAIL_HOLD (contract placement, lead decision 2026-12-12:
     awaited after the operation's SQL and its COMMIT, before its finally disposes the
     connection); the rotate's tail is held there past ADMIN_OP_S (cancellable) -> the start
     fails with VOICE_CREDENTIAL_UNCERTAIN through the STARTUP_FAILED drain (not terminal), K_V
@@ -1007,3 +1017,297 @@ def test_cp7b_cred_rotate_deadline_before_sql_never_committed(pg: s.PgCluster,
             assert [r["credential_id"] for r in _creds(inst)] == [str(lc2.voice.credential_id)]
 
     asyncio.run(second())
+
+
+# ------------------------------------------------------- R5 commit-in-flight (driver seam)
+
+class _CommitInFlight:
+    """TEST-SIDE commit-in-flight driver seam (contract "RED round 2 decisions"; a labelled
+    fixture, no production hook): wraps the installed `psycopg.AsyncConnection.commit` for
+    the NEXT commit on a connection whose application_name ends with `/adm`.
+    - before_send: held BEFORE the real COMMIT is sent; the real COMMIT runs after release.
+    - after_ack: the real COMMIT completes first; delivery of its result is held.
+    Both absorb the caller's cancellation while held (as the driver's own cancel path does),
+    finish when the test releases, then re-raise the cancellation. TAIL_HOLD is NOT this: it
+    is the post-COMMIT disposal seam."""
+
+    def __init__(self, variant: str) -> None:
+        assert variant in ("before_send", "after_ack")
+        self.variant = variant
+        self.armed = True
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        self.absorbed = 0
+        self.real_commit_done = False
+        self.app = ""
+
+    async def _absorbing(self, aw: Awaitable[Any]) -> None:
+        t = asyncio.ensure_future(aw)
+        while not t.done():
+            try:
+                await asyncio.shield(t)
+            except asyncio.CancelledError:
+                if t.done() and t.cancelled():
+                    raise
+                self.absorbed += 1
+        t.result()
+
+    async def commit(self, conn: Any, orig: Callable[[Any], Awaitable[None]]) -> None:
+        n0 = self.absorbed
+        if self.variant == "after_ack":
+            await self._absorbing(orig(conn))
+            self.real_commit_done = True
+        self.held.set()
+        await self._absorbing(self.release.wait())
+        if self.variant == "before_send":
+            await self._absorbing(orig(conn))
+            self.real_commit_done = True
+        if self.absorbed > n0:
+            raise asyncio.CancelledError()
+
+
+def _arm_commit_in_flight(monkeypatch: pytest.MonkeyPatch, variant: str) -> _CommitInFlight:
+    gate = _CommitInFlight(variant)
+    orig = psycopg.AsyncConnection.commit
+
+    async def commit(self: Any) -> None:
+        app = self.info.parameter_status("application_name") or ""
+        if gate.armed and app.endswith("/adm"):
+            gate.armed = False
+            gate.app = app
+            await gate.commit(self, orig)
+            return
+        await orig(self)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "commit", commit)
+    return gate
+
+
+def _prefix_of(lc: Any) -> str:
+    return f"{lc.application_name}/v{lc.voice.lifespan}"
+
+
+@pytest.mark.parametrize("variant", ["before_send", "after_ack"])
+def test_cp7b_cred_commit_in_flight_seam_control(pg: s.PgCluster, monkeypatch: pytest.MonkeyPatch,
+                                                 variant: str) -> None:
+    """CONTROL (passes at RED; no CP7b code): the driver seam on a plain `/adm`-named
+    connection. While held, a second session sees the row only in after_ack; the caller's
+    cancel is absorbed (the task is NOT done); after release the row is durable in both
+    variants and the cancellation is re-raised; a non-`/adm` commit is not intercepted."""
+    with pg.connect() as a:
+        a.execute("CREATE TABLE cp7b_seam (v int)")
+        a.commit()
+
+    def visible() -> int:
+        with pg.connect() as a:
+            return int(a.execute("SELECT count(*) FROM cp7b_seam").fetchone()[0])  # type: ignore[index]
+
+    async def body() -> None:
+        gate = _arm_commit_in_flight(monkeypatch, variant)
+        async with await psycopg.AsyncConnection.connect(
+                pg.dsn(), application_name="cp7b-seam/other") as o:
+            await o.execute("INSERT INTO cp7b_seam VALUES (0)")
+            await o.commit()                                    # not intercepted
+        assert gate.armed and await asyncio.to_thread(visible) == 1
+        conn = await psycopg.AsyncConnection.connect(pg.dsn(), application_name="cp7b-seam/adm")
+        try:
+            await conn.execute("INSERT INTO cp7b_seam VALUES (1)")
+            task = asyncio.get_running_loop().create_task(conn.commit())
+            await asyncio.wait_for(gate.held.wait(), 10)
+            assert not gate.armed and gate.app == "cp7b-seam/adm"
+            assert await asyncio.to_thread(visible) == (2 if variant == "after_ack" else 1)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert not done and gate.absorbed == 1              # cancel absorbed while held
+            gate.release.set()
+            done, _ = await asyncio.wait({task}, timeout=10)
+            assert task in done and task.cancelled()            # re-raised after finishing
+            assert gate.real_commit_done
+            assert await asyncio.to_thread(visible) == 2        # durable in both variants
+        finally:
+            gate.release.set()
+            await conn.close()
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("variant", ["before_send", "after_ack"])
+@pytest.mark.parametrize("outcome", ["released", "terminal"])
+def test_cp7b_cred_rotate_commit_in_flight(pg: s.PgCluster, tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch, variant: str,
+                                           outcome: str) -> None:
+    """R5 (2.2, 3.4 commit uncertainty WHILE COMMIT is pending; distinct from the post-COMMIT
+    TAIL_HOLD control): the rotate's COMMIT on `/adm` is held by the driver seam (`variant`)
+    past ADMIN_OP_S; the caller's deadline cancel is absorbed inside commit -> the start
+    fails VOICE_CREDENTIAL_UNCERTAIN through the STARTUP_FAILED drain; at the quiesce step
+    the operation is still pending and K_V excluded (second-session try-lock false); the row
+    is visible there only in after_ack.
+    released: released at quiesce -> the late durable result in the table (before_send:
+    committed after the release); quiesce completes in t_quiesce (not terminal); K_V held at
+    the lease step's start and free after the stop.
+    terminal: never released -> terminal POOL_NOT_QUIESCENT (recording fatal seam), op
+    pending, K_V retained; bounded cleanup releases afterwards (then durable).
+    Both: the next start retires the late row and its token is refused.
+    Mutant "cancellation inside commit treated as not-committed / connection closed early"
+    -> op not pending or K_V free at quiesce, or the late row left valid."""
+    inst = _install(pg, tmp_path)
+    line = _line(inst)
+    calls: list[tuple[Any, ...]] = []
+    seen: dict[str, Any] = {}
+    lc_ref: list[Any] = []
+    gate = _arm_commit_in_flight(monkeypatch, variant)
+
+    def fault(p: str, _info: Any) -> None:
+        if not lc_ref or lc_ref[0].voice is None:
+            return
+        lc = lc_ref[0]
+        if p == "b3.stop.quiesce":
+            seen["q_held"] = gate.held.is_set() and not gate.release.is_set()
+            seen["q_absorbed"] = gate.absorbed
+            seen["q_pending"] = len(lc.voice.ops.pending)
+            seen["q_kv_free"] = _kv_free(inst)
+            seen["q_row"] = str(lc.voice.credential_id) in _by_id(inst)
+            if outcome == "released":
+                gate.release.set()
+        elif p == "b3.stop.lease":
+            seen["l_kv_free"] = _kv_free(inst)
+            seen["l_row"] = str(lc.voice.credential_id) in _by_id(inst)
+
+    async def body() -> tuple[str, str, str]:
+        s.mod("hooks").FAULT = fault
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        lc_ref.append(lc)
+        try:
+            code = await asyncio.wait_for(_start_refused(lc), 120)
+            assert code == "VOICE_CREDENTIAL_UNCERTAIN", code
+            assert lc.state == "FAILED"
+            assert seen["q_held"] is True and seen["q_absorbed"] >= 1, seen
+            assert seen["q_pending"] >= 1 and seen["q_kv_free"] is False, seen
+            assert seen["q_row"] is (variant == "after_ack"), seen
+            fid = str(lc.voice.credential_id)
+            if outcome == "terminal":
+                assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
+                assert len(lc.voice.ops.pending) >= 1
+                assert lc.voice.kv is not None and lc.voice.kv.closed is False
+                assert await asyncio.to_thread(_kv_free, inst) is False   # K_V retained
+                assert (fid in _by_id(inst)) is (variant == "after_ack")
+            else:
+                assert calls == [], calls
+                assert gate.real_commit_done and lc.voice.ops.pending == set()
+                assert seen["l_kv_free"] is False and seen["l_row"] is True, seen
+                assert fid in _by_id(inst)                          # late durable result
+            return fid, str(lc.voice.token), _prefix_of(lc)
+        finally:
+            gate.release.set()
+            if lc.voice is not None:
+                await lc.voice.ops.join(5)
+                if outcome == "terminal" and lc.voice.kv is not None \
+                        and not lc.voice.kv.closed:
+                    await asyncio.wait_for(lc.voice.kv.lease_close(), 10)
+
+    fid, ftok, prefix = asyncio.run(body())
+    assert fid in _by_id(inst)                                  # durable in every variant
+    s.wait_for(lambda: _names(inst, prefix) == [], 30)
+    assert _kv_free(inst)
+    s.mod("hooks").FAULT = None
+
+    async def second() -> None:
+        async with e4.running(inst, profile=VOICE, app_name=APP + "2") as (lc2, _app):
+            rows = _by_id(inst)
+            new = rows[str(lc2.voice.credential_id)]
+            ended = rows[fid]["valid_until"]
+            assert ended is not None and ended <= new["valid_from"]
+            assert await _session_kind(lc2, ftok, line) == "UNAUTHENTICATED"
+            assert await _session_kind(lc2, lc2.voice.token, line) == "SESSION_OPEN"
+
+    asyncio.run(second())
+
+
+@pytest.mark.parametrize("variant", ["before_send", "after_ack"])
+@pytest.mark.parametrize("outcome", ["released", "terminal"])
+def test_cp7b_cred_revoke_commit_in_flight(pg: s.PgCluster, tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch, variant: str,
+                                           outcome: str) -> None:
+    """R5 (2.4, 3.4; distinct from the post-COMMIT TAIL_HOLD control): the revoke's COMMIT on
+    `/adm` is held by the driver seam past ADMIN_OP_S; the caller's deadline cancel is
+    absorbed inside commit -> VOICE_REVOKE_UNCERTAIN recorded and the drain continues to
+    quiesce; there the operation is still pending and K_V excluded; the end is visible there
+    only in after_ack.
+    released: released at quiesce -> the late durable end in the table (before_send:
+    committed after the release), drained, K_V held at the lease step's start, free after.
+    terminal: never released -> terminal POOL_NOT_QUIESCENT (recording fatal seam), op
+    pending, K_V retained; bounded cleanup releases afterwards (then durable).
+    The next start's token is the only valid one; the old token is refused.
+    Mutant "cancellation inside commit treated as not-committed / closed early" -> caught by
+    the pending / K_V assertions at quiesce."""
+    inst = _install(pg, tmp_path)
+    line = _line(inst)
+    calls: list[tuple[Any, ...]] = []
+    seen: dict[str, Any] = {}
+    gates: list[_CommitInFlight] = []
+
+    def ended(cid: str) -> bool:
+        return _by_id(inst)[cid]["valid_until"] is not None
+
+    async def body() -> tuple[str, str, str]:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        cid, tok = str(lc.voice.credential_id), str(lc.voice.token)
+
+        def fault(p: str, _info: Any) -> None:
+            if p == "b3.stop.quiesce":
+                seen["q_events"] = _revoke_events(lc)
+                seen["q_held"] = gates[0].held.is_set() and not gates[0].release.is_set()
+                seen["q_absorbed"] = gates[0].absorbed
+                seen["q_pending"] = len(lc.voice.ops.pending)
+                seen["q_kv_free"] = _kv_free(inst)
+                seen["q_ended"] = ended(cid)
+                if outcome == "released":
+                    gates[0].release.set()
+            elif p == "b3.stop.lease":
+                seen["l_kv_free"] = _kv_free(inst)
+                seen["l_ended"] = ended(cid)
+
+        gates.append(_arm_commit_in_flight(monkeypatch, variant))
+        s.mod("hooks").FAULT = fault
+        try:
+            res = await _stop(lc)
+            assert seen["q_events"] == ["VOICE_REVOKE_UNCERTAIN"], seen
+            assert seen["q_held"] is True and seen["q_absorbed"] >= 1, seen
+            assert seen["q_pending"] >= 1 and seen["q_kv_free"] is False, seen
+            assert seen["q_ended"] is (variant == "after_ack"), seen
+            if outcome == "terminal":
+                assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
+                assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
+                assert len(lc.voice.ops.pending) >= 1
+                assert lc.voice.kv is not None and lc.voice.kv.closed is False
+                assert await asyncio.to_thread(_kv_free, inst) is False   # K_V retained
+                assert ended(cid) is (variant == "after_ack")
+            else:
+                assert calls == [] and res.disposition == "drained", (calls, res)
+                assert _revoke_events(lc) == ["VOICE_REVOKE_UNCERTAIN"]
+                assert gates[0].real_commit_done and lc.voice.ops.pending == set()
+                assert seen["l_kv_free"] is False and seen["l_ended"] is True, seen
+            return cid, tok, _prefix_of(lc)
+        finally:
+            for g in gates:
+                g.release.set()
+            await lc.voice.ops.join(5)
+            if outcome == "terminal" and lc.voice.kv is not None and not lc.voice.kv.closed:
+                await asyncio.wait_for(lc.voice.kv.lease_close(), 10)
+
+    cid, tok, prefix = asyncio.run(body())
+    assert ended(cid)                                           # durable in every variant
+    s.wait_for(lambda: _names(inst, prefix) == [], 30)
+    assert _kv_free(inst)
+    s.mod("hooks").FAULT = None
+
+    async def second() -> None:
+        async with e4.running(inst, profile=VOICE, app_name=APP + "2") as (lc2, _app):
+            assert await _session_kind(lc2, tok, line) == "UNAUTHENTICATED"
+            assert await _session_kind(lc2, lc2.voice.token, line) == "SESSION_OPEN"
+            valid = [r for r in _creds(inst) if r["valid_until"] is None]
+            assert [r["credential_id"] for r in valid] == [str(lc2.voice.credential_id)]
+
+    asyncio.run(second())
+

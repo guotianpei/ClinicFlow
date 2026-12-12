@@ -587,7 +587,8 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
         await asyncio.sleep(0.1)
         assert in_session == ["first-start"]            # second has not touched the session
         assert not q.done()
-        assert len(sup.pending) == 1                    # the first operation is still owned
+        # the first operation is still owned (a design may also register the queued one)
+        assert len(sup.pending) >= 1 and any(not t.done() for t in sup.pending)
         tail.set()
         assert await asyncio.wait_for(q, 1) is True
         assert in_session == ["first-start", "first-end", "second"]
@@ -595,6 +596,100 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
         assert conn.closed is False
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("kind,op", [("kv", "fence"), ("taint", "taint_read")])
+def test_cp7b_u_retained_queued_deadline_from_call_entry_behind_abandoned_use(
+        kind: str, op: str) -> None:
+    """Codex 85951b50 R4: an active use whose caller was cancelled (not poisoned) holds its
+    tail far beyond the queued call's budget. The queued call must fail at its own budget
+    measured from CALL ENTRY, without the first tail being released, without running its body,
+    and poison the connection; the first operation stays owned. Mutant: the timeout started
+    only after the lock is acquired -> the queued call waits for the tail and misses the bound."""
+    adm = _m("vb_admin")
+
+    async def main() -> None:
+        sup = adm.OpSupervisor()
+        conn = _FakeConn()
+
+        async def connect(o: Any) -> _FakeConn:
+            return conn
+
+        rc = await adm.acquire(sup, kind, connect, 1, kind=kind)
+        tail = asyncio.Event()
+        started = asyncio.Event()
+        ran: list[str] = []
+
+        async def first(c: Any, o: Any) -> bool:
+            ran.append("first")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await tail.wait()                       # held far beyond the queued budget
+                raise
+            return True
+
+        async def queued(c: Any, o: Any) -> bool:
+            ran.append("queued")
+            return True
+
+        caller = asyncio.create_task(rc.use(op, first, 30))
+        await asyncio.wait_for(started.wait(), 1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert rc.poisoned is False                     # a caller cancel alone never poisons
+        t0 = time.monotonic()
+        with pytest.raises(adm.AdminDeadline):
+            await rc.use(op, queued, 0.2)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.2 + 0.15, elapsed            # bounded from call entry
+        assert not tail.is_set()                        # the first tail was never released
+        assert ran == ["first"]                         # the queued body never ran
+        assert rc.poisoned is True
+        assert any(not t.done() for t in sup.pending)   # the first operation still owned
+        assert conn.closed is False                     # kv: until lease; taint: after use
+        tail.set()
+        assert await sup.join(1.0) is True
+        assert conn.closed is (kind == "taint")
+
+    asyncio.run(main())
+
+
+def test_cp7b_u_retained_mutant_timeout_after_lock_discriminated() -> None:
+    """Control: a model that starts the queued call's timeout only after acquiring the
+    operation-owned lock waits for the held tail and overruns the 0.35 s bound asserted by the
+    row above."""
+    async def main() -> float:
+        lock = asyncio.Lock()
+        tail = asyncio.Event()
+
+        async def first() -> None:
+            async with lock:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await tail.wait()
+                    raise
+
+        t1 = asyncio.create_task(first())
+        await asyncio.sleep(0.01)
+        t1.cancel()                                     # caller-abandoned; tail held
+
+        async def queued() -> None:
+            async with lock:                            # timeout only after the lock
+                await asyncio.wait_for(asyncio.sleep(0), 0.2)
+
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.6, tail.set)
+        t0 = time.monotonic()
+        await queued()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+        return time.monotonic() - t0
+
+    assert asyncio.run(main()) > 0.35
 
 
 def test_cp7b_u_retained_deadline_poisons_queued_use_fails_closed() -> None:
@@ -823,13 +918,15 @@ def test_cp7b_u_seams_none_and_never_assigned_by_src() -> None:
     adm = _m("vb_admin")
     rt = _m("vb_runtime")
     assert adm.TAIL_HOLD is None and adm.BODY_HOLD is None and rt.BOOK_PAUSE is None
+    assert rt.GATEWAY_COMMIT_PAUSE is None
     # AST walk: assignments, annotated/augmented assignments, attribute targets, `global`
     # rebinding and setattr; the only permitted binding is each seam's own module-level
     # `NAME: ... = None`.
     import ast
 
-    seams = {"TAIL_HOLD", "BODY_HOLD", "BOOK_PAUSE"}
-    home = {"vb_admin.py": {"TAIL_HOLD", "BODY_HOLD"}, "vb_runtime.py": {"BOOK_PAUSE"}}
+    seams = {"TAIL_HOLD", "BODY_HOLD", "BOOK_PAUSE", "GATEWAY_COMMIT_PAUSE"}
+    home = {"vb_admin.py": {"TAIL_HOLD", "BODY_HOLD"},
+            "vb_runtime.py": {"BOOK_PAUSE", "GATEWAY_COMMIT_PAUSE"}}
     offenders: list[tuple[str, int]] = []
     for path in SRC.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))

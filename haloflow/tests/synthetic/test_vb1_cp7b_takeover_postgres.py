@@ -25,25 +25,36 @@ Rows -> design:
   "Backend loss before detection" (stop within lease_check_s + FENCE_S, from the book's fence
   or the watcher's kv check); L2 starts and is not required to stop
 - test_cp7b_takeover_l1_reconnect_between_l2_samples ......... 8 "L1 reconnection" / 2.1 (b)
+- test_cp7b_takeover_old_token_new_request_refused_after_rotation  2.1 rotation (R1 independent)
 - test_cp7b_takeover_inflight_kill_at_pause[after_b1|after_taint|after_fence]
   ............................................................. 8 "Multiple in-flight" / 2.1 (b),
   L2 books the SAME slots (adapter book -> OCCUPIED, no L2 write) and a different slot (booked),
-  stale-positive residual (after_fence), accepted branches, immutable responses, no resend
+  stale-positive residual (after_fence), accepted branches settled by L2's R + late after a
+  labelled lease-age FIXTURE, immutable responses/outcomes, no resend
 - test_cp7b_takeover_kill_before_fence_reaches_server ........ 8 "Both sides" (negative side)
 - test_cp7b_takeover_kill_after_positive_fence_residual ...... 8 "Both sides" (residual side)
 - test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied ... 8 "Both sides" (L2 taint after B1)
 - test_cp7b_takeover_l2_taint_before_l1_b1_commit_l2_writes . 8 "Both sides" (L2 taint before B1)
 
+Post-takeover B1 ordering (R1). L2's rotation ends L1's credential, so a NEW L1 request after it
+is refused at `_lookup` (own row). The reconnect and both l2_taint rows therefore admit L1's book
+BEFORE L2 exists and hold it inside its B1 transaction with the contract seam
+`vb_runtime.GATEWAY_COMMIT_PAUSE("m05_vb_book_intent")` (both authentication points passed, COMMIT
+not sent). Only L1's named retained backends are terminated (`/kv`; plus `/taint`, `/lease` in the
+reconnect row); the pool backend `<app>/v<L1>` that is 'idle in transaction' is asserted alive.
+L2 then starts (rotation; its initial taint read cannot see the uncommitted INTENT) and the rows
+release the commit at the stated barrier, proving the order server-side (op visibility) first.
+
 Mutants (design 8 "R3 takeover"):
 - M1 fence check removed AND per-book taint made one-time (startup only): DECIDING via
-  test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied. In that row L2 starts (startup taint
-  read) BEFORE L1's B1 for X; under M1 neither lifespan re-reads the taint nor fences, so L2
-  inserts X when released and L1 (pool reconnected, B1 committed, its watcher at 30 s) inserts
-  X too -> the row's "L2 refuses" assertion and "no slot active in both simulators" fail (the
-  model's double-write control trace, 9 R3b, is the same shape). Not claimed for the other rows:
-  l2_taint_before_* also fails under M1, but possibly at its `after_taint` barrier (a mutant may
-  drop that seam call with the read), and the inflight rows commit L1's B1 before L2's startup
-  read, so L2 refuses and no double write is reachable there.
+  test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied. There L1's B1 for X is admitted before
+  L2 exists and commits after L2's B1 (L2 paused at after_b1), both startup taint reads missing it.
+  Under M1 neither lifespan re-reads the taint nor fences: L2 inserts X when released, and L1
+  (B1 committed, watcher at 30 s) inserts X too -> "L2 refuses", "L1 refuses" and "no slot active
+  in both simulators" fail (the model's double-write trace, 9 R3b). Not claimed elsewhere:
+  l2_taint_before_* may fail at its `after_taint` barrier (a mutant may drop that seam call with
+  the read); the reconnect row's L1 has no taint session and a dead kv either way; the inflight
+  rows commit L1's B1 before L2's startup read, so L2 refuses there.
 - M2 fence check removed ALONE: NON-DECIDING for the safety property. The per-book taint read
   is independently sufficient (write-then-read, 2.1 (b) argument 1): every L1 write is preceded
   by its committed B1 and a fresh read, and L1's killed `taint` session answers Unknown
@@ -62,9 +73,10 @@ Mutants (design 8 "R3 takeover"):
   test_vb1_cp7b_lifecycle_postgres.py::test_cp7b_lc_f1_kv_poisoned_held_until_lease_step
   (BODY_HOLD delays the fence past FENCE_S).
 - M5 the taint read reusing an older snapshot (stale retained read): DECIDING via
-  test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied (L2's in-book read must see L1's
-  INTENT committed after L2's startup read; a stale snapshot lets L2 insert while L1's op
-  stands -> the row's "L2 refuses" assertion fails).
+  test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied (L2's in-book read follows L1's B1
+  COMMIT, which follows L2's startup read and L2's own B1, order asserted at the barriers; a
+  stale snapshot lets L2 insert while L1's op stands -> the row's "L2 refuses" assertion fails;
+  L1 is still refused by its negative fence, so the failure is L2's write alone).
 """
 
 from __future__ import annotations
@@ -137,6 +149,24 @@ async def _child(cfg: dict[str, Any]) -> dict[str, Any]:
             _atomic(bar / f"{tag}.released", {"t": time.time()})
 
     vb_runtime.BOOK_PAUSE = book_pause
+    commit_armed = set(cfg.get("commit_pause", []))
+    commit_counts: dict[str, int] = {}
+
+    async def commit_pause(fn: str) -> None:
+        """Contract seam GATEWAY_COMMIT_PAUSE(fn): inside the guarded gateway transaction, after
+        `fn` returned and BEFORE its COMMIT. Files `commit-<fn>#<n>.reached|.go|.released`."""
+        commit_counts[fn] = commit_counts.get(fn, 0) + 1
+        tag = f"commit-{fn}#{commit_counts[fn]}"
+        if tag in commit_armed:
+            _atomic(bar / f"{tag}.reached", {"t": time.time(), "pid": os.getpid()})
+            deadline = time.time() + 120
+            while not (bar / f"{tag}.go").exists():
+                if time.time() > deadline:
+                    os._exit(98)
+                await asyncio.sleep(0.02)
+            _atomic(bar / f"{tag}.released", {"t": time.time()})   # just before COMMIT
+
+    vb_runtime.GATEWAY_COMMIT_PAUSE = commit_pause
     hold = cfg.get("fault_pause", "")
 
     def fault(point: str, info: Any) -> None:
@@ -402,6 +432,11 @@ class Life:
     def is_stopping(self) -> bool:
         return (self.bar / "stopping.json").exists()
 
+    def halt(self, timeout: float = 120) -> dict[str, Any]:
+        """Stop the lifecycle but keep command service (its simulator memory stays readable)."""
+        (self.bar / "stop").touch()
+        return _wait_file(self.proc, self.bar / "result.json", timeout)
+
     def stop(self, timeout: float = 120) -> dict[str, Any]:
         (self.bar / "stop").touch()
         try:
@@ -429,12 +464,14 @@ def _quit_all(timeout: float = 30) -> None:
 
 
 def spawn(inst: b3.Install, name: str, *, pause: tuple[str, ...] = (), fault_pause: str = "",
-          lease_check_s: int = 30, crash_at: str = "") -> Life:
+          lease_check_s: int = 30, crash_at: str = "",
+          commit_pause: tuple[str, ...] = ()) -> Life:
     bar = inst.tmp / f"bar-{name}"
     (bar / "cmd").mkdir(parents=True)
     (bar / "res").mkdir(parents=True)
     payload = json.dumps({"bar": str(bar), "environ": inst.env, "app": name,
                           "src": str(s.SRC), "pause": list(pause), "fault_pause": fault_pause,
+                          "commit_pause": list(commit_pause),
                           "lease_check_s": lease_check_s, "crash_at": crash_at})
     env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": os.environ.get("LC_ALL") or "C"}
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), payload],
@@ -507,6 +544,190 @@ def assert_no_double(l1: Life, l2: Life) -> tuple[dict[str, Any], dict[str, Any]
 
 def terminal_responses(inst: b3.Install, worker: str) -> dict[str, str]:
     return {r[0]: r[4] for r in ops(inst, worker) if r[4] is not None}
+
+
+B1_FN = "m05_vb_book_intent"
+B1_HELD = f"commit-{B1_FN}#1"
+
+
+def kill_named(inst: b3.Install, life: Life, suffixes: tuple[str, ...]) -> None:
+    """pg_terminate_backend on the EXACT names `<app>/v<L><sfx>` only (never the pool `<app>/v<L>`
+    backend holding the paused B1 transaction); waits until none of them remains."""
+    names = [life.names + sfx for sfx in suffixes]
+    with inst.c.connect("postgres") as a:
+        a.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                  " WHERE application_name = ANY(%s)", (names,))
+    for n in names:
+        s.wait_for(lambda n=n: b3.backends(inst, n) == [], 30)
+
+
+def b1_holder(inst: b3.Install, life: Life) -> list[int]:
+    """Pool backends of L1 (`<app>/v<L>` exactly) sitting 'idle in transaction': the B1 held at
+    GATEWAY_COMMIT_PAUSE (the gateway function returned; COMMIT not yet sent)."""
+    with inst.c.connect("postgres") as a:
+        return [int(r[0]) for r in a.execute(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = %s"
+            " AND state = 'idle in transaction' ORDER BY pid", (life.names,)).fetchall()]
+
+
+def _l1_b1_held(inst: b3.Install, tag: str, kill: tuple[str, ...],
+                l2_pause: tuple[str, ...] = ()) -> tuple[Life, Life, dict[str, Any],
+                                                         dict[str, Any], int]:
+    """L1 books X with its ORIGINAL credential: both authentication points (_lookup, B1) pass and
+    B1 is held inside its transaction at GATEWAY_COMMIT_PAUSE (uncommitted). Then only `kill`
+    backends die (not the B1 holder), K_V frees and L2 starts (rotation ends L1's credential; L2's
+    initial taint read cannot see the uncommitted INTENT). Returns (l1, l2, l1 offers, X, k1)."""
+    l1 = started(spawn(inst, f"tk-{tag}1", commit_pause=(B1_HELD,)))
+    w1 = l1.info["worker_id"]
+    o1 = l1.do("offers", caller="P1")
+    assert o1["offers"], o1
+    x = o1["offers"][0]
+    k1 = l1.send("book", session_id=o1["session_id"], offer=x)
+    l1.reached(B1_HELD)
+    assert ops(inst, w1) == []                         # B1 not committed: invisible to others
+    holder = b1_holder(inst, l1)
+    assert len(holder) == 1, holder
+    kill_named(inst, l1, kill)
+    assert b1_holder(inst, l1) == holder               # the B1 transaction survived the kills
+    s.wait_for(lambda: kv_free(inst), 30)
+    before = integrations(inst)
+    l2 = started(spawn(inst, f"tk-{tag}2", pause=l2_pause))
+    after = integrations(inst)
+    assert len(after) == len(before) + 1, (before, after)     # L2 rotated
+    old = {r[0]: r for r in after}[before[-1][0]]
+    assert old[2] is not None, old                     # L1's credential has an end
+    assert ops(inst, w1) == [] and b1_holder(inst, l1) == holder   # still held, uncommitted
+    return l1, l2, o1, x, k1
+
+
+def wait_l1_commit(inst: b3.Install, l1: Life, x: dict[str, Any]) -> tuple[Any, ...]:
+    """Release the held B1 and wait until its INTENT is visible (committed) server-side."""
+    w1 = l1.info["worker_id"]
+    l1.go(B1_HELD)
+    s.wait_for(lambda: len(ops(inst, w1)) == 1, 30)
+    (op,) = ops(inst, w1)
+    assert op[5] == x["slot_ref"], op
+    return op
+
+
+# ----------------------------------------------------------------- settlement (R6) helpers
+
+def op_rows(inst: b3.Install, worker: str) -> list[dict[str, Any]]:
+    cols = ("op_id", "session_id", "state", "appointment_ref", "response_json", "lease_owner")
+    rows = inst.admin(f"SELECT op_id::text, session_id::text, state, appointment_ref,"
+                      f" response_json, lease_owner FROM {inst.schema}.m05_vb_operations"
+                      f" WHERE clinic_id = %s AND origin_worker = %s ORDER BY created_at, op_id",
+                      (CLINIC, worker))
+    return [dict(zip(cols, r, strict=True)) for r in rows]
+
+
+def session_of(inst: b3.Install, sid: str) -> dict[str, Any]:
+    cols = ("status", "active_op_id", "last_op_id", "outcome_mode", "finalized_at")
+    (r,) = inst.admin(f"SELECT status, active_op_id::text, last_op_id::text, outcome_mode,"
+                      f" finalized_at FROM {inst.schema}.m05_vb_call_sessions"
+                      f" WHERE session_id = %s", (sid,))
+    return dict(zip(cols, r, strict=True))
+
+
+def items_of(inst: b3.Install, sid: str) -> set[tuple[str, str, Any]]:
+    return {(str(r[0]), str(r[1]), r[2]) for r in inst.admin(
+        f"SELECT reason, discriminator, appointment_ref FROM {inst.schema}.m05_vb_items"
+        f" WHERE session_id = %s", (sid,))}
+
+
+def obs_of(inst: b3.Install, op_id: str) -> list[tuple[Any, ...]]:
+    return inst.admin(f"SELECT kind, appointment_ref, status, disposition"
+                      f" FROM {inst.schema}.m05_vb_late_observations WHERE op_id = %s"
+                      f" ORDER BY obs_id", (op_id,))
+
+
+def settle_snapshot(inst: b3.Install, worker: str) -> dict[str, Any]:
+    """Whole rows a later transition must not change: L1's ops, their sessions, items, LOs."""
+    out: dict[str, Any] = {}
+    for op in op_rows(inst, worker):
+        sid = op["session_id"]
+        out[op["op_id"]] = {
+            "op": inst.admin(f"SELECT to_jsonb(o)::text FROM {inst.schema}.m05_vb_operations o"
+                             f" WHERE op_id = %s", (op["op_id"],)),
+            "session": inst.admin(f"SELECT to_jsonb(s)::text FROM"
+                                  f" {inst.schema}.m05_vb_call_sessions s WHERE session_id = %s",
+                                  (sid,)),
+            "items": sorted(map(str, items_of(inst, sid))), "obs": obs_of(inst, op["op_id"])}
+    return out
+
+
+def lease_age_fixture(inst: b3.Install, worker: str) -> None:
+    """FIXTURE (labelled, R6): age every non-terminal lease of `worker`'s ops and every PENDING
+    late observation of them into the past, so the successor's R and late loops are ELIGIBLE now
+    (instead of waiting 30 s plus backoff). Applied only after L1 is stopped (quiescent)."""
+    inst.admin(f"UPDATE {inst.schema}.m05_vb_operations SET lease_until = now() - interval"
+               f" '1 day' WHERE origin_worker = %s AND state IN ('INTENT', 'UNKNOWN', 'WRITTEN')",
+               (worker,))
+    inst.admin(f"UPDATE {inst.schema}.m05_vb_late_observations AS b SET lease_until = now()"
+               f" - interval '1 day' FROM {inst.schema}.m05_vb_operations AS o"
+               f" WHERE b.op_id = o.op_id AND o.origin_worker = %s AND b.status = 'PENDING'",
+               (worker,))
+
+
+def run_ok(life: Life, loop: str) -> None:
+    r = life.do("run_once", loop=loop)
+    assert r == {"ok": True}, (loop, r)                # the child returns {"error": ...} on raise
+
+
+def lo_expect(state: str, op_ref: Any, op_id: str, kind: str,
+              obs_ref: Any) -> tuple[str, tuple[str, str] | None]:
+    """test_vb1_late_postgres.py::LO_ROWS (LO1-LO7) -> (disposition, item)."""
+    if kind == "UNKNOWN":
+        return "NO_INFO", None
+    if kind in ("CONFLICT", "REJECTED"):
+        return ("DIVERGENT", ("late_result_contradiction", op_id)) if state == "VERIFIED" \
+            else ("NO_EFFECT", None)
+    assert kind == "BOOKED", kind
+    if obs_ref == op_ref and state == "VERIFIED":
+        return "CONSISTENT", None
+    if obs_ref == op_ref and op_ref is not None:      # UNRESOLVED from WRITTEN
+        return "KNOWN_UNRESOLVED", None
+    return ("DIVERGENT" if state == "VERIFIED" else "LATE_WRITE"), \
+        ("late_write_after_resolution", str(obs_ref))
+
+
+def assert_settled(inst: b3.Install, op: dict[str, Any], w1: str, w2: str,
+                   l1_refs: set[str]) -> None:
+    """The concrete accepted final form of one L1 op after L1 stopped and L2's R + late ran
+    (committed m05: F-unres -> UNRESOLVED / OP_UNRESOLVED / PENDING_STAFF; F-ok -> VERIFIED /
+    OP_BOOKED / BOOKED_VERIFIED; design 4.3: foreign INTENT/UNKNOWN -> write_unconfirmed_ambiguous,
+    foreign WRITTEN -> write_unconfirmed_readback)."""
+    op_id, sid, state, ref = op["op_id"], op["session_id"], op["state"], op["appointment_ref"]
+    assert state in ("UNRESOLVED", "VERIFIED"), op
+    assert op["response_json"] is not None, op
+    resp = json.loads(op["response_json"])
+    assert resp["op_id"] == op_id, resp
+    assert resp["kind"] == ("OP_BOOKED" if state == "VERIFIED" else "OP_UNRESOLVED"), resp
+    sess = session_of(inst, sid)
+    assert sess["status"] == ("BOOKED_VERIFIED" if state == "VERIFIED" else "PENDING_STAFF"), sess
+    assert sess["active_op_id"] is None and sess["last_op_id"] == op_id, sess
+    assert sess["outcome_mode"] == "SIMULATED" and sess["finalized_at"] is not None, sess
+    expected: set[tuple[str, str]] = set()
+    if state == "VERIFIED":                            # only L1 can read its own generic ref
+        assert op["lease_owner"] == w1 and ref in l1_refs, op
+    else:
+        got = {(r, d) for r, d, _ in items_of(inst, sid) if r.startswith("write_unconfirmed")}
+        if op["lease_owner"] == w2:                    # resolved by L2's R: foreign effects
+            want = "write_unconfirmed_readback" if ref is not None \
+                else "write_unconfirmed_ambiguous"
+            assert got == {(want, "")}, (op, got)
+        else:                                          # L1 resolved it in-request
+            assert op["lease_owner"] == w1, op
+            allowed = ({("write_unconfirmed_readback", "")} if ref is not None else
+                       {("write_unconfirmed_ambiguous", ""), ("write_unconfirmed_none_found", "")})
+            assert len(got) == 1 and got <= allowed, (op, got)
+        expected |= got
+    for kind, obs_ref, status, disposition in obs_of(inst, op_id):
+        want_d, item = lo_expect(state, ref, op_id, str(kind), obs_ref)
+        assert (status, disposition) == ("PROCESSED", want_d), (op, kind, obs_ref, disposition)
+        if item is not None:
+            expected.add(item)
+    assert {(r, d) for r, d, _ in items_of(inst, sid)} == expected, (op, items_of(inst, sid))
 
 
 # =============================================================================== rows
@@ -590,27 +811,62 @@ def test_cp7b_takeover_all_backend_loss_l1_generic_and_stops(
 
 
 def test_cp7b_takeover_l1_reconnect_between_l2_samples(pg: s.PgCluster, tmp_path: Path) -> None:
-    """8 L1 reconnection: after the loss and L2's acquisition, L1's pool reconnects and commits
-    B1 for slot X -> no L1 simulator write; L2's taint covers X (never offered, no L2 write)."""
+    """8 L1 reconnection: L1's book for X is admitted (both authentication points passed) and held
+    inside B1 before COMMIT (GATEWAY_COMMIT_PAUSE); L1's `/kv`, `/taint`, `/lease` die (the pool
+    backend holding B1 survives); L2 acquires and rotates. Released, L1's B1 commits AFTER L2's
+    acquisition -> no L1 simulator write (its taint session is gone and its fence is negative;
+    which check refuses first is not pinned) and L1 stops RUNTIME_LEASE_LOST; L2's per-call taint
+    now covers X: not offered, and L2's adapter book of X answers OCCUPIED with no L2 write."""
     inst = _install(pg, tmp_path)
-    l1 = started(spawn(inst, "tk-d1", pause=("after_b1#1",)))
-    o1 = l1.do("offers", caller="P1")
-    x = o1["offers"][0]
-    kill_all(inst, l1)
-    s.wait_for(lambda: kv_free(inst), 30)
-    l2 = started(spawn(inst, "tk-d2"))
-    k = l1.send("book", session_id=o1["session_id"], offer=x)
-    l1.reached("after_b1#1")                           # L1's B1 committed over a new connection
-    l1_ops = ops(inst, l1.info["worker_id"])
-    assert [op[1] for op in l1_ops] == ["INTENT"] and l1_ops[0][5] == x["slot_ref"], l1_ops
-    l1.go("after_b1#1")
-    r = l1.res(k)
+    fence_s = float(_m("vb_admin").FENCE_S)
+    l1, l2, o1, x, k1 = _l1_b1_held(inst, "d", ("/kv", "/taint", "/lease"))
+    w1 = l1.info["worker_id"]
+    calls1 = int(l1.do("sim")["book_calls"])
+    s2_before = l2.do("sim")
+    op = wait_l1_commit(inst, l1, x)                   # B1 committed after L2's acquisition
+    assert op[1] in ("INTENT", "UNKNOWN", "UNRESOLVED"), op
+    r = l1.res(k1)
     assert r["kind"] in NO_WRITE_KINDS, r
-    assert offer_key(x) not in keys(l1.do("sim"))
+    s1 = l1.do("sim")
+    assert offer_key(x) not in keys(s1) and int(s1["book_calls"]) == calls1, s1
+    assert all(q[1] not in ("WRITTEN", "VERIFIED") for q in ops(inst, w1)), ops(inst, w1)
+    st = l1.stopping(timeout=30 + fence_s + 10)        # default lease_check_s (30) + FENCE_S
+    assert st["stop_code"] == "RUNTIME_LEASE_LOST", st
     o2 = l2.do("offers", caller="P2")
-    assert x["slot_ref"] not in {o["slot_ref"] for o in o2["offers"]}
-    assert offer_key(x) not in keys(l2.do("sim"))
+    assert x["slot_ref"] not in {o["slot_ref"] for o in o2["offers"]}, o2
+    rx = l2.do("adapter_book", slot_ref=x["slot_ref"], visit_type_id=x["visit_type_id"],
+               patient="P2")
+    assert rx.get("kind") == "OCCUPIED", rx            # L2's per-book taint sees L1's INTENT
+    s2 = l2.do("sim")
+    assert keys(s2) == keys(s2_before) and s2["book_calls"] == s2_before["book_calls"], s2
     assert_no_double(l1, l2)
+    assert not l2.is_stopping()
+    l2.stop()
+
+
+def test_cp7b_takeover_old_token_new_request_refused_after_rotation(
+        pg: s.PgCluster, tmp_path: Path) -> None:
+    """R1 independent row: after L2's rotation ends L1's credential, a NEW L1 book with the old
+    token is refused at authentication (_lookup: 401 UNAUTHENTICATED), with no B1 (no new
+    m05_vb_operations row) and no simulator call."""
+    inst = _install(pg, tmp_path)
+    l1 = started(spawn(inst, "tk-o1"))
+    o1 = l1.do("offers", caller="P1")
+    assert o1["offers"], o1
+    kill_named(inst, l1, ("/kv",))
+    s.wait_for(lambda: kv_free(inst), 30)
+    before = integrations(inst)
+    l2 = started(spawn(inst, "tk-o2"))
+    after = integrations(inst)
+    assert len(after) == len(before) + 1, (before, after)
+    ended = {row[0]: row for row in after}[before[-1][0]][2]
+    assert ended is not None, after                    # L1's credential ended by the rotation
+    ops_before, s1_before = ops(inst), l1.do("sim")
+    r = l1.do("book", session_id=o1["session_id"], offer=o1["offers"][0])
+    assert (r["status"], r["kind"]) == (401, "UNAUTHENTICATED"), r
+    assert ops(inst) == ops_before                     # no B1
+    s1 = l1.do("sim")
+    assert s1["book_calls"] == s1_before["book_calls"] and keys(s1) == keys(s1_before), s1
     l2.stop()
 
 
@@ -661,20 +917,37 @@ def test_cp7b_takeover_inflight_kill_at_pause(pg: s.PgCluster, tmp_path: Path,
     else:
         assert not {offer_key(a), offer_key(b)} & keys(s1), s1
     assert offer_key(d) in keys(s2) and not {offer_key(a), offer_key(b)} & keys(s2)
-    worker = l1.info["worker_id"]
-    l1_ops = ops(inst, worker)
-    assert len(l1_ops) == 2 and all(op[1] in OP_STATES for op in l1_ops), l1_ops
+    w1, w2 = l1.info["worker_id"], l2.info["worker_id"]
+    l1.halt()                                          # L1 quiescent; its simulator still served
+    s1 = l1.do("sim")
+    l1_calls = int(s1["book_calls"])
+    want_calls = int(s1_before["book_calls"]) + (2 if point == "after_fence" else 0)
+    assert l1_calls == want_calls, (s1, s1_before)     # one book per residual op, else none
+    l1_ops = op_rows(inst, w1)
+    assert len(l1_ops) == 2, l1_ops
+    assert {op["op_id"] for op in l1_ops} == {r[0] for r in ops(inst, w1)}
     refs = {x["ref"] for x in s1["active"]}
     for op in l1_ops:
-        if op[1] in ("WRITTEN", "VERIFIED"):
-            assert op[3] in refs, op                   # never a fabricated reference
-    assert s1["book_calls"] <= len(l1_ops)            # no resend
-    frozen = terminal_responses(inst, worker)
-    l2.do("run_once", loop="recover")
-    l2.do("run_once", loop="late")
-    after = terminal_responses(inst, worker)
-    assert all(after[k] == v for k, v in frozen.items()), "a stored response changed"
-    assert l2.do("sim")["book_calls"] == l2_calls      # R never books (no resend by L2)
+        if op["appointment_ref"] is not None:
+            assert op["appointment_ref"] in refs, op   # never a fabricated reference
+    lease_age_fixture(inst, w1)                        # FIXTURE: R and late eligible now
+    run_ok(l2, "recover")
+    run_ok(l2, "recover")                              # a second pass: one op per claim at most
+    run_ok(l2, "late")
+    l1_ops = op_rows(inst, w1)
+    for op in l1_ops:
+        if point != "after_fence":
+            assert op["appointment_ref"] is None, op   # no L1 write existed to record
+        assert_settled(inst, op, w1, w2, refs)
+    frozen = terminal_responses(inst, w1)
+    assert len(frozen) == 2, frozen                    # NONEMPTY: both ops terminal and stored
+    snap = settle_snapshot(inst, w1)
+    for loop in ("recover", "late", "abandon"):        # later transitions change nothing
+        run_ok(l2, loop)
+    assert terminal_responses(inst, w1) == frozen, "a stored response changed"
+    assert settle_snapshot(inst, w1) == snap, "an outcome, pointer, item or LO changed"
+    assert int(l1.do("sim")["book_calls"]) == l1_calls    # no resend on L1's lifespan
+    assert int(l2.do("sim")["book_calls"]) == l2_calls    # R never books (no resend by L2)
     assert_no_double(l1, l2)
     l2.stop()
 
@@ -723,64 +996,100 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     (op,) = ops(inst, l1.info["worker_id"])
     assert op[1] in OP_STATES and op[1] != "FAILED", op
     assert_no_double(l1, l2)
+    # R6: settle through the accepted branches and prove immutability (as the in-flight row)
+    w1, w2 = l1.info["worker_id"], l2.info["worker_id"]
+    l1.halt()
+    s1 = l1.do("sim")
+    l1_calls = int(s1["book_calls"])
+    l2_calls = int(l2.do("sim")["book_calls"])
+    refs = {a["ref"] for a in s1["active"]}
+    lease_age_fixture(inst, w1)                        # FIXTURE: R and late eligible now
+    run_ok(l2, "recover")
+    run_ok(l2, "recover")
+    run_ok(l2, "late")
+    (op_row,) = op_rows(inst, w1)
+    assert op_row["appointment_ref"] in refs, op_row  # the residual write is recorded, never fabricated
+    assert_settled(inst, op_row, w1, w2, refs)
+    frozen = terminal_responses(inst, w1)
+    assert len(frozen) == 1, frozen                    # NONEMPTY
+    snap = settle_snapshot(inst, w1)
+    for loop in ("recover", "late", "abandon"):
+        run_ok(l2, loop)
+    assert terminal_responses(inst, w1) == frozen, "a stored response changed"
+    assert settle_snapshot(inst, w1) == snap, "an outcome, pointer, item or LO changed"
+    assert int(l1.do("sim")["book_calls"]) == l1_calls
+    assert int(l2.do("sim")["book_calls"]) == l2_calls
+    assert_no_double(l1, l2)
     l2.stop()
 
 
-def _l2_with_offer_on_l1_slot(inst: b3.Install, tag: str,
-                              l2_pause: str) -> tuple[Life, Life, dict[str, Any], dict[str, Any],
-                                                      dict[str, Any]]:
-    """L1 holds an offer for X; all L1 backends die; L2 starts (no L1 op yet, so X is offered to
-    L2 too). Returns (l1, l2, l1 offers, l2 offers, X as offered to L2)."""
-    l1 = started(spawn(inst, f"tk-{tag}1", pause=("after_b1#1",)))
-    o1 = l1.do("offers", caller="P1")
-    kill_all(inst, l1)
-    s.wait_for(lambda: kv_free(inst), 30)
-    l2 = started(spawn(inst, f"tk-{tag}2", pause=(l2_pause,)))
+def _l2_on_l1_held_slot(inst: b3.Install, tag: str, l2_pause: str) -> tuple[
+        Life, Life, dict[str, Any], int, dict[str, Any], int]:
+    """L1's B1 for X held uncommitted (only `/kv` killed: L1's taint session stays alive); L2
+    starts, X is still offered to L2 (its taint cannot see the uncommitted INTENT), and L2 books
+    X up to `l2_pause` (L2's B1 COMMITTED). Server-side order evidence: L2's INTENT visible,
+    L1's not. Returns (l1, l2, X, k1, X as offered to L2, k2)."""
+    l1, l2, _o1, x, k1 = _l1_b1_held(inst, tag, ("/kv",), (l2_pause,))
     o2 = l2.do("offers", caller="P2")
-    x2 = next(q for q in o2["offers"] if q["slot_ref"] == o1["offers"][0]["slot_ref"])
-    return l1, l2, o1, o2, x2
+    x2 = next((q for q in o2["offers"] if q["slot_ref"] == x["slot_ref"]), None)
+    assert x2 is not None, ("X not offered to L2 while L1's B1 is uncommitted", o2)
+    k2 = l2.send("book", session_id=o2["session_id"], offer=x2)
+    l2.reached(l2_pause)
+    l2_ops = ops(inst, l2.info["worker_id"])
+    assert [(q[1], q[5]) for q in l2_ops] == [("INTENT", x["slot_ref"])], l2_ops
+    assert ops(inst, l1.info["worker_id"]) == []       # L1's B1 still uncommitted
+    return l1, l2, x, k1, x2, k2
 
 
 def test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied(
         pg: s.PgCluster, tmp_path: Path) -> None:
-    """8 Both sides: L2's in-book taint read AFTER L1's B1 commit sees L1's INTENT -> L2
-    OCCUPIED (no write); L1 (dead taint session or L2's intent) does not write either."""
+    """8 Both sides (L2 taint AFTER L1's B1 commit). Order, proven server-side before outcomes:
+    L2's B1 commits (L2 paused at after_b1) -> L1's held B1 commits (visible) -> L2 released, so
+    L2's per-book taint read follows L1's commit -> L2 OCCUPIED, no L2 write. L1 (taint session
+    alive, or reconnected) sees L2's committed INTENT and its fence is negative -> no L1 write.
+    No slot is active in both simulators. Deciding for M1 and M5 (module docstring)."""
     inst = _install(pg, tmp_path)
-    l1, l2, o1, o2, x2 = _l2_with_offer_on_l1_slot(inst, "h", "after_b1#1")
-    k2 = l2.send("book", session_id=o2["session_id"], offer=x2)
-    l2.reached("after_b1#1")                           # L2's B1 committed, taint not yet read
-    k1 = l1.send("book", session_id=o1["session_id"], offer=o1["offers"][0])
-    l1.reached("after_b1#1")                           # L1's B1 committed after L2's
+    l1, l2, x, k1, x2, k2 = _l2_on_l1_held_slot(inst, "h", "after_b1#1")
+    s1_0, s2_0 = l1.do("sim"), l2.do("sim")
+    wait_l1_commit(inst, l1, x)                        # L1's INTENT now visible (committed)
+    assert not (l2.bar / "after_b1#1.released").exists()   # L2 still before its taint read
+    t_commit = float(json.loads((l1.bar / f"{B1_HELD}.released").read_text())["t"])
     l2.go("after_b1#1")
+    t_l2 = float(_wait_file(l2.proc, l2.bar / "after_b1#1.released")["t"])
+    assert t_commit < t_l2, (t_commit, t_l2)           # barrier order: L1 commit, then L2 taint
     r2 = l2.res(k2)
     assert r2["kind"] in NO_WRITE_KINDS, r2
-    assert offer_key(x2) not in keys(l2.do("sim"))
-    l1.go("after_b1#1")
     r1 = l1.res(k1)
     assert r1["kind"] in NO_WRITE_KINDS, r1
-    assert offer_key(x2) not in keys(l1.do("sim"))
-    assert_no_double(l1, l2)
+    s1, s2 = assert_no_double(l1, l2)
+    assert offer_key(x) not in keys(s1) and offer_key(x2) not in keys(s2), (s1, s2)
+    assert s1["book_calls"] == s1_0["book_calls"] and s2["book_calls"] == s2_0["book_calls"]
+    for w in (l1.info["worker_id"], l2.info["worker_id"]):
+        assert all(q[1] not in ("WRITTEN", "VERIFIED") for q in ops(inst, w)), ops(inst, w)
     l2.stop()
 
 
 def test_cp7b_takeover_l2_taint_before_l1_b1_commit_l2_writes(
         pg: s.PgCluster, tmp_path: Path) -> None:
-    """8 Both sides: L2's in-book taint read BEFORE L1's B1 commit is clean -> L2 writes X; L1
-    then commits B1 and must not write X (control for the after-commit row)."""
+    """8 Both sides (L2 taint BEFORE L1's B1 commit; control for the row above): L2's B1 commits
+    and its taint reads clean (L2 paused at after_taint) -> L1's held B1 commits -> L1's taint
+    sees L2's INTENT -> OCCUPIED, no L1 write -> L2 released: fence positive, L2 writes X."""
     inst = _install(pg, tmp_path)
-    l1, l2, o1, o2, x2 = _l2_with_offer_on_l1_slot(inst, "i", "after_taint#1")
-    k2 = l2.send("book", session_id=o2["session_id"], offer=x2)
-    l2.reached("after_taint#1")
-    k1 = l1.send("book", session_id=o1["session_id"], offer=o1["offers"][0])
-    l1.reached("after_b1#1")
+    l1, l2, x, k1, x2, k2 = _l2_on_l1_held_slot(inst, "i", "after_taint#1")
+    s1_0 = l1.do("sim")
+    wait_l1_commit(inst, l1, x)
+    r1 = l1.res(k1)
+    assert r1["kind"] in NO_WRITE_KINDS, r1
+    s1 = l1.do("sim")
+    assert offer_key(x) not in keys(s1) and s1["book_calls"] == s1_0["book_calls"], s1
+    assert not (l2.bar / "after_taint#1.released").exists()   # L2 held throughout
     l2.go("after_taint#1")
     r2 = l2.res(k2)
     assert r2["kind"] == "OP_BOOKED", r2
     assert offer_key(x2) in keys(l2.do("sim"))
-    l1.go("after_b1#1")
-    r1 = l1.res(k1)
-    assert r1["kind"] in NO_WRITE_KINDS, r1
-    assert offer_key(x2) not in keys(l1.do("sim"))
+    (op2,) = ops(inst, l2.info["worker_id"])
+    assert op2[1] == "VERIFIED", op2
+    assert all(q[1] not in ("WRITTEN", "VERIFIED") for q in ops(inst, l1.info["worker_id"]))
     assert_no_double(l1, l2)
     l2.stop()
 

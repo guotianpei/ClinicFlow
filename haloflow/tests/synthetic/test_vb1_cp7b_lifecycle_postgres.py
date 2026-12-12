@@ -26,8 +26,15 @@ Rows -> design sections -> mutants discriminated (design 8):
   supervisor".
 - lock_wait_kx_* / lock_wait_row_at_start (R3 real-server lock waits): K_X held exclusive and
   the integration row FOR UPDATE held, at start and at stop.
-- acquisition_cancelled (R3): the caller cancelled during the kv acquisition -> closed, no
-  named backend, K_V free -> mutant "abandoned check removed from the transfer".
+- acquisition_cancelled (R3, R2 fix): the caller cancelled during the kv acquisition; the
+  held body is released from the quiesce barrier -> closed, no named backend, K_V free, no
+  terminal -> mutant "abandoned check removed from the transfer";
+  acquisition_cancelled_unreleased_terminal: never released -> terminal (recording seam).
+- r4_kv_queued_check_bounded_behind_abandoned_use[watcher|book x drained|terminal] (R4):
+  queued check fails closed within FENCE_S from call entry behind a held, caller-abandoned
+  use -> mutant "timeout started only after lock acquisition".
+- r4_taint_queued_read_bounded_behind_abandoned_use (R4 taint): Unknown in TAINT_READ_S,
+  book GENERIC no write, taint closed only after the active use, next read reconnects.
 - late_acquisition_closed (R3): a kv acquisition finishing after its deadline is closed and
   a second session then obtains K_V -> same mutant.
 - tail_hold_terminal / tail_unset_control (R3 terminal unconfirmed cleanup) -> mutants
@@ -47,9 +54,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import logging
 import sys
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
@@ -527,13 +536,98 @@ def test_cp7b_lc_lock_wait_at_start(pg: s.PgCluster, tmp_path: Path, lock: str) 
 
 # ---------------------------------------------------------------------------- acquisition
 
+async def _cancel_start_at_kv(lc: Any, entered: asyncio.Event,
+                               release: asyncio.Event) -> asyncio.Task[None]:
+    """Start `lc`, wait for the kv acquisition body to reach its hold, cancel the start
+    caller and wait (bounded) for the cancelled start to finish its abort. The caller of this
+    helper releases the held body from a SEPARATE barrier (or never, in the terminal row)."""
+    task = asyncio.get_running_loop().create_task(lc.start())
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+    except BaseException:
+        release.set()
+        task.cancel()
+        raise
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=90)
+    assert task in done, "the cancelled start did not finish its abort within 90 s"
+    return task
+
+
+async def _acq_cleanup(lc: Any, task: asyncio.Task[None] | None,
+                       release: asyncio.Event) -> None:
+    """Unconditional, bounded cleanup: release the held body, wait for the start task, join
+    the pending operations, close an adopted kv (never expected here)."""
+    release.set()
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.wait({task}, timeout=30)
+    if lc.voice is not None:
+        await lc.voice.ops.join(5)
+        if lc.voice.kv is not None and not lc.voice.kv.closed:
+            await asyncio.wait_for(lc.voice.kv.lease_close(), 10)
+
+
 def test_cp7b_lc_acquisition_cancelled(pg: s.PgCluster, tmp_path: Path) -> None:
-    """R3: the start caller is cancelled while the kv acquisition body is pending -> the
-    connection is closed, not transferred; no named backend remains; K_V is free; nothing
-    written."""
+    """R3 (R2 round-2 fix): the start caller is cancelled while the kv acquisition body is
+    held (absorbing the cancel). The cancelled start awaits `_abort` -> coordinator -> voice
+    quiesce, which must join the held operation; the body is therefore released from that
+    SEPARATE barrier (hooks.FAULT "b3.stop.quiesce"), before the final start result is
+    awaited. -> the start ends cancelled; ownership abandoned and NOT transferred (no adopted
+    kv); the late connection closed (no `/kv` backend, a second session takes K_V); a clean
+    abort (no terminal recorded: the recording fatal seam saw nothing); nothing written.
+    Mutant "abandoned check removed from the transfer" -> adopted kv / K_V held."""
     inst = _install(pg, tmp_path)
     entered = asyncio.Event()
     release = asyncio.Event()
+    calls: list[tuple[Any, ...]] = []
+    seen: dict[str, Any] = {}
+
+    async def hold(name: str) -> None:
+        if name == "kv":
+            entered.set()
+            await _resist(release)
+
+    def fault(p: str, _info: Any) -> None:
+        if p == "b3.stop.quiesce":
+            seen["held_at_quiesce"] = not release.is_set() and entered.is_set()
+            release.set()
+
+    async def body() -> Any:
+        _body_hold(hold)
+        s.mod("hooks").FAULT = fault
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        task: asyncio.Task[None] | None = None
+        try:
+            task = await _cancel_start_at_kv(lc, entered, release)
+            assert task.cancelled(), task
+            assert seen.get("held_at_quiesce") is True, seen   # released by quiesce, not later
+            assert calls == [], calls                           # no terminal recorded
+            assert lc.voice.ops.pending == set()                # the held op was joined
+            assert lc.voice.kv is None                          # abandoned: no transfer
+            return lc
+        finally:
+            await _acq_cleanup(lc, task, release)
+
+    lc = asyncio.run(body())
+    assert lc.state == "FAILED" and calls == []
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)     # late connection closed
+    assert b3.backends(inst, _prefix(lc) + "/kv") == []
+    assert _kv_free(inst) and b3.ks_free(inst)
+    assert _creds(inst) == {}
+
+
+def test_cp7b_lc_acquisition_cancelled_unreleased_terminal(pg: s.PgCluster,
+                                                           tmp_path: Path) -> None:
+    """R2 terminal companion: as above, but the held kv acquisition body is NEVER released
+    during the drain -> voice quiesce cannot join it -> terminal POOL_NOT_QUIESCENT recorded
+    through the RECORDING fatal seam (the process is not exited); the operation is still in
+    `pending`; nothing was adopted. Bounded cleanup afterwards: release, join, then the late
+    acquisition is closed by the transfer rule (no `/kv` backend; K_V free)."""
+    inst = _install(pg, tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[tuple[Any, ...]] = []
 
     async def hold(name: str) -> None:
         if name == "kv":
@@ -542,21 +636,23 @@ def test_cp7b_lc_acquisition_cancelled(pg: s.PgCluster, tmp_path: Path) -> None:
 
     async def body() -> Any:
         _body_hold(hold)
-        lc = _lc(inst)
-        task = asyncio.get_running_loop().create_task(lc.start())
-        await asyncio.wait_for(entered.wait(), 60)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        release.set()
-        assert await lc.voice.ops.join(5) is True
-        assert lc.voice.kv is None
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        task: asyncio.Task[None] | None = None
+        try:
+            task = await _cancel_start_at_kv(lc, entered, release)
+            assert not release.is_set()
+            assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
+            assert any(not t.done() for t in lc.voice.ops.pending), lc.voice.ops.pending
+            assert lc.voice.kv is None
+        finally:
+            await _acq_cleanup(lc, task, release)
+        assert lc.voice.ops.pending == set()
         return lc
 
     lc = asyncio.run(body())
-    assert lc.state == "FAILED"
-    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
-    assert _kv_free(inst) and b3.ks_free(inst)
+    assert lc.state == "FAILED" and len(calls) == 1
+    s.wait_for(lambda: b3.backends(inst, _prefix(lc) + "/kv") == [], 30)
+    assert _kv_free(inst)
     assert _creds(inst) == {}
 
 
@@ -831,6 +927,234 @@ def test_cp7b_lc_f1_queued_use_behind_poison(pg: s.PgCluster, tmp_path: Path) ->
         await _stop(lc)
 
     asyncio.run(body())
+
+
+# ------------------------------------------------- R4 detection under retained contention
+
+def _kv_activity(inst: b3.Install, app: str) -> list[tuple[int, str]]:
+    """(pid, state) of every backend named `app` (pg_stat_activity)."""
+    with inst.c.connect("postgres") as a:
+        return [(int(p), str(st)) for p, st in a.execute(
+            "SELECT pid, state FROM pg_stat_activity WHERE application_name = %s",
+            (app,)).fetchall()]
+
+
+class _FirstHold:
+    """BODY_HOLD for one operation name: the FIRST entry is held (absorbing cancellation)
+    until `release`; every entry is counted, so `entries == 1` proves no queued body ran."""
+
+    def __init__(self, op: str) -> None:
+        self.op = op
+        self.entries = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self, name: str) -> None:
+        if name != self.op:
+            return
+        self.entries += 1
+        if self.entries == 1:
+            self.entered.set()
+            await _resist(self.release)
+
+
+async def _caller_abandon(task: asyncio.Task[Any]) -> None:
+    """Cancel the CALLER of an active use (not a deadline) and wait, bounded, for the caller
+    to return; the operation task itself stays held."""
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=SLACK)
+    assert task in done, "a caller-cancelled use must return without waiting for its tail"
+    assert task.cancelled() or isinstance(task.exception(), asyncio.CancelledError)
+
+
+@pytest.mark.parametrize("queued", ["watcher", "book"])
+@pytest.mark.parametrize("outcome", ["drained", "terminal"])
+def test_cp7b_lc_r4_kv_queued_check_bounded_behind_abandoned_use(
+        pg: s.PgCluster, tmp_path: Path, queued: str, outcome: str) -> None:
+    """R4 (design 2.1 detection bound incl. connection contention, 3.4; contract round 2
+    "queue deadline from call entry"): an ACTIVE kv use ("fence") is held in its body
+    (absorbing cancellation, beyond any queued deadline) and CALLER-abandoned (not a deadline
+    poison: right after the cancel kv is not poisoned and no stop is requested). Then the
+    `queued` check (the watcher's kv check via `VbRuntime.lease_check()`, or a book fence via
+    `fence()`) is queued and must fail closed within FENCE_S + SLACK measured from CALL ENTRY,
+    WITHOUT releasing the first tail; the other check then also fails closed in its own
+    budget. Assertions: stop RUNTIME_LEASE_LOST; the queued bodies never ran (BODY_HOLD
+    entries == 1) and the single `/kv` backend is not running a statement (no overlapping
+    SQL); the first op still owned in `pending`; kv poisoned but NOT closed; K_V held during
+    an admitted HTTP request (holds the drain), at quiesce and at the lease step's start.
+    drained: the tail is released at quiesce -> drained, K_V free after the stop.
+    terminal: never released -> terminal POOL_NOT_QUIESCENT (recording fatal seam), kv not
+    closed, K_V retained (second-session try-lock false); bounded cleanup afterwards.
+    Mutant "timeout started only after the per-connection lock is acquired" -> the queued
+    check waits for the held tail -> fails the timing assertion (bounded by wait_for)."""
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    calls: list[tuple[Any, ...]] = []
+    seen: dict[str, Any] = {}
+    hold = _FirstHold("fence")
+
+    def fault(p: str, _info: Any) -> None:
+        if p == "b3.stop.quiesce":
+            seen["quiesce_kv_free"] = _kv_free(inst)
+            seen["quiesce_first_pending"] = bool(seen["first_ops"] & lc_ref[0].voice.ops.pending)
+            if outcome == "drained":
+                hold.release.set()
+        elif p == "b3.stop.lease":
+            seen["lease_kv_free"] = _kv_free(inst)
+            seen["lease_kv_closed"] = lc_ref[0].voice.kv.closed
+
+    lc_ref: list[Any] = []
+
+    async def check(lc: Any, which: str) -> tuple[Any, float]:
+        call = lc.voice.lease_check if which == "watcher" else lc.voice.fence
+        t0 = time.monotonic()                                    # CALL ENTRY
+        got = await asyncio.wait_for(call(), adm.FENCE_S + 10)
+        return got, time.monotonic() - t0
+
+    async def body() -> Any:
+        lc = _lc(inst, config=s.mod("lifecycle").LifecycleConfig(lease_check_s=30, t_http=5),
+                 fatal_exit=lambda *a: calls.append(a))
+        lc_ref.append(lc)
+        await lc.start()
+        kv_app = _prefix(lc) + "/kv"
+        ((kv_pid, _st),) = await asyncio.to_thread(_kv_activity, inst, kv_app)
+        admitted = False
+        try:
+            _body_hold(hold)
+            before = set(lc.voice.ops.pending)
+            first = asyncio.get_running_loop().create_task(lc.voice.fence())
+            await asyncio.wait_for(hold.entered.wait(), 30)       # barrier: first use holds
+            seen["first_ops"] = set(lc.voice.ops.pending) - before
+            assert seen["first_ops"], "the active use is not an owned operation"
+            await _caller_abandon(first)
+            assert lc.voice.kv.poisoned is False, "caller cancel must not poison"
+            assert lc.stop_code != "RUNTIME_LEASE_LOST"
+            assert seen["first_ops"] <= lc.voice.ops.pending      # still owned
+            assert lc.http_enter(), "a caller cancel must not request a stop"  # holds drain
+            admitted = True
+            other = "book" if queued == "watcher" else "watcher"
+            for which in (queued, other):
+                got, elapsed = await check(lc, which)
+                assert got is False, (which, got)
+                assert elapsed <= adm.FENCE_S + SLACK, (which, elapsed)
+                assert not hold.release.is_set()                  # first tail NOT released
+                assert hold.entries == 1, hold.entries             # queued body never ran
+                assert seen["first_ops"] <= lc.voice.ops.pending
+                assert lc.voice.kv.poisoned is True and lc.voice.kv.closed is False
+                assert lc.stop_code == "RUNTIME_LEASE_LOST"
+                act = await asyncio.to_thread(_kv_activity, inst, kv_app)
+                assert act == [(kv_pid, "idle")] or act == [(kv_pid, "idle in transaction")], \
+                    act                                           # no statement on /kv
+            assert await asyncio.to_thread(_kv_free, inst) is False
+            s.mod("hooks").FAULT = fault
+            lc.http_leave()
+            admitted = False
+            res = await asyncio.wait_for(lc.wait_stopped(), 90)
+            assert res.reason == "RUNTIME_LEASE_LOST", res
+            assert seen["quiesce_kv_free"] is False and seen["quiesce_first_pending"] is True
+            if outcome == "terminal":
+                assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
+                assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
+                assert seen["first_ops"] <= lc.voice.ops.pending
+                assert lc.voice.kv.closed is False
+                assert await asyncio.to_thread(_kv_free, inst) is False   # K_V retained
+            else:
+                assert calls == [] and res.disposition == "drained", (calls, res)
+                assert seen["lease_kv_free"] is False and seen["lease_kv_closed"] is False
+                assert lc.voice.ops.pending == set()
+            return lc
+        finally:
+            if admitted:
+                lc.http_leave()
+            hold.release.set()
+            if lc.state == "RUNNING":
+                lc.request_stop("TEST")
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(lc.wait_stopped(), 90)
+            await lc.voice.ops.join(5)
+            if lc.voice.kv is not None and not lc.voice.kv.closed:
+                await asyncio.wait_for(lc.voice.kv.lease_close(), 10)
+
+    lc = asyncio.run(body())
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst)
+
+
+def test_cp7b_lc_r4_taint_queued_read_bounded_behind_abandoned_use(pg: s.PgCluster,
+                                                                   tmp_path: Path) -> None:
+    """R4 taint (3.4 taint reuse/disposal lifetime): an ACTIVE taint read ("taint_read") is
+    held in its body (absorbing cancellation) and caller-cancelled. A queued taint read must
+    fail closed Unknown (None) within TAINT_READ_S + SLACK from call entry, and a book on a
+    real offered slot answers GENERIC with no write, both without releasing the first tail
+    and without entering their bodies. The `taint` backend is closed only AFTER the active
+    use ends (still present, same pid, while held); after release + join the next read
+    reconnects (a NEW backend pid) and answers a TaintSet. Not a lease loss: the stop is the
+    test's own, drained. Mutant "timeout started only after lock acquisition" -> timing;
+    mutant "taint closed while its active use runs" -> the pid assertion."""
+    from test_vb1_cp7b_taint_postgres import Drive, _active  # the taint rows' driver
+
+    inst = _install(pg, tmp_path)
+    adm = s.mod("vb_admin")
+    c = importlib.import_module("haloflow.m05.vb_contract")
+    calls: list[tuple[Any, ...]] = []
+    hold = _FirstHold("taint_read")
+
+    async def body() -> Any:
+        lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        await lc.start()
+        taint_app = _prefix(lc) + "/taint"
+        try:
+            d = Drive(inst, lc)
+            b = d.binding()
+            _sid, offers = await d.offers("P1")                  # before any hold
+            x = offers[0]
+            (pid0,) = await asyncio.to_thread(b3.backends, inst, taint_app)
+            _body_hold(hold)
+            before = set(lc.voice.ops.pending)
+            first = asyncio.get_running_loop().create_task(lc.voice.taint_read())
+            await asyncio.wait_for(hold.entered.wait(), 30)
+            first_ops = set(lc.voice.ops.pending) - before
+            assert first_ops
+            await _caller_abandon(first)
+            t0 = time.monotonic()                                # CALL ENTRY
+            got = await asyncio.wait_for(lc.voice.taint_read(), adm.TAINT_READ_S + 10)
+            elapsed = time.monotonic() - t0
+            assert got is None, got                              # fail closed: Unknown
+            assert elapsed <= adm.TAINT_READ_S + SLACK, elapsed
+            before_active = _active(lc.voice)
+            t0 = time.monotonic()
+            raw = await asyncio.wait_for(lc.voice.adapter.book(
+                b, x["slot_ref"], s.mod("vb_fixtures").PATIENTS["P1"],
+                b.visit(x["visit_type_id"]), uuid.uuid4().hex), adm.TAINT_READ_S + 10)
+            assert raw.kind is c.BookRawKind.GENERIC, raw
+            assert time.monotonic() - t0 <= adm.TAINT_READ_S + SLACK
+            assert _active(lc.voice) == before_active            # no write
+            assert not hold.release.is_set() and hold.entries == 1
+            assert first_ops <= lc.voice.ops.pending             # still owned
+            assert lc.voice.taint.closed is False                # not closed while active
+            assert await asyncio.to_thread(b3.backends, inst, taint_app) == [pid0]
+            assert lc.stop_code != "RUNTIME_LEASE_LOST"          # taint loss is no lease loss
+            assert lc.state == "RUNNING"
+            hold.release.set()
+            assert await lc.voice.ops.join(5) is True
+            await _until(lambda: pid0 not in b3.backends(inst, taint_app), 10)
+            again = await asyncio.wait_for(lc.voice.taint_read(), adm.TAINT_READ_S + 10)
+            assert again is not None, "the next read must reconnect"
+            pids = await asyncio.to_thread(b3.backends, inst, taint_app)
+            assert len(pids) == 1 and pids[0] != pid0, (pid0, pids)
+            assert hold.entries == 2
+            return await _stop(lc), lc
+        finally:
+            hold.release.set()
+            if lc.state == "RUNNING":
+                lc.request_stop("TEST")
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(lc.wait_stopped(), 90)
+            await lc.voice.ops.join(5)
+
+    res, lc = asyncio.run(body())
+    assert res.disposition == "drained" and calls == [], (res, calls)
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
 
 
 # ---------------------------------------------------------------------------- parity, budget

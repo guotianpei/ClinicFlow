@@ -31,8 +31,9 @@ Rows -> design:
   write_unconfirmed_readback
 - test_cp7b_taint_late_observation_refs_pending_and_processed  4.3 observations (BOOKED refs,
   PENDING and PROCESSED)
-- test_cp7b_taint_read_failure_unknown_classes ......... 4.3 read failure (book GENERIC, no write);
-  3.4 the next read reconnects (control)
+- test_cp7b_taint_read_failure_unknown_classes[op] ..... 4.3 read failure, one start per adapter
+  operation (search/list/get Unknown, read_slot UNKNOWN, book GENERIC, no write); 3.4 lazy
+  reconnect: the NEXT read reconnects (new backend pid), killed again -> same class; booking control
 - test_cp7b_taint_malformed_canonical_midrun_unknown ... 4.3 malformed -> read malformed -> Unknown
 - test_cp7b_taint_initial_read_failure_refuses_start ... 4.3 VOICE_TAINT_UNAVAILABLE at start
 
@@ -420,48 +421,85 @@ def test_cp7b_taint_late_observation_refs_pending_and_processed(
     asyncio.run(body())
 
 
-def test_cp7b_taint_read_failure_unknown_classes(pg: s.PgCluster, tmp_path: Path) -> None:
-    """4.3 / 3.4: a failing in-call taint read (the retained `taint` backend terminated) answers
-    the Unknown classes, and book is GENERIC with no write; the next read reconnects."""
+READ_FAILURE_OPS = ("search_open_slots", "read_slot", "get_appointment",
+                    "list_patient_appointments", "book")
+
+
+@pytest.mark.parametrize("op", READ_FAILURE_OPS)
+def test_cp7b_taint_read_failure_unknown_classes(pg: s.PgCluster, tmp_path: Path,
+                                                 op: str) -> None:
+    """4.3 / 3.4, one independent start per adapter operation: a failing in-call taint read (the
+    retained `taint` backend terminated) answers the operation's Unknown class (search Unknown,
+    never a partial list; read_slot UNKNOWN; get_appointment / list Unknown; book GENERIC with
+    no simulator write and no WRITTEN op). Lazy reconnect (3.4): the failed connection is
+    disposed and the NEXT read reconnects; the failing call is NOT required to reconnect. A
+    successful read control then observes a NEW taint backend, which is killed and the same
+    operation fails the same way again (a second cycle). Final control: a real booking."""
     inst = _install(pg, tmp_path)
     c = importlib.import_module("haloflow.m05.vb_contract")
+    app = f"tt-f-{READ_FAILURE_OPS.index(op)}"
 
     async def body() -> None:
-        async with e4.running(inst, profile="voice", app_name="tt-f1") as (lc, _app):
+        async with e4.running(inst, profile="voice", app_name=app) as (lc, _app):
             d = Drive(inst, lc)
             b = d.binding()
-            sid, offers = await d.offers("P1")
+            sid, offers = await d.offers("P1")       # availability -> a taint read succeeded
             x = offers[0]
-            taint_app = f"tt-f1/v{lc.voice.lifespan}/taint"
+            taint_app = f"{app}/v{lc.voice.lifespan}/taint"
             visit = b.visit(x["visit_type_id"])
             window = c.Window(_t(x["start_utc"]), _t(x["end_utc"]))
             p1 = _m("vb_fixtures").PATIENTS["P1"]
 
-            def kill() -> None:
+            def kill() -> int:
+                """Terminate the ONE live retained taint backend; returns its pid."""
                 pids = b3.backends(inst, taint_app)
-                assert pids, "no retained taint backend"
-                for pid in pids:
-                    s.terminate_backend(inst.c, pid)
+                assert len(pids) == 1, ("expected one live retained taint backend", pids)
+                assert s.terminate_backend(inst.c, pids[0])
                 s.wait_for(lambda: b3.backends(inst, taint_app) == [], 30)
+                return pids[0]
 
-            kill()
-            got: Any = await lc.voice.adapter.search_open_slots(b, visit, window)
-            assert isinstance(got, c.Unknown), got
-            kill()
-            got = await lc.voice.adapter.read_slot(b, x["slot_ref"])
-            assert got.kind is c.SlotStateKind.UNKNOWN, got
-            kill()
-            got = await lc.voice.adapter.get_appointment(b, "APPT-none")
-            assert isinstance(got, c.Unknown), got
-            kill()
-            got = await lc.voice.adapter.list_patient_appointments(b, p1, window)
-            assert isinstance(got, c.Unknown), got
-            kill()
-            before = _active(lc.voice)
-            got = await lc.voice.adapter.book(b, x["slot_ref"], p1, visit, uuid.uuid4().hex)
-            assert got.kind is c.BookRawKind.GENERIC, got
-            assert _active(lc.voice) == before
-            # control: the next read reconnects and the slot is bookable
+            async def failing_call() -> None:
+                ops_before = _ops(inst)
+                active_before = _active(lc.voice)
+                got: Any
+                if op == "search_open_slots":
+                    got = await lc.voice.adapter.search_open_slots(b, visit, window)
+                    assert isinstance(got, c.Unknown), got          # never a partial list
+                elif op == "read_slot":
+                    got = await lc.voice.adapter.read_slot(b, x["slot_ref"])
+                    assert got.kind is c.SlotStateKind.UNKNOWN, got
+                elif op == "get_appointment":
+                    got = await lc.voice.adapter.get_appointment(b, "APPT-none")
+                    assert isinstance(got, c.Unknown), got
+                elif op == "list_patient_appointments":
+                    got = await lc.voice.adapter.list_patient_appointments(b, p1, window)
+                    assert isinstance(got, c.Unknown), got
+                else:
+                    got = await lc.voice.adapter.book(b, x["slot_ref"], p1, visit,
+                                                      uuid.uuid4().hex)
+                    assert got.kind is c.BookRawKind.GENERIC, got
+                assert _active(lc.voice) == active_before               # no simulator write
+                assert _ops(inst) == ops_before                         # no op row, no WRITTEN
+                assert not [o for o in _ops(inst) if o[1] == "WRITTEN"]
+
+            async def reconnect_control() -> int:
+                """A successful read on the next call (lazy reconnect); returns the new pid."""
+                got = await lc.voice.adapter.search_open_slots(b, visit, window)
+                assert isinstance(got, list), got
+                assert x["slot_ref"] in {sl.slot_ref for sl in got}, got
+                pids = b3.backends(inst, taint_app)
+                assert len(pids) == 1, ("the next read must leave one retained backend", pids)
+                return pids[0]
+
+            first = kill()
+            await failing_call()
+            second = await reconnect_control()
+            assert second != first, (first, second)                 # a NEW backend
+            assert kill() == second
+            await failing_call()                                    # the same class again
+            third = await reconnect_control()
+            assert third not in (first, second), (first, second, third)
+            # final control: the slot is bookable through the real ingress
             r = await d.book(sid, x)
             assert r["kind"] == "OP_BOOKED", r
             assert _key(x) in _active(lc.voice)
