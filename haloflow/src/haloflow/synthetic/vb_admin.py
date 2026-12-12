@@ -198,9 +198,19 @@ class RetainedConn(Generic[T]):
         op, task = self._sup.spawn(op_name, guarded)
         try:
             return await self._sup.wait_for(op, task, budget - (time.monotonic() - entry))
-        except AdminDeadline:
+        except Poisoned:
+            raise
+        except Exception:
+            # a missed deadline, or the session failing under the use (involuntary loss, a
+            # server error): the connection is not trusted again (kv: lease lost; taint: closed
+            # after the use, the next read reconnects)
             self._poison()
             raise
+
+    @property
+    def busy(self) -> bool:
+        """An operation currently owns the session (its use has not ended)."""
+        return self._lock.locked()
 
     async def lease_close(self) -> None:
         """kv only: the lease step's close (the session end releases the advisory lock)."""

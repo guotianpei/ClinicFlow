@@ -397,8 +397,15 @@ class SyntheticLifecycle:
                  fatal_exit: FatalExit | None = None,
                  application_name: str | None = None,
                  profile: str = "default",
-                 clearinghouse_factory: Callable[[], Any] | None = None) -> None:
+                 clearinghouse_factory: Callable[[], Any] | None = None,
+                 voice_clock: Callable[[], Any] | None = None) -> None:
         self._environ = dict(environ)
+        # VB1 CP7b (voice profile): the voice runtime, registered before any acquisition
+        # (design v1r4 3.1); `voice_clock` is the EffectiveClock base (tests freeze it).
+        self.voice: Any = None
+        self._voice_clock = voice_clock
+        self._voice_stop: Any = None
+        self._runtime_app: str | None = None
         # Eligibility E4: the startup REQUEST's install profile (checked against the state
         # before any pool opens) and the synthetic clearinghouse port factory (tests spy).
         self.profile = profile
@@ -450,8 +457,10 @@ class SyntheticLifecycle:
         self._coordinator = DrainCoordinator(
             steps=self._drain_steps, producers=self._drain_producers, gate=self._gate,
             config=self.config, cleanup=lambda: self._cleanup, on_done=self._done,
-            extra_total=lambda: (2 * self.config.eligibility_stop_timeout_s
-                                 if "eligibility" in self._started else 0.0))
+            extra_total=lambda: ((2 * self.config.eligibility_stop_timeout_s
+                                  if "eligibility" in self._started else 0.0)
+                                 + (2 * self.config.voice_stop_timeout_s
+                                    if self.voice is not None else 0.0)))
 
     # -- views ---------------------------------------------------------------------------
 
@@ -519,6 +528,8 @@ class SyntheticLifecycle:
         from haloflow.synthetic.runtime import SyntheticRuntime
 
         env = self._environ
+        if self.profile == profiles.VOICE:          # VB1 CP7b: voice budgets, before any I/O
+            check_voice_budget(self.config)
         check_a0(env, attest_flag=True)                                    # A0: no I/O
         endpoint = parse_admin_dsn(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"], env)
         state_dir = env["HALOFLOW_SYNTHETIC_STATE"]
@@ -538,7 +549,14 @@ class SyntheticLifecycle:
         self.note_keys = wiring.StateNoteKeys(state["note_keys"])
         self.note_keys_names = tuple(sorted(state["note_keys"]))
         fire("b3.start.a0", {})
-        runtime = SyntheticRuntime(endpoint, state, application_name=self.application_name,
+        runtime_app = self.application_name
+        if installed == profiles.VOICE:       # VB1 CP7b 3.1: registered, holding nothing
+            from haloflow.synthetic.vb_runtime import VbRuntime
+
+            self.voice = VbRuntime(application_name=self.application_name)
+            runtime_app = self.voice.application_name          # <app>/v<L> (2.1 naming)
+        self._runtime_app = runtime_app
+        runtime = SyntheticRuntime(endpoint, state, application_name=runtime_app,
                                    state_dir=state_dir, on_refused=self._on_guard_refused,
                                    profile=installed)
         self.runtime = runtime
@@ -587,6 +605,11 @@ class SyntheticLifecycle:
             self.fax = await fax_wiring.start(runtime, rt, state["tenant_id"],
                                               self.application_name)
             fire("fx3.start.fax", {})
+        if self.voice is not None:            # VB1 CP7b 3.1: kv .. loops, each point hooked
+            await self.voice.start(
+                endpoint=endpoint, expected=str(runtime.expected), schema=state["schema_key"],
+                target_oid=int(state["target_oid"]), tenant_id=state["tenant_id"], rt=rt,
+                base=self._voice_clock, request_stop=self.request_stop, fire=fire)
         self.services = wiring.build_services(
             rt, self.note_keys, state, profile=installed,
             fax=None if self.fax is None else self.fax.service)
@@ -730,6 +753,10 @@ class SyntheticLifecycle:
                 self._lease_lost = True
                 self.request_stop(LEASE_LOST)
                 return
+            # VB1 CP7b 2.1: the voice kv check (K_V); a loss requests RUNTIME_LEASE_LOST itself.
+            # The K_S lease is intact, so the drain releases it normally.
+            if self.voice is not None and not await self.voice.lease_check():
+                return
 
     async def _watcher_stop(self) -> None:
         task = self._watcher_task
@@ -756,6 +783,9 @@ class SyntheticLifecycle:
                 self.port.close()
 
         async def pool() -> None:
+            if self.voice is not None:                # VB1 CP7b 2.4/3.1: revoke, close taint
+                await self.voice.revoke()
+                await self.voice.close_taint()
             if self.fax is not None:                  # FX3a: close the line fence session
                 from haloflow.synthetic import fax_wiring
 
@@ -766,12 +796,25 @@ class SyntheticLifecycle:
                 await self.runtime.pool.close()
 
         async def quiesce() -> None:
+            voice = self.voice
+            if voice is not None:
+                # VB1 CP7b 3.4: every owned operation (abandoned ones included) has ended AND
+                # no backend named <app>/v<L>, /adm or /taint remains; else terminal.
+                while voice.ops.pending or \
+                        await asyncio.to_thread(self._runtime_backends) != 0:
+                    if voice.ops.pending:
+                        await voice.ops.join(QUIESCE_POLL_S)
+                    else:
+                        await asyncio.sleep(QUIESCE_POLL_S)
+                return
             if self.runtime is None or self.runtime.pool is None:
                 return
             while await asyncio.to_thread(self._runtime_backends) != 0:
                 await asyncio.sleep(QUIESCE_POLL_S)
 
         async def lease() -> None:
+            if self.voice is not None:                # VB1 CP7b: the only kv close (F1)
+                await self.voice.close_kv()
             if self.runtime is None or self.runtime.lease is None:
                 return
             if self._lease_lost:
@@ -788,6 +831,14 @@ class SyntheticLifecycle:
 
     def _drain_producers(self) -> list[tuple[str, Callable[[], Awaitable[Any]], float]]:
         out: list[tuple[str, Callable[[], Awaitable[Any]], float]] = []
+        if self.voice is not None:                         # VB1 CP7b 3.3: the voice producer
+            if self._voice_stop is None:                   # ONE object: retries join the same
+                from haloflow.synthetic.vb_runtime import VoiceStop
+
+                voice = self.voice
+                self._voice_stop = VoiceStop(voice.stop, lambda: list(voice.tasks.values()),
+                                             self.config.voice_stop_timeout_s)
+            out.append(("voice", self._voice_stop, float(self.config.voice_stop_timeout_s)))
         for name in ("eligibility", *PRODUCERS):           # E4: eligibility stops first
             if name in self._started:
                 scheduler = self.schedulers[name]
@@ -802,9 +853,10 @@ class SyntheticLifecycle:
         assert self._endpoint is not None
         with admin_connect(self._endpoint, "postgres",
                            connect_timeout=CLEANUP_CONNECT_TIMEOUT_S) as conn:
+            names = list(self.voice.owned_names()) if self.voice is not None \
+                else [self._runtime_app or self.application_name]
             row = conn.execute("SELECT count(*) FROM pg_catalog.pg_stat_activity"
-                               " WHERE application_name = %s",
-                               (self.application_name,)).fetchone()
+                               " WHERE application_name = ANY(%s)", (names,)).fetchone()
         return int(row[0]) if row is not None else 0
 
     def _lease_cleanup(self) -> str:
