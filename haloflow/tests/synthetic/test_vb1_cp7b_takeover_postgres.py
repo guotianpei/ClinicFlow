@@ -566,8 +566,9 @@ def b1_holder(inst: b3.Install, life: Life) -> list[int]:
     GATEWAY_COMMIT_PAUSE (the gateway function returned; COMMIT not yet sent)."""
     with inst.c.connect("postgres") as a:
         return [int(r[0]) for r in a.execute(
-            "SELECT pid FROM pg_stat_activity WHERE application_name = %s"
-            " AND state = 'idle in transaction' ORDER BY pid", (life.names,)).fetchall()]
+            "SELECT pid FROM pg_stat_activity WHERE datname = %s"
+            " AND application_name LIKE 'haloflow:%%' AND state = 'idle in transaction'"
+            " AND query LIKE %s ORDER BY pid", (s.TARGET_DB, f"%{B1_FN}%")).fetchall()]
 
 
 def _l1_b1_held(inst: b3.Install, tag: str, kill: tuple[str, ...],

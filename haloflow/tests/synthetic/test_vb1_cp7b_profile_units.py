@@ -58,7 +58,7 @@ def test_cp7b_u_profile_voice_registry_and_catalog_composition() -> None:
     assert reg.migration_ids == want.migration_ids
     cat = p.catalog("voice")
     want_cat = comp.build_synthetic_catalog(**el, **d3, include_vb1=True)
-    assert sorted(cat.keys()) == sorted(want_cat.keys())
+    assert sorted(cat.catalog.keys()) == sorted(want_cat.catalog.keys())
     # no FX unit in voice; fax unchanged
     assert p.registry("fax").target_version == 153
     fx = set(p.registry("fax").migration_ids) - set(p.registry("eligibility").migration_ids)
