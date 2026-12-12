@@ -506,7 +506,9 @@ class VbRuntime:
                                  clinic_id=vb_fixtures.CLINIC_ID, clock=clock)
         fire("b3.start.voice.service", {})
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-        app.include_router(create_vb_ingress_router(self.service))
+        # The router's own routes, flat (FastAPI 0.141 nests an included router as one
+        # path-less route; the private tool paths stay inspectable on `ingress.router`).
+        app.router.routes.extend(create_vb_ingress_router(self.service).routes)
         self.ingress = app
         fire("b3.start.voice.ingress", {})
         loop = asyncio.get_running_loop()
