@@ -88,6 +88,44 @@ FX_INSTALL_SEALED_TABLES: Final = frozenset({
     "{tenant}.m05_fx_senders",  # FX4: written only by the support sender gateway (t147)
 })
 
+# VB1 CP7b (voice profile only; design v1r4 section 7). Classified by the composed write paths
+# of the voice runtime (the VB1 request service, R, the sweeps and LP through CatalogGateways,
+# and the start/stop credential rotation and revocation):
+# - runtime-mutable: sessions, offers, operations, items and late observations (the VB1
+#   gateways), and the m05_vb_integrations ROW contents: each start retires the line's valid
+#   rows and inserts one (credential_id, token_sha256, line_ids, valid_from, created_at,
+#   replaces_credential_id), each stop sets valid_until. Before the first start the full seal
+#   binds them (an extra credential row diverges); the definition stays sealed always.
+# - install-sealed: the clinic binding and the line (written only by the installer), and the
+#   test-hook table (no synthetic writer).
+# D3a..D3c3 (`m05_av_*`): no AV service is composed by any synthetic runtime, so every AV table
+# is install-sealed (its sequences keep their installed values). HX1 creates no table.
+VB_RUNTIME_MUTABLE_TABLES: Final = frozenset({
+    "{tenant}.m05_vb_call_sessions", "{tenant}.m05_vb_offers", "{tenant}.m05_vb_operations",
+    "{tenant}.m05_vb_items", "{tenant}.m05_vb_late_observations",
+    "{tenant}.m05_vb_integrations",
+})
+VB_INSTALL_SEALED_TABLES: Final = frozenset({
+    "{tenant}.m05_vb_clinic_bindings", "{tenant}.m05_vb_lines", "{tenant}.m05_vb_test_hooks",
+})
+D3_INSTALL_SEALED_TABLES: Final = frozenset("{tenant}." + t for t in (
+    "m05_av_adapters", "m05_av_alerts", "m05_av_assessments", "m05_av_attempts",
+    "m05_av_audit", "m05_av_backfill_state", "m05_av_candidates", "m05_av_capture_fields",
+    "m05_av_catalog_answers", "m05_av_catalog_inputs", "m05_av_connection_issues",
+    "m05_av_contacts", "m05_av_contexts", "m05_av_current", "m05_av_dispositions",
+    "m05_av_document_review_history", "m05_av_document_review_idem",
+    "m05_av_document_targets", "m05_av_documents", "m05_av_emr_attempts",
+    "m05_av_emr_connectors", "m05_av_emr_declarations", "m05_av_emr_fields",
+    "m05_av_emr_identity", "m05_av_emr_imports", "m05_av_emr_intake", "m05_av_emr_orders",
+    "m05_av_evidence", "m05_av_evidence_contracts", "m05_av_extract_attempts",
+    "m05_av_extract_authority", "m05_av_extract_idempotency", "m05_av_extract_tables",
+    "m05_av_extract_test_hooks", "m05_av_findings", "m05_av_inconclusive", "m05_av_intake",
+    "m05_av_item_transitions", "m05_av_obligations", "m05_av_restrictions",
+    "m05_av_retry_budget", "m05_av_route_blocks", "m05_av_settings",
+    "m05_av_staff_idempotency", "m05_av_staff_text", "m05_av_staff_work",
+    "m05_av_test_counters", "m05_av_test_hooks", "m05_av_test_injected_work",
+    "m05_av_work_state"))
+
 # The token `view.capture` substitutes for the tenant schema in normalised names.
 SCHEMA_TOKEN: Final = "<SCHEMA>"
 
@@ -104,7 +142,8 @@ def generic_table(name: str, schema: str | None = None) -> str:
 def is_runtime_mutable(name: str, schema: str | None = None) -> bool:
     table = generic_table(name, schema)
     return (table in RUNTIME_MUTABLE_TABLES or table in EL_RUNTIME_MUTABLE_TABLES
-            or table in SIM_CHART_RUNTIME_MUTABLE_TABLES or table in FX_RUNTIME_MUTABLE_TABLES)
+            or table in SIM_CHART_RUNTIME_MUTABLE_TABLES or table in FX_RUNTIME_MUTABLE_TABLES
+            or table in VB_RUNTIME_MUTABLE_TABLES)
 
 
 def sealed_view(normalised: Mapping[str, Any]) -> dict[str, Any]:

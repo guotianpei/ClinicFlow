@@ -11,7 +11,8 @@ Run twice by default; the two traces must be identical (determinism), else nothi
     python scripts/b2_measure_profile.py [--check] [--profile eligibility]
         # --check: compare with the pinned module; --profile (E4): the eligibility install
         # profile (target 126) generates installed_profile_eligibility.py; FX3a: --profile fax
-        # generates installed_profile_fax.py
+        # generates installed_profile_fax.py; VB1 CP7b: --profile voice generates
+        # installed_profile_voice.py
 
 Requires HALOFLOW_SYNTHETIC_PG_BIN (PostgreSQL 17 binaries).
 """
@@ -40,7 +41,9 @@ TARGETS = {"default": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_p
            "eligibility": HALOFLOW / "src" / "haloflow" / "synthetic"
            / "installed_profile_eligibility.py",
            # FX-IN FX3a: the fax install profile (target 144)
-           "fax": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_fax.py"}
+           "fax": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_fax.py",
+           # VB1 CP7b: the voice install profile (target 238)
+           "voice": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_voice.py"}
 from haloflow.synthetic.profiles import TARGETS as REGISTRY_TARGET  # noqa: E402
 PROFILE = ["default"]
 COMPLETION_POINTS = {
