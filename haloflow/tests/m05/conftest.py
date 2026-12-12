@@ -1,6 +1,6 @@
 """UC1 part B (M05) fixtures.
 
-(CS live row L2 demo: comment-only change; never merged.)
+(CS live rows L2/L9 demo: comment-only change; never merged.)
 
 The session database fixtures come from tests/conftest.py. M05 reuses the M02
 harness (`m02_support`: identities, provisioning, tenant reset) by putting
