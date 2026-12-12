@@ -367,12 +367,18 @@ class TaintedAdapter:
         ts = await self._voice.taint_read()
         if ts is None:
             return Unknown(TAINT_UNAVAILABLE)
-        slot = self._slot(b, appointment_ref)
-        if (appointment_ref in ts.refs or self._foreign_ref(appointment_ref)
-                or (slot is not None and _key(slot) in ts.slots)):
+        if self._foreign_ref(appointment_ref):        # another lifespan's generic ref
             return Unknown(RESTARTED)
+        slot = self._slot(b, appointment_ref)
+        tainted = appointment_ref in ts.refs or (slot is not None and _key(slot) in ts.slots)
         got: Appointment | NotFound | Unknown = await self._sim.get_appointment(
             b, appointment_ref)
+        # The simulator is fresh per lifespan, so an Appointment it holds was written by THIS
+        # lifespan and is reliable even when a foreign op also names the slot. What a tainted
+        # key must never yield is NotFound: a foreign lifespan may have written it in a
+        # simulator that is gone.
+        if tainted and not isinstance(got, Appointment):
+            return Unknown(RESTARTED)
         return got
 
     async def list_patient_appointments(self, b: ClinicBinding, patient_ref: str,
