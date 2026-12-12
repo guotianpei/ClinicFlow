@@ -42,10 +42,12 @@ def test_el4_u01_explicit_values() -> None:
     from an explicit field."""
     profiles = e4.mod("profiles")
     # FX3a (red packet v1 section 4): the closed set gains the fax profile (target 144)
-    assert profiles.PROFILES == (e4.DEFAULT, e4.ELIGIBILITY, "fax")
+    # VB1 CP7b (design v1r4 section 7, additive): the closed set gains voice (target 238)
+    assert profiles.PROFILES == (e4.DEFAULT, e4.ELIGIBILITY, "fax", "voice")
     assert profiles.STATE_FIELD == e4.STATE_FIELD
     assert profiles.TARGETS == {e4.DEFAULT: e4.DEFAULT_TARGET,
-                                e4.ELIGIBILITY: e4.ELIGIBILITY_TARGET, "fax": 153}  # FX5-G01
+                                e4.ELIGIBILITY: e4.ELIGIBILITY_TARGET, "fax": 153,  # FX5-G01
+                                "voice": 238}
     assert profiles.read_profile(_raw(install_profile="default")) == e4.DEFAULT
     assert profiles.read_profile(_raw(install_profile="eligibility")) == e4.ELIGIBILITY
 
