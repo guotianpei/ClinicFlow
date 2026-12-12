@@ -579,6 +579,7 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
 
         caller = asyncio.create_task(kv.use("fence", first, 5))
         await asyncio.wait_for(started.wait(), 1)
+        (first_op,) = tuple(sup.pending)                # captured: the only operation so far
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller                                # the caller unwinds at once
@@ -587,8 +588,7 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
         await asyncio.sleep(0.1)
         assert in_session == ["first-start"]            # second has not touched the session
         assert not q.done()
-        # the first operation is still owned (a design may also register the queued one)
-        assert len(sup.pending) >= 1 and any(not t.done() for t in sup.pending)
+        assert first_op in sup.pending and not first_op.done()   # the first op still owned
         tail.set()
         assert await asyncio.wait_for(q, 1) is True
         assert in_session == ["first-start", "first-end", "second"]
@@ -636,22 +636,27 @@ def test_cp7b_u_retained_queued_deadline_from_call_entry_behind_abandoned_use(
 
         caller = asyncio.create_task(rc.use(op, first, 30))
         await asyncio.wait_for(started.wait(), 1)
+        (first_op,) = tuple(sup.pending)                # captured: the only operation so far
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
         assert rc.poisoned is False                     # a caller cancel alone never poisons
-        t0 = time.monotonic()
-        with pytest.raises(adm.AdminDeadline):
-            await rc.use(op, queued, 0.2)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.2 + 0.15, elapsed            # bounded from call entry
-        assert not tail.is_set()                        # the first tail was never released
-        assert ran == ["first"]                         # the queued body never ran
-        assert rc.poisoned is True
-        assert any(not t.done() for t in sup.pending)   # the first operation still owned
-        assert conn.closed is False                     # kv: until lease; taint: after use
-        tail.set()
-        assert await sup.join(1.0) is True
+        try:
+            t0 = time.monotonic()
+            # bounded: a timeout-after-lock mutant fails here (TimeoutError) instead of hanging
+            with pytest.raises(adm.AdminDeadline):
+                await asyncio.wait_for(rc.use(op, queued, 0.2), 2.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.2 + 0.15, elapsed        # bounded from call entry
+            assert not tail.is_set()                    # the first tail was never released
+            assert ran == ["first"]                     # the queued body never ran
+            assert rc.poisoned is True
+            assert first_op in sup.pending and not first_op.done()   # first op still owned
+            assert conn.closed is False                 # kv: until lease; taint: after use
+        finally:
+            tail.set()                                  # unconditional bounded cleanup
+            joined = await sup.join(1.0)
+        assert joined is True
         assert conn.closed is (kind == "taint")
 
     asyncio.run(main())

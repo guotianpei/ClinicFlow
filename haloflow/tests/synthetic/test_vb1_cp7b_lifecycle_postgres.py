@@ -30,6 +30,11 @@ Rows -> design sections -> mutants discriminated (design 8):
   held body is released from the quiesce barrier -> closed, no named backend, K_V free, no
   terminal -> mutant "abandoned check removed from the transfer";
   acquisition_cancelled_unreleased_terminal: never released -> terminal (recording seam).
+- Every terminal row (acquisition_cancelled_unreleased_terminal, r4_* terminal,
+  tail_hold_terminal, f1_kv_poisoned_terminal_stays_held) observes K_V AND K_S retained
+  (the recording seam keeps the process alive and the lease step never runs), then tears
+  down BOTH lease resources explicitly (`_terminal_teardown`, checked) before asserting
+  that no name remains (F2, Codex REVISE 69521b8).
 - r4_kv_queued_check_bounded_behind_abandoned_use[watcher|book x drained|terminal] (R4):
   queued check fails closed within FENCE_S from call entry behind a held, caller-abandoned
   use -> mutant "timeout started only after lock acquisition".
@@ -205,6 +210,69 @@ async def _resist(release: asyncio.Event) -> None:
     while not release.is_set():
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.shield(release.wait())
+
+
+# F2 (Codex REVISE 69521b8): the terminal rows use the RECORDING fatal seam, so the process is
+# not exited; the unchanged coordinator returns at the failed quiesce and never runs the lease
+# step. Both lease resources therefore legitimately REMAIN after a terminal: the kv session
+# (K_V, `RetainedConn.lease_close()` is its kv-only API) and the distinct K_S lease session
+# (`runtime.lease`, a `SyntheticLease` on `<app>/lease`). The rows first OBSERVE that both are
+# retained, then tear BOTH down explicitly (test-owned cleanup; production semantics unchanged)
+# before asserting that every name is gone or starting another lifecycle.
+TEARDOWN_OK: dict[str, Any] = {"joined": True, "kv_closed": True, "ks_released": True}
+
+
+def _lease_app(lc: Any) -> str | None:
+    runtime = getattr(lc, "runtime", None)
+    lease = runtime.lease if runtime is not None else None
+    return None if lease is None else str(lease.application_name)
+
+
+async def _ks_retained(inst: b3.Install, lc: Any) -> bool:
+    """K_S still held by this lifecycle: its `/lease` backend is present AND a second session
+    cannot take the exclusive K_S lock."""
+    app = _lease_app(lc)
+    if app is None:
+        return False
+    present = bool(await asyncio.to_thread(b3.backends, inst, app))
+    free = await asyncio.to_thread(b3.ks_free, inst)
+    return present and not free
+
+
+async def _terminal_teardown(inst: b3.Install, lc: Any,
+                             releases: tuple[asyncio.Event, ...] = ()) -> dict[str, Any]:
+    """Explicit, bounded teardown of BOTH test-owned lease resources after a terminal row's
+    observations (F2). Never raises: each step's outcome is recorded (a class name on
+    failure) and the caller asserts `== TEARDOWN_OK` after its body, so a failing body keeps
+    its own diagnostic. kv None (never adopted) counts as closed."""
+    out: dict[str, Any] = {}
+    for ev in releases:
+        ev.set()
+    voice = getattr(lc, "voice", None)
+    try:
+        out["joined"] = None if voice is None else bool(await voice.ops.join(10))
+    except Exception as e:
+        out["joined"] = type(e).__name__
+    kv = None if voice is None else voice.kv
+    try:
+        if kv is not None and not kv.closed:
+            await asyncio.wait_for(kv.lease_close(), 10)
+        out["kv_closed"] = kv is None or kv.closed is True
+    except Exception as e:
+        out["kv_closed"] = type(e).__name__
+    runtime = getattr(lc, "runtime", None)
+    lease = runtime.lease if runtime is not None else None
+    try:
+        if lease is None:
+            out["ks_released"] = None
+        else:
+            app = str(lease.application_name)
+            await asyncio.wait_for(asyncio.to_thread(lease.release), 10)
+            await _until(lambda: b3.backends(inst, app) == [], 10)
+            out["ks_released"] = await asyncio.to_thread(b3.ks_free, inst)
+    except Exception as e:
+        out["ks_released"] = type(e).__name__
+    return out
 
 
 class Holder:
@@ -621,38 +689,52 @@ def test_cp7b_lc_acquisition_cancelled_unreleased_terminal(pg: s.PgCluster,
                                                            tmp_path: Path) -> None:
     """R2 terminal companion: as above, but the held kv acquisition body is NEVER released
     during the drain -> voice quiesce cannot join it -> terminal POOL_NOT_QUIESCENT recorded
-    through the RECORDING fatal seam (the process is not exited); the operation is still in
-    `pending`; nothing was adopted. Bounded cleanup afterwards: release, join, then the late
-    acquisition is closed by the transfer rule (no `/kv` backend; K_V free)."""
+    through the RECORDING fatal seam (the process is not exited); the CAPTURED acquisition
+    operation is still in `pending` (membership, not "any pending task"); nothing was adopted;
+    the K_S lease is retained (the lease step never ran). Then (F2) explicit teardown: release,
+    bounded join (the late acquisition is closed by the transfer rule), and the K_S lease
+    session released through `runtime.lease`; checked results; then no name remains and K_V
+    and K_S are free."""
     inst = _install(pg, tmp_path)
     entered = asyncio.Event()
     release = asyncio.Event()
     calls: list[tuple[Any, ...]] = []
+    lc_ref: list[Any] = []
+    first: set[Any] = set()
+    td: dict[str, Any] = {}
 
     async def hold(name: str) -> None:
         if name == "kv":
+            if lc_ref and lc_ref[0].voice is not None:
+                first.update(lc_ref[0].voice.ops.pending)   # the acquisition op, captured
             entered.set()
             await _resist(release)
 
     async def body() -> Any:
         _body_hold(hold)
         lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
+        lc_ref.append(lc)
         task: asyncio.Task[None] | None = None
         try:
             task = await _cancel_start_at_kv(lc, entered, release)
             assert not release.is_set()
             assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
-            assert any(not t.done() for t in lc.voice.ops.pending), lc.voice.ops.pending
+            assert first and first <= lc.voice.ops.pending, (first, lc.voice.ops.pending)
             assert lc.voice.kv is None
+            assert await _ks_retained(inst, lc) is True             # lease step never ran
         finally:
-            await _acq_cleanup(lc, task, release)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=30)
+            td.update(await _terminal_teardown(inst, lc, (release,)))
         assert lc.voice.ops.pending == set()
         return lc
 
     lc = asyncio.run(body())
+    assert td == TEARDOWN_OK, td
     assert lc.state == "FAILED" and len(calls) == 1
-    s.wait_for(lambda: b3.backends(inst, _prefix(lc) + "/kv") == [], 30)
-    assert _kv_free(inst)
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
     assert _creds(inst) == {}
 
 
@@ -699,35 +781,39 @@ def test_cp7b_lc_late_acquisition_closed(pg: s.PgCluster, tmp_path: Path) -> Non
 def test_cp7b_lc_tail_hold_terminal(pg: s.PgCluster, tmp_path: Path) -> None:
     """R3 terminal unconfirmed cleanup: TAIL_HOLD holds the revoke's completion/disposal tail
     (absorbing the cancel) past t_quiesce -> terminal POOL_NOT_QUIESCENT; the task is still in
-    `pending`; the adopted kv is NOT closed and a second session's try-lock on K_V is false.
-    Server timeouts stay enabled. (Cleanup afterwards: release, join, lease_close.)"""
+    `pending`; the adopted kv is NOT closed and a second session's try-lock on K_V is false;
+    the K_S lease is retained too (the lease step never ran). Server timeouts stay enabled.
+    Then (F2) explicit teardown of kv AND the K_S lease session, checked; no name remains."""
     inst = _install(pg, tmp_path)
     release = asyncio.Event()
     calls: list[tuple[Any, ...]] = []
+    td: dict[str, Any] = {}
 
     async def tail(name: str) -> None:
         if name == "revoke":
             await _resist(release)
 
-    async def body() -> None:
+    async def body() -> Any:
         lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
         await lc.start()
         _tail_hold(tail)
-        lc.request_stop("TEST")
-        res = await asyncio.wait_for(lc.wait_stopped(), 90)
         try:
+            lc.request_stop("TEST")
+            res = await asyncio.wait_for(lc.wait_stopped(), 90)
             assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
             assert len(calls) == 1 and "POOL_NOT_QUIESCENT" in calls[0], calls
             assert len(lc.voice.ops.pending) >= 1
             assert lc.voice.kv is not None and lc.voice.kv.closed is False
             assert await asyncio.to_thread(_kv_free, inst) is False
+            assert await _ks_retained(inst, lc) is True
         finally:
-            release.set()
-            await lc.voice.ops.join(5)
-            if lc.voice.kv is not None and not lc.voice.kv.closed:
-                await lc.voice.kv.lease_close()
+            td.update(await _terminal_teardown(inst, lc, (release,)))
+        return lc
 
-    asyncio.run(body())
+    lc = asyncio.run(body())
+    assert td == TEARDOWN_OK, td
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
 
 
 def test_cp7b_lc_tail_unset_control_drains(pg: s.PgCluster, tmp_path: Path) -> None:
@@ -828,34 +914,40 @@ def test_cp7b_lc_f1_kv_poisoned_held_until_lease_step(pg: s.PgCluster, tmp_path:
 def test_cp7b_lc_f1_kv_poisoned_terminal_stays_held(pg: s.PgCluster, tmp_path: Path) -> None:
     """3.4 F1 terminal variant: the fence's tail is held (TAIL_HOLD, absorbing the cancel)
     past t_quiesce -> poisoned, RUNTIME_LEASE_LOST, terminal POOL_NOT_QUIESCENT; kv is not
-    closed voluntarily and K_V stays held (try-lock false) after the terminal."""
+    closed voluntarily and K_V stays held (try-lock false) after the terminal; K_S retained
+    (the lease step never ran). Then (F2) explicit teardown of kv AND the K_S lease session,
+    checked; no name remains."""
     inst = _install(pg, tmp_path)
     release = asyncio.Event()
     calls: list[tuple[Any, ...]] = []
+    td: dict[str, Any] = {}
 
     async def tail(name: str) -> None:
         if name == "fence":
             await _resist(release)
 
-    async def body() -> None:
+    async def body() -> Any:
         lc = _lc(inst, fatal_exit=lambda *a: calls.append(a))
         await lc.start()
         _tail_hold(tail)
-        assert await lc.voice.fence() is False
-        assert lc.voice.kv.poisoned is True
-        res = await asyncio.wait_for(lc.wait_stopped(), 90)
         try:
+            assert await lc.voice.fence() is False
+            assert lc.voice.kv.poisoned is True
+            res = await asyncio.wait_for(lc.wait_stopped(), 90)
             assert res.disposition == "terminal" and res.code == "POOL_NOT_QUIESCENT", res
             assert res.reason == "RUNTIME_LEASE_LOST"
             assert lc.voice.kv.closed is False
             assert await asyncio.to_thread(_kv_free, inst) is False
+            assert await _ks_retained(inst, lc) is True
         finally:
-            release.set()
-            await lc.voice.ops.join(5)
-            await lc.voice.kv.lease_close()
+            td.update(await _terminal_teardown(inst, lc, (release,)))
+        return lc
 
-    asyncio.run(body())
+    lc = asyncio.run(body())
     assert len(calls) == 1
+    assert td == TEARDOWN_OK, td
+    s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
+    assert _kv_free(inst) and b3.ks_free(inst)
 
 
 def test_cp7b_lc_f1_kv_backend_terminated(pg: s.PgCluster, tmp_path: Path) -> None:
@@ -1004,6 +1096,7 @@ def test_cp7b_lc_r4_kv_queued_check_bounded_behind_abandoned_use(
             seen["lease_kv_closed"] = lc_ref[0].voice.kv.closed
 
     lc_ref: list[Any] = []
+    td: dict[str, Any] = {}
 
     async def check(lc: Any, which: str) -> tuple[Any, float]:
         call = lc.voice.lease_check if which == "watcher" else lc.voice.fence
@@ -1058,6 +1151,7 @@ def test_cp7b_lc_r4_kv_queued_check_bounded_behind_abandoned_use(
                 assert seen["first_ops"] <= lc.voice.ops.pending
                 assert lc.voice.kv.closed is False
                 assert await asyncio.to_thread(_kv_free, inst) is False   # K_V retained
+                assert await _ks_retained(inst, lc) is True              # K_S retained
             else:
                 assert calls == [] and res.disposition == "drained", (calls, res)
                 assert seen["lease_kv_free"] is False and seen["lease_kv_closed"] is False
@@ -1071,13 +1165,15 @@ def test_cp7b_lc_r4_kv_queued_check_bounded_behind_abandoned_use(
                 lc.request_stop("TEST")
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(lc.wait_stopped(), 90)
-            await lc.voice.ops.join(5)
-            if lc.voice.kv is not None and not lc.voice.kv.closed:
-                await asyncio.wait_for(lc.voice.kv.lease_close(), 10)
+            # F2: both outcomes end with the explicit, checked teardown; after a drained stop
+            # the lease step already released K_S and kv (each step then records success).
+            td.update(await _terminal_teardown(inst, lc))
 
     lc = asyncio.run(body())
+    assert td["joined"] is True and td["kv_closed"] is True, td
+    assert td["ks_released"] in ((True,) if outcome == "terminal" else (True, None)), td
     s.wait_for(lambda: _names(inst, _prefix(lc)) == [], 30)
-    assert _kv_free(inst)
+    assert _kv_free(inst) and b3.ks_free(inst)
 
 
 def test_cp7b_lc_r4_taint_queued_read_bounded_behind_abandoned_use(pg: s.PgCluster,

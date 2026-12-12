@@ -629,10 +629,21 @@ def session_of(inst: b3.Install, sid: str) -> dict[str, Any]:
     return dict(zip(cols, r, strict=True))
 
 
-def items_of(inst: b3.Install, sid: str) -> set[tuple[str, str, Any]]:
-    return {(str(r[0]), str(r[1]), r[2]) for r in inst.admin(
-        f"SELECT reason, discriminator, appointment_ref FROM {inst.schema}.m05_vb_items"
-        f" WHERE session_id = %s", (sid,))}
+#: one COMPLETE item payload: (reason, discriminator, op_id, appointment_ref, may_land_late,
+#: callback_text) - every staff-facing field the committed gateways write (vb_units.py items)
+Item = tuple[str, str, Any, Any, bool, Any]
+
+
+def items_of(inst: b3.Install, sid: str) -> set[Item]:
+    return {(str(r[0]), str(r[1]), r[2], r[3], bool(r[4]), r[5]) for r in inst.admin(
+        f"SELECT reason, discriminator, op_id::text, appointment_ref, may_land_late,"
+        f" callback_text FROM {inst.schema}.m05_vb_items WHERE session_id = %s", (sid,))}
+
+
+def binding_callback(inst: b3.Install) -> Any:
+    (r,) = inst.admin(f"SELECT callback_text FROM {inst.schema}.m05_vb_clinic_bindings"
+                      f" WHERE clinic_id = %s", (CLINIC,))
+    return r[0]
 
 
 def obs_of(inst: b3.Install, op_id: str) -> list[tuple[Any, ...]]:
@@ -707,27 +718,95 @@ def assert_settled(inst: b3.Install, op: dict[str, Any], w1: str, w2: str,
     assert sess["status"] == ("BOOKED_VERIFIED" if state == "VERIFIED" else "PENDING_STAFF"), sess
     assert sess["active_op_id"] is None and sess["last_op_id"] == op_id, sess
     assert sess["outcome_mode"] == "SIMULATED" and sess["finalized_at"] is not None, sess
-    expected: set[tuple[str, str]] = set()
     if state == "VERIFIED":                            # only L1 can read its own generic ref
-        assert op["lease_owner"] == w1 and ref in l1_refs, op
-    else:
-        got = {(r, d) for r, d, _ in items_of(inst, sid) if r.startswith("write_unconfirmed")}
-        if op["lease_owner"] == w2:                    # resolved by L2's R: foreign effects
-            want = "write_unconfirmed_readback" if ref is not None \
-                else "write_unconfirmed_ambiguous"
-            assert got == {(want, "")}, (op, got)
-        else:                                          # L1 resolved it in-request
-            assert op["lease_owner"] == w1, op
-            allowed = ({("write_unconfirmed_readback", "")} if ref is not None else
-                       {("write_unconfirmed_ambiguous", ""), ("write_unconfirmed_none_found", "")})
-            assert len(got) == 1 and got <= allowed, (op, got)
-        expected |= got
-    for kind, obs_ref, status, disposition in obs_of(inst, op_id):
+        assert ref in l1_refs, op
+    assert_items(op, w1, w2, items_of(inst, sid), obs_of(inst, op_id), binding_callback(inst))
+
+
+def item_oracle(op: dict[str, Any], w1: str, w2: str, obs: list[tuple[Any, ...]],
+                cb: Any) -> list[set[Item]]:
+    """The accepted COMPLETE item sets of one settled op (any one of them must equal the
+    session's items exactly). Contract (committed vb_units.py, v1r6 A5.4, VB-R19):
+    - F-unres item (m05_vb_book_finalize_unresolved): reason = the cause, discriminator '',
+      op_id = the op, appointment_ref = the op's stored ref for write_unconfirmed_readback
+      (cause only from WRITTEN) and NULL for write_unconfirmed_ambiguous / _none_found (only
+      from INTENT / UNKNOWN), may_land_late = true, callback_text = the clinic binding's;
+    - LO3 / LO4 (m05_vb_late_finish): late_write_after_resolution, discriminator =
+      appointment_ref = the LATE observation's ref, op_id = the op, may_land_late = false;
+    - LO5: late_result_contradiction, discriminator = op_id, appointment_ref NULL,
+      may_land_late = false; LO1 / LO2 / LO6 / LO7 add no item (LO2 relies on the existing
+      write_unconfirmed_readback item, which carries the known ref)."""
+    op_id, state, ref, owner = op["op_id"], op["state"], op["appointment_ref"], op["lease_owner"]
+    late: set[Item] = set()
+    for kind, obs_ref, status, disposition in obs:
         want_d, item = lo_expect(state, ref, op_id, str(kind), obs_ref)
         assert (status, disposition) == ("PROCESSED", want_d), (op, kind, obs_ref, disposition)
         if item is not None:
-            expected.add(item)
-    assert {(r, d) for r, d, _ in items_of(inst, sid)} == expected, (op, items_of(inst, sid))
+            reason, disc = item
+            iref = obs_ref if reason == "late_write_after_resolution" else None
+            late.add((reason, disc, op_id, iref, False, cb))
+    if state == "VERIFIED":
+        assert owner == w1, op
+        return [late]
+    assert state == "UNRESOLVED", op
+    if ref is not None:                                # from WRITTEN: the known ref is carried
+        causes: tuple[str, ...] = ("write_unconfirmed_readback",)
+    elif owner == w2:                                  # L2's R on a foreign INTENT / UNKNOWN
+        causes = ("write_unconfirmed_ambiguous",)
+    else:                                              # L1 resolved it in-request
+        assert owner == w1, op
+        causes = ("write_unconfirmed_ambiguous", "write_unconfirmed_none_found")
+    return [late | {(c, "", op_id, ref, True, cb)} for c in causes]
+
+
+def assert_items(op: dict[str, Any], w1: str, w2: str, items: set[Item],
+                 obs: list[tuple[Any, ...]], cb: Any) -> None:
+    options = item_oracle(op, w1, w2, obs, cb)
+    assert items in options, ("item payloads", op, sorted(map(str, items)), options)
+
+
+def test_cp7b_settled_item_oracle_controls() -> None:
+    """CONTROL (labelled, hand-built state, pure; needs no CP7b code): the settlement item
+    oracle accepts the contract's complete payload and REJECTS a missing reference, an
+    unrelated reference, a wrong reason and a wrong may_land_late (Codex F3)."""
+    w1, w2, cb = "w-l1", "w-l2", "CB-TEXT"
+    # foreign WRITTEN recovered by L2 -> UNRESOLVED, with a processed LO2 observation
+    lo2 = {"op_id": "op-a", "state": "UNRESOLVED", "appointment_ref": "APPT-1",
+           "lease_owner": w2}
+    lo2_obs = [("BOOKED", "APPT-1", "PROCESSED", "KNOWN_UNRESOLVED")]
+
+    def rb(ref: Any, reason: str = "write_unconfirmed_readback", late: bool = True) -> set[Item]:
+        return {(reason, "", "op-a", ref, late, cb)}
+
+    assert_items(lo2, w1, w2, rb("APPT-1"), lo2_obs, cb)                   # accepted
+    for bad in (rb(None), rb("APPT-OTHER"), rb("APPT-1", "write_unconfirmed_ambiguous"),
+                rb("APPT-1", late=False), set()):
+        with pytest.raises(AssertionError):                                 # rejected
+            assert_items(lo2, w1, w2, bad, lo2_obs, cb)
+    # lost result: foreign INTENT recovered by L2 (NULL stored ref), LO3 late write APPT-9
+    lo3 = {"op_id": "op-b", "state": "UNRESOLVED", "appointment_ref": None, "lease_owner": w2}
+    lo3_obs = [("BOOKED", "APPT-9", "PROCESSED", "LATE_WRITE")]
+    amb: Item = ("write_unconfirmed_ambiguous", "", "op-b", None, True, cb)
+
+    def lw(ref: Any) -> Item:
+        return ("late_write_after_resolution", "APPT-9", "op-b", ref, False, cb)
+
+    assert_items(lo3, w1, w2, {amb, lw("APPT-9")}, lo3_obs, cb)            # accepted
+    for bad in ({amb, lw(None)}, {amb, lw("APPT-OTHER")}, {amb},
+                {("write_unconfirmed_ambiguous", "", "op-b", "APPT-9", True, cb), lw("APPT-9")},
+                {("write_unconfirmed_none_found", "", "op-b", None, True, cb), lw("APPT-9")}):
+        with pytest.raises(AssertionError):                                 # rejected
+            assert_items(lo3, w1, w2, bad, lo3_obs, cb)
+    # LO4: L1's VERIFIED op, a divergent late BOOKED ref -> the item carries the LATE ref
+    lo4 = {"op_id": "op-c", "state": "VERIFIED", "appointment_ref": "APPT-1", "lease_owner": w1}
+    lo4_obs = [("BOOKED", "APPT-2", "PROCESSED", "DIVERGENT")]
+    def lw4(ref: Any) -> Item:
+        return ("late_write_after_resolution", "APPT-2", "op-c", ref, False, cb)
+
+    assert_items(lo4, w1, w2, {lw4("APPT-2")}, lo4_obs, cb)                # accepted
+    for ref4 in ("APPT-1", None):
+        with pytest.raises(AssertionError):                                 # rejected
+            assert_items(lo4, w1, w2, {lw4(ref4)}, lo4_obs, cb)
 
 
 # =============================================================================== rows
@@ -993,11 +1072,25 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     assert r["kind"] in ACCEPTED_KINDS, r
     s1 = l1.do("sim")
     assert offer_key(x) in keys(s1)                    # the insert followed L2's acquisition
-    (op,) = ops(inst, l1.info["worker_id"])
-    assert op[1] in OP_STATES and op[1] != "FAILED", op
+    (l1_ref,) = [a["ref"] for a in s1["active"] if tuple(a["key"]) == offer_key(x)]
+    w1, w2 = l1.info["worker_id"], l2.info["worker_id"]
+    # BRANCH (design 2.1): L1's B2 / read-back may commit over a reconnected pool connection or
+    # fail. Observed from durable state right after L1's book returned, BEFORE any recovery: a
+    # stored ref exists only if B2 committed (a simulator write is no proof of a committed B2).
+    (op,) = ops(inst, w1)
+    post_state, post_ref = op[1], op[3]
+    if post_ref is not None:
+        branch = "durable_b2"                          # B2 committed L1's simulator ref
+        assert post_ref == l1_ref, (op, l1_ref)
+        assert post_state in ("WRITTEN", "VERIFIED", "UNRESOLVED"), op
+        assert (r["kind"] == "OP_BOOKED") == (post_state == "VERIFIED"), (r, op)
+    else:
+        branch = "lost_result"                         # B2's result lost: no stored ref
+        assert post_state in ("INTENT", "UNKNOWN", "UNRESOLVED"), op
+        assert r["kind"] != "OP_BOOKED", (r, op)       # never a booked claim without B2
+    print(f"CP7b residual branch: {branch} (post-return state {post_state})")
     assert_no_double(l1, l2)
     # R6: settle through the accepted branches and prove immutability (as the in-flight row)
-    w1, w2 = l1.info["worker_id"], l2.info["worker_id"]
     l1.halt()
     s1 = l1.do("sim")
     l1_calls = int(s1["book_calls"])
@@ -1008,8 +1101,32 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     run_ok(l2, "recover")
     run_ok(l2, "late")
     (op_row,) = op_rows(inst, w1)
-    assert op_row["appointment_ref"] in refs, op_row  # residual write recorded, not fabricated
-    assert_settled(inst, op_row, w1, w2, refs)
+    assert op_row["appointment_ref"] == post_ref, (branch, op_row)   # never fabricated/changed
+    for kind, obs_ref, _st, _disp in obs_of(inst, op_row["op_id"]):
+        if kind == "BOOKED":                           # the only write that exists is L1's
+            assert obs_ref == l1_ref, (branch, kind, obs_ref, l1_ref)
+    if branch == "durable_b2":
+        if post_state == "WRITTEN":                    # L2's R: foreign WRITTEN -> readback item
+            assert (op_row["state"], op_row["lease_owner"]) == ("UNRESOLVED", w2), op_row
+        else:                                          # L1 already terminal: R leaves it
+            assert (op_row["state"], op_row["lease_owner"]) == (post_state, w1), op_row
+        want_unres = {("write_unconfirmed_readback", "", op_row["op_id"], l1_ref, True,
+                       binding_callback(inst))} if op_row["state"] == "UNRESOLVED" else set()
+    else:
+        assert op_row["state"] == "UNRESOLVED", op_row
+        if post_state in ("INTENT", "UNKNOWN"):        # L2's R: foreign effects ambiguous
+            assert op_row["lease_owner"] == w2, op_row
+            want_unres = {("write_unconfirmed_ambiguous", "", op_row["op_id"], None, True,
+                           binding_callback(inst))}
+        else:                                          # L1 resolved it in-request, NULL ref
+            assert op_row["lease_owner"] == w1, op_row
+            want_unres = {i for i in items_of(inst, op_row["session_id"])
+                          if i[0].startswith("write_unconfirmed")}
+            assert len(want_unres) == 1 and next(iter(want_unres))[3] is None, want_unres
+    got_unres = {i for i in items_of(inst, op_row["session_id"])
+                 if i[0].startswith("write_unconfirmed")}
+    assert got_unres == want_unres, (branch, got_unres, want_unres)
+    assert_settled(inst, op_row, w1, w2, refs)         # complete payloads incl. LO items
     frozen = terminal_responses(inst, w1)
     assert len(frozen) == 1, frozen                    # NONEMPTY
     snap = settle_snapshot(inst, w1)
