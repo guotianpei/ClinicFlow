@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
+import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -233,8 +234,23 @@ class CatalogGateways:
             await gateway_commit_pause(gateway)     # test seam: returned, not yet committed
             return None if row is None else row[0]
 
-        value = await self._rt.gateway.with_tenant_transaction(context, body)
+        try:
+            value = await self._rt.gateway.with_tenant_transaction(context, body)
+        except psycopg.Error as error:
+            # the service maps refusals by the EXACT (SQLSTATE, primary message) pair; psycopg
+            # carries the message in diag only. Detail/hint/context never leave this frame.
+            raise GatewayError(error.sqlstate, error.diag.message_primary) from None
         return value if isinstance(value, dict) else {"value": value}
+
+
+class GatewayError(Exception):
+    """A gateway statement's database error, reduced to its SQLSTATE and primary message (the
+    pair the VB1 service maps); no detail, hint, context or parameters."""
+
+    def __init__(self, sqlstate: str | None, message: str | None) -> None:
+        super().__init__(f"{sqlstate}")
+        self.sqlstate = sqlstate
+        self.message = message
 
 
 # ---------------------------------------------------------------------------- taint
@@ -546,6 +562,31 @@ class VbRuntime:
         assert self._schema is not None
         return sql.Identifier(self._schema, table)
 
+    async def read_statuses(self, clinic_id: str) -> list[str]:
+        """D7: one supervised read-only admin SELECT of `m05_vb_call_sessions.status` in the
+        ATTESTED schema (schema-qualified; never search_path) for `clinic_id`. No commit.
+        Raises on refusal, error or deadline (the page shows "unavailable")."""
+        if self._endpoint is None or self._schema is None:
+            raise SyntheticRefused("VOICE_WORKER_FAILED")
+
+        async def body(op: Op) -> list[str]:
+            conn = await admin_op_connect(self._endpoint, ADMIN_OP_S, read_only=True,
+                                          application_name=self.name("adm"))
+            try:
+                await body_hold("metric")
+                if op.abandoned:
+                    raise AdminDeadline("metric")
+                cur = await conn.execute(sql.SQL(
+                    "SELECT status FROM {} WHERE clinic_id = %s").format(
+                    self._ident("m05_vb_call_sessions")), (clinic_id,))
+                rows = await cur.fetchall()
+                await tail_hold("metric")
+            finally:
+                await conn.close()
+            return [r[0] for r in rows]
+
+        return await self.ops.run("metric", body, ADMIN_OP_S)
+
     async def _rotate(self) -> None:
         """2.2: one supervised read-write operation, one transaction, one COMMIT. A deadline
         (possibly during COMMIT) is VOICE_CREDENTIAL_UNCERTAIN; the task stays owned."""
@@ -581,16 +622,20 @@ class VbRuntime:
                     raise SyntheticRefused("VOICE_CLOCK_BEHIND")
                 clock = EffectiveClock(self._base, floor)
                 t_act = clock()
-                await conn.execute(sql.SQL(
+                cur = await conn.execute(sql.SQL(
                     "UPDATE {} SET valid_until = %s WHERE line_ids = ARRAY[%s]::text[]"
-                    " AND (valid_until IS NULL OR valid_until > %s)").format(
+                    " AND (valid_until IS NULL OR valid_until > %s)"
+                    " RETURNING credential_id, valid_from").format(
                     self._ident("m05_vb_integrations")), (t_act, line, t_act))
+                retired = sorted(await cur.fetchall(), key=lambda r: (r[1], str(r[0])))
+                # the new row replaces the newest row it retired (history rows stay unlinked)
+                replaces = retired[-1][0] if retired else None
                 await conn.execute(sql.SQL(
                     "INSERT INTO {} (credential_id, token_sha256, line_ids, valid_from,"
                     " valid_until, replaces_credential_id, created_at)"
                     " VALUES (%s, %s, ARRAY[%s]::text[], %s, NULL, %s, %s)").format(
                     self._ident("m05_vb_integrations")),
-                    (cid, token_sha, line, t_act, existing[0][0] if existing else None, t_act))
+                    (cid, token_sha, line, t_act, replaces, t_act))
                 self.clock, self.valid_from, self.line_id = clock, t_act, line
                 await conn.commit()
                 await tail_hold("rotate")

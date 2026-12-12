@@ -571,7 +571,10 @@ def build_services(rt: Any, note_keys: Any, state: Mapping[str, Any], *,
 
     # E4: the eligibility profile serves the E3b v4 staff service (case view, contact,
     # per-kind outcomes); the default profile keeps StaffServiceV3.
-    cls = _synthetic_staff_v4() if profile in ("eligibility", "fax") else StaffServiceV3
+    from haloflow.synthetic.profiles import has_eligibility
+
+    # VB1 CP7b: every profile composing the eligibility package (eligibility, fax, voice)
+    cls = _synthetic_staff_v4() if has_eligibility(profile) else StaffServiceV3
     m05 = cls(rt.gateway, keys=note_keys,
               foundation=EventFoundation(rt.gateway, producer_service=M05_PRODUCER))
     return SyntheticServices(resolver=rt.resolver, staff=StaffService(rt.gateway), m05=m05,

@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -45,7 +46,10 @@ class StateDir:
         self.path = Path(path)
 
     @contextmanager
-    def locked(self) -> Iterator[LockedState]:
+    def locked(self, wait_s: float = 0.0) -> Iterator[LockedState]:
+        """The exclusive state lock. `wait_s` (default 0: refuse at once, the B2 behaviour)
+        bounds a retry for a lock held by another short critical section (VB1 CP7b: two voice
+        lifespans starting together read the state within microseconds of each other)."""
         dir_fd = _open_dir(self.path)
         lock_fd = -1
         try:
@@ -60,10 +64,15 @@ class StateDir:
                 raise SyntheticRefused("STATE_PERMISSIONS")
             if stat.S_IMODE(st.st_mode) != 0o600:
                 os.fchmod(lock_fd, 0o600)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise SyntheticRefused("STATE_LOCKED") from None
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SyntheticRefused("STATE_LOCKED") from None
+                    time.sleep(0.01)
             for name in os.listdir(dir_fd):                 # stale temps of a dead writer
                 if name.startswith(_TMP_PREFIX):
                     os.unlink(name, dir_fd=dir_fd)

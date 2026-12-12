@@ -58,6 +58,8 @@ DEFAULT_APPLICATION_NAME: Final = "haloflow-synthetic"
 PRODUCERS: Final = ("writeback", "reminder", "due")
 LEASE_LOST: Final = "RUNTIME_LEASE_LOST"
 FATAL_EXIT_CODE: Final = 3
+#: VB1 CP7b F1: the bounded state-lock wait of a voice start (read and first-start marker)
+STATE_WAIT_S: Final = 1.0
 MAX_TOTAL_S: Final = 60
 QUIESCE_POLL_S: Final = 0.02
 CLEANUP_CONNECT_TIMEOUT_S: Final = 5
@@ -533,7 +535,9 @@ class SyntheticLifecycle:
         check_a0(env, attest_flag=True)                                    # A0: no I/O
         endpoint = parse_admin_dsn(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"], env)
         state_dir = env["HALOFLOW_SYNTHETIC_STATE"]
-        with StateDir(state_dir).locked() as st:
+        # VB1 CP7b F1: voice starts may race (K_V decides); a bounded wait on the read lock only
+        with StateDir(state_dir).locked(
+                wait_s=STATE_WAIT_S if self.profile == profiles.VOICE else 0.0) as st:
             state = st.read()
         if state is None:
             raise SyntheticRefused("STATE_MISSING")

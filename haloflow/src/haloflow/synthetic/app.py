@@ -85,6 +85,10 @@ def create_synthetic_app(environ: Mapping[str, str] | None = None, *,
         install_fax_simulator(app, lc)
         install_fax_staff_routes(app, lc)
         install_fax_ui(app, lc)            # FX3b: the fax staff screen
+    if getattr(lc, "profile", None) == "voice":  # VB1 CP7b: voice simulator route, page, form
+        from haloflow.synthetic.vb_sim_page import install_vb_sim_page
+
+        install_vb_sim_page(app, lc)
     app.add_middleware(LocalGate, lifecycle=lc, allowed=allowed)
     app.state.lifecycle = lc
     return app
