@@ -1008,7 +1008,7 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     run_ok(l2, "recover")
     run_ok(l2, "late")
     (op_row,) = op_rows(inst, w1)
-    assert op_row["appointment_ref"] in refs, op_row  # the residual write is recorded, never fabricated
+    assert op_row["appointment_ref"] in refs, op_row  # residual write recorded, not fabricated
     assert_settled(inst, op_row, w1, w2, refs)
     frozen = terminal_responses(inst, w1)
     assert len(frozen) == 1, frozen                    # NONEMPTY
