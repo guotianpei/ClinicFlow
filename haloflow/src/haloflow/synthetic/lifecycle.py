@@ -93,6 +93,9 @@ class LifecycleConfig:
     # E4 (D-E4-3, v1r1 R4): the eligibility profile's fourth producer. Counted into the drain
     # deadline ONLY when that producer runs, so the default profile's t_total is unchanged.
     eligibility_stop_timeout_s: float = 4
+    # VB1 CP7b (design v1r4 3.3): the voice producer, counted ONLY for the voice profile
+    # (`check_voice_budget`), so every other profile's accepted budgets are unchanged.
+    voice_stop_timeout_s: float = 4
 
     def __post_init__(self) -> None:
         lease = self.lease_check_s
@@ -110,6 +113,8 @@ class LifecycleConfig:
         if not _positive(self.eligibility_stop_timeout_s) \
                 or self.eligibility_stop_timeout_s > 10:
             raise SyntheticRefused("BUDGET_INVALID")
+        if not _positive(self.voice_stop_timeout_s) or self.voice_stop_timeout_s > 10:
+            raise SyntheticRefused("BUDGET_INVALID")
         if self.t_total + 2 * self.eligibility_stop_timeout_s > MAX_TOTAL_S:
             raise SyntheticRefused("BUDGET_TOTAL_EXCEEDED")
         if self.t_total > MAX_TOTAL_S:
@@ -126,6 +131,20 @@ class LifecycleConfig:
         if producer == "eligibility":
             return float(self.eligibility_stop_timeout_s)
         return float(self.stop_timeout_s[PRODUCERS.index(producer)])
+
+
+def check_voice_budget(config: LifecycleConfig) -> None:
+    """The voice profile's extra budget rules (design v1r4 3.3/3.4), checked before any I/O:
+    the drain total including both the eligibility and the voice producers stays <= 60 s, and
+    the pool step can always fit one bounded administrative revoke plus its close."""
+    from haloflow.synthetic.vb_admin import ADMIN_OP_S
+
+    total = (config.t_total + 2 * config.eligibility_stop_timeout_s
+             + 2 * config.voice_stop_timeout_s)
+    if total > MAX_TOTAL_S:
+        raise SyntheticRefused("BUDGET_TOTAL_EXCEEDED")
+    if config.t_pool < ADMIN_OP_S + 2:
+        raise SyntheticRefused("BUDGET_INVALID")
 
 
 def _positive(value: object) -> bool:

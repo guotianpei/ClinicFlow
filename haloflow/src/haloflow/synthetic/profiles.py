@@ -13,6 +13,11 @@ FX-IN FX3a adds the `fax` profile: the eligibility profile plus the fax units FX
 staff who can act, OD-FX11), the fax statement keys,
 the fax ingress workload and one synthetic receiving line. Everything the eligibility profile
 composes, the fax profile composes too (`has_eligibility`).
+
+VB1 CP7b (design v1r4 D1) adds the `voice` profile: the eligibility profile plus the
+D3a..D3c3 units, HX1 and VB1 (target 238; no FX unit), the voice runtime, one synthetic voice
+binding and line. It composes the eligibility package (`has_eligibility`) and runs the
+eligibility schedulers; the voice loops are its own lifecycle producer.
 """
 
 from __future__ import annotations
@@ -25,16 +30,21 @@ from haloflow.synthetic.errors import SyntheticRefused
 DEFAULT: Final = "default"
 ELIGIBILITY: Final = "eligibility"
 FAX: Final = "fax"
-PROFILES: Final = (DEFAULT, ELIGIBILITY, FAX)
+VOICE: Final = "voice"
+PROFILES: Final = (DEFAULT, ELIGIBILITY, FAX, VOICE)
 STATE_FIELD: Final = "install_profile"
 # OD-EL12 (Rachel 2026-11-22): the eligibility profile adds the t127 contact-history read;
 # E5 (EL-12) adds t128..t134, the simulated chart documentation units.
-TARGETS: Final = {DEFAULT: 97, ELIGIBILITY: 135, FAX: 153}    # E5: t128..t135; FX5: ..t153
+TARGETS: Final = {DEFAULT: 97, ELIGIBILITY: 135, FAX: 153,    # E5: t128..t135; FX5: ..t153
+                  VOICE: 238}                                  # VB1 CP7b: EL + D3 + HX1 + VB1
 B5_SCHEDULERS: Final = ("due", "reminder", "writeback")
 _SCHEDULERS: Final = {DEFAULT: B5_SCHEDULERS, ELIGIBILITY: (*B5_SCHEDULERS, "eligibility"),
-                      FAX: (*B5_SCHEDULERS, "eligibility")}
+                      FAX: (*B5_SCHEDULERS, "eligibility"),
+                      VOICE: (*B5_SCHEDULERS, "eligibility")}
 _EL_FLAGS: Final = {"include_el1": True, "include_el2": True, "include_el3a": True,
                     "include_el3b": True, "include_el4": True, "include_el5": True}
+_D3_FLAGS: Final = {"include_d3a": True, "include_d3b": True, "include_d3c": True,
+                    "include_d3c2": True, "include_d3c3": True}
 
 
 def _no_duplicate_field(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -82,9 +92,9 @@ def check_request(installed: str, requested: str) -> None:
 
 
 def has_eligibility(profile: str) -> bool:
-    """True for the profiles that compose the eligibility package (eligibility, fax). Never
-    raises (an unknown value is simply not one of them)."""
-    return type(profile) is str and profile in (ELIGIBILITY, FAX)
+    """True for the profiles that compose the eligibility package (eligibility, fax, voice).
+    Never raises (an unknown value is simply not one of them)."""
+    return type(profile) is str and profile in (ELIGIBILITY, FAX, VOICE)
 
 
 def registry(profile: str) -> Any:
@@ -95,6 +105,9 @@ def registry(profile: str) -> Any:
     if profile == FAX:
         return build_synthetic_registry(**_EL_FLAGS, include_fx1=True, include_fx2=True,
                                         include_fx4=True, include_fx5=True)
+    if profile == VOICE:
+        return build_synthetic_registry(**_EL_FLAGS, **_D3_FLAGS, include_hx1=True,
+                                        include_vb1=True)
     return build_synthetic_registry(**_EL_FLAGS)
 
 
@@ -106,6 +119,8 @@ def catalog(profile: str) -> Any:
     if profile == FAX:
         return build_synthetic_catalog(**_EL_FLAGS, include_fx1=True, include_fx2=True,
                                        include_fx3=True, include_fx4=True, include_fx5=True)
+    if profile == VOICE:
+        return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True)
     return build_synthetic_catalog(**_EL_FLAGS)
 
 
