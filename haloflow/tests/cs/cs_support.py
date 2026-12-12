@@ -1,0 +1,211 @@
+"""Shared support for the CS (change-scoped CI) tests. Pure: no database, no network.
+
+Contract pinned by these tests (Codex ALIGN c91c8de4 on CS CP0 v1r2,
+``claude_cs-cp0-v1r2-2026-12-12.md``). Modules live in ``haloflow/ci`` and are stdlib-only.
+
+``ci_select_mode``
+  ``Change(status: str, paths: tuple[str, ...])``  (status as git prints it: A M D T, R075, C100)
+  ``Ctx(event, ref=None, action=None, payload_draft=None, api_draft=None, api_labels=None,
+        changes=None, flags=frozenset(), superseded=False)``
+      ``api_labels``/``api_draft`` None means the run-time PR read failed or was not made;
+      ``changes`` None means no change list; ``flags`` subset of
+      {"pr_read_failed", "base_missing", "merge_base_missing", "diff_failed", "diff_parse_failed"}.
+  ``Decision(mode, row, paths, reason)``; ``mode`` in FULL SCOPED NONE STALE;
+      ``paths`` a sorted tuple.
+  ``load_scope_map(path) -> ScopeMap`` raises ``ScopeMapError``; ``DEFAULT_SCOPE_MAP`` (Path).
+      ``ScopeMap.always_full`` (list of globs in file order); ``ScopeMap.classify(path)`` is the
+      per-path lookup ``select_mode`` calls (a fault there propagates out of ``select_mode``).
+      Globs: ``**`` = zero or more whole segments, ``*`` = within one segment, case-sensitive.
+  ``select_mode(ctx, scope_map) -> Decision`` (pure).
+
+``ci_resolve``
+  ``parse_name_status_z(data: bytes) -> tuple[Change, ...]`` raises ``DiffParseError``.
+  ``parse_commit_parents(commit_text: str) -> list[str]`` raises ``ResolveError``.
+  ``Event(name, payload, github_sha, repo, inputs_pr=None, inputs_head=None)``
+  ``resolve(event, api, git, scope_map) -> Resolved`` raises ``ResolveError`` (phase A).
+      api: ``get_pull(repo, number) -> dict`` (raises ``ApiError``)
+      git: ``fetch(*shas)``, ``commit_text(sha) -> str``, ``merge_base(a, b) -> str | None``,
+           ``deepen()``, ``diff_name_status_z(base, head) -> bytes``  (raise ``GitError``)
+  ``Resolved``: tested_sha, head_sha, base_sha, tested_parents (tuple), mode, row, reason,
+      paths (tuple), event.
+  CLI: ``python3 -I ci/ci_resolve.py --event-path P --event-name N --repo R --github-sha S
+      [--inputs-pr X --inputs-head Y] --output FILE`` using ``gh`` and ``git`` from PATH.
+
+``ci_identity``
+  ``FULL_INVENTORY`` (nine (job, rows, part) tuples), ``ADVISORY`` ((job, None, None)).
+  ``artifact_name(kind, job, rows, part, run_id, attempt) -> str``.
+  CLI ``stage`` and ``check`` (arguments in the CP0 v1r2 section 4).
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+HALOFLOW = Path(__file__).resolve().parents[2]
+REPO = HALOFLOW.parent
+CI = HALOFLOW / "ci"
+WORKFLOW = REPO / ".github" / "workflows" / "m01.yml"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+if str(CI) not in sys.path:
+    sys.path.insert(0, str(CI))
+
+# Fixed synthetic SHAs (40 lowercase hex).
+B = "b" * 40
+H = "c" * 40
+M = "d" * 40
+H2 = "e" * 40
+X = "f" * 40
+W = "a" * 40
+
+
+def sel() -> ModuleType:
+    return importlib.import_module("ci_select_mode")
+
+
+def res() -> ModuleType:
+    return importlib.import_module("ci_resolve")
+
+
+def ident() -> ModuleType:
+    return importlib.import_module("ci_identity")
+
+
+def scope_map() -> Any:
+    s = sel()
+    return s.load_scope_map(s.DEFAULT_SCOPE_MAP)
+
+
+def commit_text(parents: list[str], tree: str = "0" * 40) -> str:
+    lines = [f"tree {tree}"] + [f"parent {p}" for p in parents]
+    lines += ["author a <a@x> 0 +0000", "committer a <a@x> 0 +0000", "", "msg", ""]
+    return "\n".join(lines)
+
+
+def workflow() -> dict[str, Any]:
+    import yaml
+
+    data: dict[str, Any] = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    # BaseLoader keeps every scalar a string and keeps the key "on" as "on".
+    return data
+
+
+def jobs() -> dict[str, Any]:
+    j: dict[str, Any] = workflow()["jobs"]
+    return j
+
+
+def write_shim(directory: Path, name: str, scenario: Path) -> None:
+    """An executable ``gh``/``git`` replaying ``scenario``.
+
+    ``scenario`` is JSON: {"<tool> <argv prefix>": {"out", "code", "bytes"}}; longest prefix wins.
+    """
+    shim = directory / name
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"sc = json.load(open({str(scenario)!r}))\n"
+        f"tool = {name!r}\n"
+        "args = sys.argv[1:]\n"
+        "keys = [tool + ' ' + ' '.join(args[:n]) for n in range(len(args), 0, -1)] + [tool]\n"
+        "for k in keys:\n"
+        "    if k in sc:\n"
+        "        r = sc[k]\n"
+        "        out = r.get('out', '')\n"
+        "        if r.get('bytes'):\n"
+        "            sys.stdout.buffer.write(bytes.fromhex(out))\n"
+        "        else:\n"
+        "            sys.stdout.write(out)\n"
+        "        sys.exit(r.get('code', 0))\n"
+        "sys.stderr.write('shim: no scenario for ' + repr(args) + '\\n')\n"
+        "sys.exit(97)\n",
+        encoding="utf-8",
+    )
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def run_resolve_cli(
+    tmp: Path,
+    scenario: dict[str, Any],
+    event_name: str,
+    payload: dict[str, Any],
+    github_sha: str,
+    inputs: dict[str, str] | None = None,
+    output_writable: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str] | None, str]:
+    """Run the real CLI with shimmed gh/git. Returns (exit code, parsed outputs or None, stderr)."""
+    bindir = tmp / "bin"
+    bindir.mkdir(exist_ok=True)
+    sc = tmp / "scenario.json"
+    sc.write_text(json.dumps(scenario), encoding="utf-8")
+    write_shim(bindir, "gh", sc)
+    write_shim(bindir, "git", sc)
+    ev = tmp / "event.json"
+    ev.write_text(json.dumps(payload), encoding="utf-8")
+    out = tmp / "github_output"
+    if output_writable:
+        out.write_text("", encoding="utf-8")
+    else:
+        out.mkdir()  # a directory cannot be opened for append
+    cmd = [
+        sys.executable,
+        "-I",
+        str(CI / "ci_resolve.py"),
+        "--event-path",
+        str(ev),
+        "--event-name",
+        event_name,
+        "--repo",
+        "o/r",
+        "--github-sha",
+        github_sha,
+        "--output",
+        str(out),
+    ]
+    for k, v in (inputs or {}).items():
+        cmd += [f"--inputs-{k}", v]
+    env = {"PATH": f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp)}
+    env.update(extra_env or {})
+    p = subprocess.run(cmd, cwd=str(tmp), env=env, capture_output=True, text=True, timeout=60)
+    outputs: dict[str, str] | None = None
+    if output_writable:
+        outputs = parse_github_output(out.read_text(encoding="utf-8"))
+    return p.returncode, outputs, p.stderr
+
+
+def parse_github_output(text: str) -> dict[str, str]:
+    """Parse ``key=value`` lines (single-line values only; JSON values are one line)."""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        assert sep, f"malformed output line {line!r}"
+        assert key not in result, f"duplicate output key {key}"
+        result[key] = value
+    return result
+
+
+OUTPUT_KEYS = frozenset(
+    {
+        "tested_sha",
+        "head_sha",
+        "base_sha",
+        "tested_parents",
+        "mode",
+        "row",
+        "reason",
+        "paths",
+        "event",
+        "resolved_at",
+    }
+)
