@@ -39,7 +39,14 @@ DEFAULT_SCOPE_MAP = Path(__file__).with_name("scope-map.json")
 PROTECTED_PUSH_REFS = ("refs/heads/main", "refs/heads/feature/m01-tenant-context")
 FULL_CI_LABEL = "full-ci"
 # Phase-B flags in the order they are reported when several are set.
-ROW5_FLAGS = ("base_missing", "merge_base_missing", "diff_failed", "diff_parse_failed")
+# ``scope_map_error``: the scope map could not be loaded (phase B; CS GREEN v1r1, Codex R1).
+ROW5_FLAGS = (
+    "scope_map_error",
+    "base_missing",
+    "merge_base_missing",
+    "diff_failed",
+    "diff_parse_failed",
+)
 KNOWN_FLAGS = frozenset({"pr_read_failed", *ROW5_FLAGS})
 
 INVALID = "invalid"
@@ -203,8 +210,12 @@ def _full(row: int, reason: str) -> Decision:
     return Decision("FULL", row, (), reason)
 
 
-def select_mode(ctx: Ctx, scope_map: ScopeMap) -> Decision:
-    """The decision table above. A fault in ``scope_map.classify`` propagates (S28)."""
+def select_mode(ctx: Ctx, scope_map: ScopeMap | None) -> Decision:
+    """The decision table above. A fault in ``scope_map.classify`` propagates (S28).
+
+    ``scope_map`` None (it failed to load) is only legal with the ``scope_map_error`` flag,
+    which decides row 5 before any path is looked up; push and dispatch never use it.
+    """
     if ctx.event == "push":
         if ctx.ref in PROTECTED_PUSH_REFS:
             return _full(1, "push_protected")
@@ -230,6 +241,8 @@ def select_mode(ctx: Ctx, scope_map: ScopeMap) -> Decision:
             return _full(5, flag)
     if ctx.changes is None:
         return _full(5, "diff_failed")
+    if scope_map is None:
+        raise ValueError("no scope map without the scope_map_error flag")
     if not ctx.changes:
         return _full(5, "empty_diff")
     if len(ctx.changes) > scope_map.max_files:

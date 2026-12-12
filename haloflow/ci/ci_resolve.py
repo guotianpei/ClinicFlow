@@ -258,8 +258,12 @@ def _changes(git: Git, base: str, head: str) -> tuple[tuple[sel.Change, ...] | N
         return None, {"diff_parse_failed"}
 
 
-def resolve(event: Event, api: Api, git: Git, scope_map: sel.ScopeMap) -> Resolved:
-    """Phase A (raises ``ResolveError``), then phase B (never raises)."""
+def resolve(event: Event, api: Api, git: Git, scope_map: sel.ScopeMap | None) -> Resolved:
+    """Phase A (raises ``ResolveError``), then phase B (never raises).
+
+    ``scope_map`` None means the map failed to load: a phase-B condition (FULL row 5
+    ``scope_map_error`` after the PR read), never a reason to fail phase A.
+    """
     tested, head, base = _phase_a(event, api)
     if event.name == "push":
         _fetch(git, tested)
@@ -270,7 +274,7 @@ def resolve(event: Event, api: Api, git: Git, scope_map: sel.ScopeMap) -> Resolv
         raise ResolveError(f"parents of {tested} are {parents}, expected [{base}, {head}]")
 
     if event.name == "pull_request":
-        ctx = _pr_context(event, api, git, base, head)
+        ctx = _pr_context(event, api, git, base, head, scope_map is not None)
     else:
         ctx = sel.Ctx(event=event.name, ref=_get(event.payload, "ref"))
     try:
@@ -282,7 +286,7 @@ def resolve(event: Event, api: Api, git: Git, scope_map: sel.ScopeMap) -> Resolv
     )
 
 
-def _pr_context(event: Event, api: Api, git: Git, base: str, head: str) -> sel.Ctx:
+def _pr_context(event: Event, api: Api, git: Git, base: str, head: str, have_map: bool) -> sel.Ctx:
     payload_draft = _get(event.payload, "pull_request", "draft")
     action = _get(event.payload, "action")
     number = _get(event.payload, "pull_request", "number")
@@ -307,6 +311,8 @@ def _pr_context(event: Event, api: Api, git: Git, base: str, head: str) -> sel.C
     superseded = api_head != head
     if superseded or sel.FULL_CI_LABEL in labels or not (payload_draft is True and api_draft):
         return sel.Ctx(**common, superseded=superseded)  # decided before the change list
+    if not have_map:  # rows 0/3/4 are decided above; the change list is not read
+        return sel.Ctx(**common, flags=frozenset({"scope_map_error"}))
     changes, flags = _changes(git, base, head)
     return sel.Ctx(**common, changes=changes, flags=frozenset(flags))
 
@@ -413,12 +419,20 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--inputs-head", default="")
     ap.add_argument("--output", required=True)
     args = ap.parse_args(argv)
+    # The scope map is phase-B input: a load failure never fails the run (CS GREEN v1r1, R1).
+    scope_map: sel.ScopeMap | None
     try:
         scope_map = sel.load_scope_map(sel.DEFAULT_SCOPE_MAP)
-        if os.environ.get("CS_TEST_MODE") == "1" and os.environ.get("CS_FAULT_SELECTOR") == "1":
-            scope_map = _FaultyScopeMap(
-                json.loads(sel.DEFAULT_SCOPE_MAP.read_text(encoding="utf-8"))
-            )
+    except sel.ScopeMapError as exc:
+        sys.stderr.write(f"ci_resolve: scope map unusable, FULL fallback: {exc}\n")
+        scope_map = None
+    if (
+        scope_map is not None
+        and os.environ.get("CS_TEST_MODE") == "1"
+        and os.environ.get("CS_FAULT_SELECTOR") == "1"
+    ):
+        scope_map = _FaultyScopeMap(json.loads(sel.DEFAULT_SCOPE_MAP.read_text(encoding="utf-8")))
+    try:
         payload = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
         event = Event(
             name=args.event_name,
@@ -429,7 +443,7 @@ def main(argv: list[str]) -> int:
             inputs_head=args.inputs_head,
         )
         resolved = resolve(event, GhApi(), CliGit(), scope_map)
-    except (ResolveError, sel.ScopeMapError, OSError, ValueError) as exc:
+    except (ResolveError, OSError, ValueError) as exc:
         sys.stderr.write(f"ci_resolve: FATAL phase A: {exc}\n")
         return 1
     text = _outputs(resolved)
