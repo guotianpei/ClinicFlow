@@ -8,7 +8,11 @@ used is in the CP7b test API contract (plus the names under "## Added by helper 
 
 Harness. This module is ALSO the child script: `python -I <this file> <json>` runs one voice
 lifecycle (profile "voice", application name `<app>`, so its backends are `<app>/v<L>...`) and
-serves file-barrier commands (`<bar>/cmd/<k>.json` -> `<bar>/res/<k>.json`). The test-only seam
+serves file-barrier commands (`<bar>/cmd/<k>.json` -> `<bar>/res/<k>.json`). The child keeps
+serving commands after its lifecycle stopped (reads of its own simulator memory stay answerable
+after RUNTIME_LEASE_LOST) until `<bar>/quit` exists; Life.stop() and the row teardown create it.
+The child inserts the worktree source (`b2_support.SRC`, passed in the JSON) first on sys.path,
+because `python -I` ignores PYTHONPATH (contract, lead decisions). The test-only seam
 `vb_runtime.BOOK_PAUSE(point)` is installed in the child: every arrival writes
 `<bar>/<point>#<n>.reached`; an armed arrival blocks until `<bar>/<point>#<n>.go`. The hook point
 `b3.stop.lease` (hooks.FAULT, unchanged) holds a drain before its lease step. Races use the two
@@ -18,10 +22,12 @@ Rows -> design:
 - test_cp7b_takeover_ordinary_busy_while_l1_lives ............ 8 "Ordinary" / 2.1 (a)
 - test_cp7b_takeover_ordinary_busy_while_l1_drains_before_lease 8 "Ordinary" / 2.1 (a), 3.1 item 4
 - test_cp7b_takeover_all_backend_loss_l1_generic_and_stops ... 8 "All-backend loss" / 2.1
-  "Backend loss before detection"; L2 starts and is not required to stop
+  "Backend loss before detection" (stop within lease_check_s + FENCE_S, from the book's fence
+  or the watcher's kv check); L2 starts and is not required to stop
 - test_cp7b_takeover_l1_reconnect_between_l2_samples ......... 8 "L1 reconnection" / 2.1 (b)
 - test_cp7b_takeover_inflight_kill_at_pause[after_b1|after_taint|after_fence]
   ............................................................. 8 "Multiple in-flight" / 2.1 (b),
+  L2 books the SAME slots (adapter book -> OCCUPIED, no L2 write) and a different slot (booked),
   stale-positive residual (after_fence), accepted branches, immutable responses, no resend
 - test_cp7b_takeover_kill_before_fence_reaches_server ........ 8 "Both sides" (negative side)
 - test_cp7b_takeover_kill_after_positive_fence_residual ...... 8 "Both sides" (residual side)
@@ -29,21 +35,32 @@ Rows -> design:
 - test_cp7b_takeover_l2_taint_before_l1_b1_commit_l2_writes . 8 "Both sides" (L2 taint before B1)
 
 Mutants (design 8 "R3 takeover"):
-- M1 fence check removed AND per-book taint made one-time (startup only): DECIDING. The kill
-  rows at after_b1/after_taint let L1 insert after L2 acquired K_V while L2 (startup taint taken
-  before L1's B1 in the l2_taint_* rows, or no per-book re-read) also inserts -> "no slot active
-  in both simulators" fails (the model's double-write trace, 9 R3b).
-- M2 fence check removed ALONE: NON-DECIDING. The per-book taint read is independently
-  sufficient (write-then-read, 2.1 (b) argument 1): every L1 write is preceded by its committed
-  B1 and a fresh read, and L1's killed `taint` session answers Unknown (GENERIC, no write), so
-  no row can observe a double write. Only the stop-code assertion of the backend-loss row would
-  move if the watcher is slow; it is recorded, not claimed as deciding.
+- M1 fence check removed AND per-book taint made one-time (startup only): DECIDING via
+  test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied. In that row L2 starts (startup taint
+  read) BEFORE L1's B1 for X; under M1 neither lifespan re-reads the taint nor fences, so L2
+  inserts X when released and L1 (pool reconnected, B1 committed, its watcher at 30 s) inserts
+  X too -> the row's "L2 refuses" assertion and "no slot active in both simulators" fail (the
+  model's double-write control trace, 9 R3b, is the same shape). Not claimed for the other rows:
+  l2_taint_before_* also fails under M1, but possibly at its `after_taint` barrier (a mutant may
+  drop that seam call with the read), and the inflight rows commit L1's B1 before L2's startup
+  read, so L2 refuses and no double write is reachable there.
+- M2 fence check removed ALONE: NON-DECIDING for the safety property. The per-book taint read
+  is independently sufficient (write-then-read, 2.1 (b) argument 1): every L1 write is preceded
+  by its committed B1 and a fresh read, and L1's killed `taint` session answers Unknown
+  (GENERIC, no write), so no row can observe a double write. Recorded: the fence's own
+  assertions in kill_before_fence_reaches_server (taint already read clean before the kill, so
+  without the fence L1 writes) DO move under M2; that pins the fence's behaviour, not (b).
+  all_backend_loss is unaffected (its stop may come from the watcher's kv check either way).
 - M3 per-book taint removed ALONE (startup taint kept): NON-DECIDING. The fence plus the
   successor's taint is independently sufficient (2.1 (b) argument 2): a positive fence precedes
   L2's acquisition, and every L2 read follows it, so L2 refuses the slot. Recorded with reason.
-- M4 the fence treating a deadline (or error) as success: DECIDING via
-  test_cp7b_takeover_kill_before_fence_reaches_server (L1 writes after loss; the row asserts no
-  L1 write and RUNTIME_LEASE_LOST) and all_backend_loss (stop code).
+- M4 the fence treating an ERROR as success: DECIDING via
+  test_cp7b_takeover_kill_before_fence_reaches_server (the fence SELECT runs on a terminated
+  `kv` backend, which gives an error, not a deadline; the mutant lets L1 write after the loss;
+  the row asserts no L1 write and RUNTIME_LEASE_LOST). The fence treating a DEADLINE as success
+  is not reachable here (a killed backend never yields a deadline); it is DECIDING via
+  test_vb1_cp7b_lifecycle_postgres.py::test_cp7b_lc_f1_kv_poisoned_held_until_lease_step
+  (BODY_HOLD delays the fence past FENCE_S).
 - M5 the taint read reusing an older snapshot (stale retained read): DECIDING via
   test_cp7b_takeover_l2_taint_after_l1_b1_commit_occupied (L2's in-book read must see L1's
   INTENT committed after L2's startup read; a stale snapshot lets L2 insert while L1's op
@@ -53,6 +70,7 @@ Mutants (design 8 "R3 takeover"):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 import os
@@ -175,6 +193,9 @@ async def _child(cfg: dict[str, Any]) -> dict[str, Any]:
     with psycopg.connect(cfg["environ"]["HALOFLOW_SYNTHETIC_ADMIN_DSN"], autocommit=True) as a:
         line = a.execute(f'SELECT line_id FROM "{state["schema_key"]}".m05_vb_lines'
                          " WHERE clinic_id = %s", (CLINIC,)).fetchone()[0]  # type: ignore[index]
+        bind_row = a.execute(f'SELECT practice_id, binding FROM "{state["schema_key"]}"'
+                             ".m05_vb_clinic_bindings WHERE clinic_id = %s",
+                             (CLINIC,)).fetchone()
     _atomic(bar / "start.json", {"started": True, "lifespan": voice.lifespan,
                                  "worker_id": voice.worker_id, "t": time.time()})
     fixtures = _m("vb_fixtures")
@@ -213,8 +234,25 @@ async def _child(cfg: dict[str, Any]) -> dict[str, Any]:
                             "key": [a.start_utc.isoformat(), a.department_id, a.provider_id]}
                            for a in sim.active_appointments(CLINIC)]}
 
+    def binding() -> Any:
+        c = importlib.import_module("haloflow.m05.vb_contract")
+        practice, raw = bind_row  # type: ignore[misc]
+        return c.ClinicBinding(
+            CLINIC, practice,
+            tuple(c.DepartmentBinding(d, tz) for d, tz in sorted(raw["departments"].items())),
+            tuple(c.VisitBinding(v, vv) for v, vv in sorted(raw["visit_types"].items())))
+
+    async def adapter_book(cmd: dict[str, Any]) -> dict[str, Any]:
+        """The adapter-level book (same call as the taint rows): slot_ref + patient_ref."""
+        b = binding()
+        raw = await voice.adapter.book(b, cmd["slot_ref"], fixtures.PATIENTS[cmd["patient"]],
+                                       b.visit(cmd["visit_type_id"]), uuid.uuid4().hex)
+        return {"kind": raw.kind.name}
+
     async def run(cmd: dict[str, Any]) -> dict[str, Any]:
         op = cmd["op"]
+        if op == "adapter_book":
+            return await adapter_book(cmd)
         if op == "offers":
             return await offers(cmd["caller"])
         if op == "book":
@@ -257,20 +295,25 @@ async def _child(cfg: dict[str, Any]) -> dict[str, Any]:
     watcher = asyncio.create_task(watch())
     tasks: list[asyncio.Task[None]] = []
     k = 1
-    while not watcher.done():
+    # Serve until `<bar>/quit`, NOT until the watcher ends: after RUNTIME_LEASE_LOST the row
+    # still reads this lifespan's simulator memory and collects paused books' replies.
+    while not (bar / "quit").exists():
         f = bar / "cmd" / f"{k}.json"
         if f.exists():
             tasks.append(asyncio.create_task(serve(k, json.loads(f.read_text()))))
             k += 1
             continue
         await asyncio.sleep(0.02)
+    (bar / "stop").touch()                         # quit before stop (teardown): drain first
+    res = await watcher
     for t in tasks:
         t.cancel()
-    return await watcher
+    return res
 
 
 def _child_main() -> None:
     cfg = json.loads(sys.argv[1])
+    sys.path.insert(0, cfg["src"])                 # the worktree source, before any haloflow import
     try:
         out = asyncio.run(_child(cfg))
     except Exception as e:  # noqa: BLE001 - reported to the parent row
@@ -286,8 +329,12 @@ def _child_main() -> None:
 def pg(tmp_path: Path) -> Iterator[s.PgCluster]:
     import shutil
 
+    LIVES.clear()
     with s.cluster(tmp_path) as c:
-        yield c
+        try:
+            yield c
+        finally:
+            _quit_all()
     s.reap()
     shutil.rmtree(tmp_path / "pg", ignore_errors=True)
 
@@ -357,7 +404,28 @@ class Life:
 
     def stop(self, timeout: float = 120) -> dict[str, Any]:
         (self.bar / "stop").touch()
-        return _wait_file(self.proc, self.bar / "result.json", timeout)
+        try:
+            return _wait_file(self.proc, self.bar / "result.json", timeout)
+        finally:
+            self.quit()
+
+    def quit(self) -> None:
+        """End command service (the child otherwise serves after its lifecycle stopped)."""
+        (self.bar / "quit").touch()
+
+
+LIVES: list[Life] = []
+
+
+def _quit_all(timeout: float = 30) -> None:
+    """Row teardown: every child gets `quit` (and so `stop`); bounded wait, then s.reap()."""
+    for life in LIVES:
+        life.quit()
+    end = time.time() + timeout
+    for life in LIVES:
+        with contextlib.suppress(subprocess.TimeoutExpired):   # s.reap() kills it
+            life.proc.wait(max(0.1, end - time.time()))
+    LIVES.clear()
 
 
 def spawn(inst: b3.Install, name: str, *, pause: tuple[str, ...] = (), fault_pause: str = "",
@@ -366,13 +434,15 @@ def spawn(inst: b3.Install, name: str, *, pause: tuple[str, ...] = (), fault_pau
     (bar / "cmd").mkdir(parents=True)
     (bar / "res").mkdir(parents=True)
     payload = json.dumps({"bar": str(bar), "environ": inst.env, "app": name,
-                          "pause": list(pause), "fault_pause": fault_pause,
+                          "src": str(s.SRC), "pause": list(pause), "fault_pause": fault_pause,
                           "lease_check_s": lease_check_s, "crash_at": crash_at})
     env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": os.environ.get("LC_ALL") or "C"}
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), payload],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     s.CHILDREN.append(proc)
-    return Life(proc, bar, name)
+    life = Life(proc, bar, name)
+    LIVES.append(life)
+    return life
 
 
 def started(life: Life) -> Life:
@@ -479,30 +549,39 @@ def test_cp7b_takeover_ordinary_busy_while_l1_drains_before_lease(
 
 def test_cp7b_takeover_all_backend_loss_l1_generic_and_stops(
         pg: s.PgCluster, tmp_path: Path) -> None:
-    """8 All-backend loss of a live L1: L1's next book reaches no simulator write (GENERIC)
-    and L1 stops RUNTIME_LEASE_LOST, detected by that book's fence (the watcher cadence is 30 s);
-    L2 starts, books, and is not required to stop."""
+    """8 All-backend loss of a live L1: L1's next book reaches no simulator write (its B1 may
+    commit over a reconnected pool connection, but the per-book taint re-read on the terminated
+    `taint` session answers Unknown -> GENERIC before any fence, design 2.1), and L1 stops
+    RUNTIME_LEASE_LOST within lease_check_s + FENCE_S (+ slack) of the kill: detection is L1's
+    next failing check, the book's fence or the watcher's kv check (2.1 "Backend loss before
+    detection"); which one is not asserted. L2 starts, books, and is not required to stop."""
+    lease_check_s, slack = 1, 2.0
     inst = _install(pg, tmp_path)
-    l1 = started(spawn(inst, "tk-c1", lease_check_s=30))
+    fence_s = float(_m("vb_admin").FENCE_S)
+    l1 = started(spawn(inst, "tk-c1", lease_check_s=lease_check_s))
+    worker = l1.info["worker_id"]
     o1, o2 = l1.do("offers", caller="P1"), l1.do("offers", caller="P2")
     assert o1["offers"] and o2["offers"], (o1, o2)
     sim0 = l1.do("sim")
+    t_kill = time.time()                               # before the first termination
     assert kill_all(inst, l1) >= 1
-    t_kill = time.time()
     r = l1.do("book", session_id=o1["session_id"], offer=o1["offers"][0])
-    if not ops(inst, l1.info["worker_id"]):          # B1 never committed on a dead pooled conn
+    if not ops(inst, worker) and not l1.is_stopping():  # B1 never committed on a dead pooled conn
         r = l1.do("book", session_id=o2["session_id"], offer=o2["offers"][1])
-    assert r["kind"] in NO_WRITE_KINDS, r
-    l1_ops = ops(inst, l1.info["worker_id"])
-    assert l1_ops, "no L1 book reached B1 after the loss"
-    assert all(op[1] not in ("WRITTEN", "VERIFIED") for op in l1_ops), l1_ops
-    sim1 = l1.do("sim")
-    assert keys(sim1) == keys(sim0)                   # no simulator write
-    st = l1.stopping(timeout=20)
+    l1_ops = ops(inst, worker)
+    if l1_ops:                                         # a post-loss book reached B1
+        assert r["kind"] in NO_WRITE_KINDS, r
+        assert all(op[1] not in ("WRITTEN", "VERIFIED") for op in l1_ops), l1_ops
+    else:                                              # the watcher stopped L1 first
+        assert l1.is_stopping(), ("no post-loss B1 and no stop", r)
+        assert r.get("kind") != "OP_BOOKED", r
+    sim1 = l1.do("sim")                                # served after the stop (child quit file)
+    assert keys(sim1) == keys(sim0)                    # no simulator write
+    st = l1.stopping(timeout=lease_check_s + fence_s + slack + 10)
     assert st["stop_code"] == "RUNTIME_LEASE_LOST", st
-    assert st["t"] - t_kill < 20                       # the fence, not the 30 s watcher
+    assert st["t"] - t_kill <= lease_check_s + fence_s + slack, (st, t_kill)
     s.wait_for(lambda: kv_free(inst), 30)
-    l2 = started(spawn(inst, "tk-c2"))
+    l2 = started(spawn(inst, "tk-c2", lease_check_s=lease_check_s))
     o = l2.do("offers", caller="P2")
     rb = l2.do("book", session_id=o["session_id"], offer=o["offers"][0])
     assert rb["kind"] == "OP_BOOKED", rb
@@ -539,10 +618,12 @@ def test_cp7b_takeover_l1_reconnect_between_l2_samples(pg: s.PgCluster, tmp_path
 def test_cp7b_takeover_inflight_kill_at_pause(pg: s.PgCluster, tmp_path: Path,
                                               point: str) -> None:
     """8 Multiple in-flight: two L1 books paused at `point`, all L1 backends killed, L2 starts
-    and books the same slots (never offered) and a different slot (booked). No slot is active
-    in both simulators; after_fence shows the stale-positive residual (L1 inserts AFTER L2's
-    acquisition, L2 refuses those slots); every L1 op resolves through accepted branches,
-    terminal responses stay immutable, and nothing is resent."""
+    and books the SAME slots (never offered; the adapter-level book on each paused slot answers
+    OCCUPIED with no L2 simulator write) and a different slot (booked). No slot is active in
+    both simulators; after_fence shows the stale-positive residual (L1's simulator holds neither
+    paused slot after L2's acquisition and its refusals, and holds both once released: the
+    insert follows the acquisition, and L2 refused those slots); every L1 op resolves through
+    accepted branches, terminal responses stay immutable, and nothing is resent."""
     inst = _install(pg, tmp_path)
     l1 = started(spawn(inst, f"tk-e1{point[6]}", pause=(f"{point}#1", f"{point}#2")))
     oa, ob = l1.do("offers", caller="P1"), l1.do("offers", caller="P2")
@@ -555,22 +636,28 @@ def test_cp7b_takeover_inflight_kill_at_pause(pg: s.PgCluster, tmp_path: Path,
     kill_all(inst, l1)
     s.wait_for(lambda: kv_free(inst), 30)
     l2 = started(spawn(inst, f"tk-e2{point[6]}"))
-    t_acq = float(l2.info["t"])
     o2 = l2.do("offers", caller="P2")
     offered = {o["slot_ref"] for o in o2["offers"]}
     assert a["slot_ref"] not in offered and b["slot_ref"] not in offered, offered
+    s2_before = l2.do("sim")
+    for x in (a, b):                                   # L2 books L1's paused slots directly
+        rx = l2.do("adapter_book", slot_ref=x["slot_ref"], visit_type_id=x["visit_type_id"],
+                   patient="P2")
+        assert rx.get("kind") == "OCCUPIED", (x["slot_ref"], rx)
+    assert keys(l2.do("sim")) == keys(s2_before)       # no L2 simulator write
     d = o2["offers"][0]
     rd = l2.do("book", session_id=o2["session_id"], offer=d)
     assert rd["kind"] == "OP_BOOKED", rd
+    l2_calls = int(l2.do("sim")["book_calls"])
+    s1_before = l1.do("sim")                           # after L2's acquisition, books paused
+    assert not {offer_key(a), offer_key(b)} & keys(s1_before), s1_before
     l1.go(f"{point}#1")
     l1.go(f"{point}#2")
     ra, rb = l1.res(ka), l1.res(kb)
     assert ra["kind"] in ACCEPTED_KINDS and rb["kind"] in ACCEPTED_KINDS, (ra, rb)
     s1, s2 = assert_no_double(l1, l2)
     if point == "after_fence":                        # the stated residual, no double write
-        assert {offer_key(a), offer_key(b)} <= keys(s1), s1
-        assert s1["t"] > t_acq
-        assert float(_wait_file(l1.proc, l1.bar / f"{point}#1.released")["t"]) > t_acq
+        assert {offer_key(a), offer_key(b)} <= keys(s1), s1   # inserted after L2's acquisition
     else:
         assert not {offer_key(a), offer_key(b)} & keys(s1), s1
     assert offer_key(d) in keys(s2) and not {offer_key(a), offer_key(b)} & keys(s2)
@@ -587,7 +674,7 @@ def test_cp7b_takeover_inflight_kill_at_pause(pg: s.PgCluster, tmp_path: Path,
     l2.do("run_once", loop="late")
     after = terminal_responses(inst, worker)
     assert all(after[k] == v for k, v in frozen.items()), "a stored response changed"
-    assert l2.do("sim")["book_calls"] == 1             # R never books (no resend by L2)
+    assert l2.do("sim")["book_calls"] == l2_calls      # R never books (no resend by L2)
     assert_no_double(l1, l2)
     l2.stop()
 
@@ -626,13 +713,13 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     kill_all(inst, l1)
     s.wait_for(lambda: kv_free(inst), 30)
     l2 = started(spawn(inst, "tk-g2"))
-    t_acq = float(l2.info["t"])
     assert x["slot_ref"] not in {q["slot_ref"] for q in l2.do("offers", caller="P2")["offers"]}
+    assert offer_key(x) not in keys(l1.do("sim"))      # after L2's acquisition, not yet inserted
     l1.go("after_fence#1")
     r = l1.res(k)
     assert r["kind"] in ACCEPTED_KINDS, r
     s1 = l1.do("sim")
-    assert offer_key(x) in keys(s1) and s1["t"] > t_acq
+    assert offer_key(x) in keys(s1)                    # the insert followed L2's acquisition
     (op,) = ops(inst, l1.info["worker_id"])
     assert op[1] in OP_STATES and op[1] != "FAILED", op
     assert_no_double(l1, l2)

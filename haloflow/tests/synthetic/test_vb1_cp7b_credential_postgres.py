@@ -49,10 +49,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -260,6 +260,35 @@ def _tail_hold(fn: Callable[[str], Awaitable[None]]) -> None:
     s.mod("vb_admin").TAIL_HOLD = fn
 
 
+_STMT = re.compile(r"^\[(\d+)\] \[([^\]]*)\] LOG:  (?:statement|execute [^:]*): (.*)$")
+_UPDATE_INTEGRATIONS = re.compile(r"\bUPDATE\s+(?:\"?\w+\"?\.)?\"?m05_vb_integrations\b", re.I)
+
+
+def _log_size(inst: b3.Install) -> int:
+    return (inst.c.root / "log").stat().st_size
+
+
+def _stmts_since(inst: b3.Install, offset: int, app: str) -> list[str]:
+    """Statements logged (b3.trace_on format) after byte `offset` by backends whose
+    application_name is exactly `app` (multi-line statements joined, as b3.trace)."""
+    with (inst.c.root / "log").open("rb") as f:
+        f.seek(offset)
+        text = f.read().decode(errors="replace")
+    out: list[str] = []
+    joining = False
+    for raw in text.splitlines():
+        m = _STMT.match(raw)
+        if m:
+            joining = m.group(2) == app
+            if joining:
+                out.append(m.group(3).strip())
+        elif joining and raw.startswith(("\t", " ")) and "DETAIL:" not in raw:
+            out[-1] += " " + raw.strip()
+        else:
+            joining = False
+    return out
+
+
 def _revoke_events(lc: Any) -> list[str]:
     return [e for e in lc.voice.events
             if e in ("VOICE_REVOKE_SKIPPED", "VOICE_REVOKE_UNCERTAIN")]
@@ -282,8 +311,15 @@ def test_cp7b_cred_kv_busy_held_by_session(pg: s.PgCluster, tmp_path: Path) -> N
         assert asyncio.run(_start_refused(lc)) == "VOICE_RUNTIME_BUSY"
         assert lc.state == "FAILED"
         assert _creds(inst) == before
-        time.sleep(0.3)                                  # server log flush, not a barrier
-        stmts = [x for st in b3.trace(inst, APP + "/v").values() for x in st]
+
+        def refused_stmts() -> list[str]:
+            return [x for st in b3.trace(inst, APP + "/v").values() for x in st]
+
+        # positive control (and log-flush barrier): the refused lifespan's K_V try-lock IS in
+        # the trace, so the absence below is observed on a trace that saw this lifespan
+        s.wait_for(lambda: [x for x in refused_stmts() if "pg_try_advisory_lock" in x], 10)
+        stmts = refused_stmts()
+        assert [x for x in stmts if "pg_try_advisory_lock" in x], stmts
         assert not [x for x in stmts if "m05_vb_integrations" in x], stmts
         assert lc.voice is not None and lc.voice.credential_id is None
     s.wait_for(lambda: _names(inst, APP + "/v") == [], 30)
@@ -495,30 +531,39 @@ def test_cp7b_cred_r4_restart_clock_real_commands(pg: s.PgCluster, tmp_path: Pat
 
 def test_cp7b_cred_revoke_at_stop_own_id_only(pg: s.PgCluster, tmp_path: Path) -> None:
     """2.4: stop revokes the own row with end = bump(valid_from + 1us) (> valid_from, not in
-    the future of the stop); other lines' and multi-line rows are unchanged; the drain is
-    clean."""
+    the future of the stop); other lines' and multi-line rows are unchanged; a same-line row
+    still open and a same-line row already ended (both seeded AFTER the start, so the rotation
+    never saw them) are unchanged -> mutants "revoke by line", "end = raw clock". The base clock
+    is frozen at the row's start, so the effective clock at the stop is t_act = valid_from
+    and bump(valid_from + 1us) is exactly valid_from + 1us; the drain is clean."""
     inst = _install(pg, tmp_path)
     line = _line(inst)
     _first_start(inst)
     other = _seed_row(inst, ["L-OTHER-1"])
     multi = _seed_row(inst, [line, "L-OTHER-2"])
+    base = datetime.now(UTC)
 
-    async def body() -> tuple[str, Any, datetime]:
-        lc = _lc(inst)
+    async def body() -> tuple[str, list[str], Any, datetime]:
+        lc = _lc(inst, voice_clock=_frozen(base))
         await lc.start()
         cid = str(lc.voice.credential_id)
+        same_open = _seed_row(inst, [line])
+        same_ended = _seed_row(inst, [line], valid_until_null=False)
         before = _by_id(inst)
+        assert before[same_open]["valid_until"] is None
+        assert before[same_ended]["valid_until"] is not None
         res = await _stop(lc)
-        return cid, (before, res), datetime.now(UTC)
+        return cid, [same_open, same_ended], (before, res), datetime.now(UTC)
 
-    cid, (before, res), after_stop = asyncio.run(body())
+    cid, seeded, (before, res), after_stop = asyncio.run(body())
     assert res.disposition == "drained", res
     now = _by_id(inst)
     own = now[cid]
-    assert own["valid_until"] is not None
-    assert own["valid_from"] + US <= own["valid_until"] <= after_stop
-    for k in (other, multi):
-        assert now[k] == before[k]
+    assert own["valid_from"] >= base
+    assert own["valid_until"] == own["valid_from"] + US          # bump(valid_from + 1us)
+    assert own["valid_until"] <= after_stop
+    for k in (other, multi, *seeded):
+        assert now[k] == before[k], k
     assert {k for k in now if now[k] != before[k]} == {cid}
 
 
@@ -559,10 +604,11 @@ def test_cp7b_cred_revoke_skipped_then_retired(pg: s.PgCluster, tmp_path: Path) 
 
 
 def test_cp7b_cred_revoke_uncertain_commit(pg: s.PgCluster, tmp_path: Path) -> None:
-    """3.4 commit uncertainty at revoke: TAIL_HOLD holds the tail AFTER the revoke's SQL and
-    COMMIT past ADMIN_OP_S (a cancellable hold, so the tail ends at the cancel) ->
-    VOICE_REVOKE_UNCERTAIN recorded, the drain continues and completes; the row is ended (the
-    commit was durable); the next start's token is the only valid one."""
+    """3.4 commit uncertainty at revoke: the seam is TAIL_HOLD (contract placement, lead
+    decision 2026-12-12: awaited after the operation's SQL and its COMMIT, before its finally
+    disposes the connection), here held past ADMIN_OP_S (a cancellable hold, so the tail ends
+    at the cancel) -> VOICE_REVOKE_UNCERTAIN recorded, the drain continues and completes; the
+    row is ended (the commit was durable); the next start's token is the only valid one."""
     inst = _install(pg, tmp_path)
     line = _line(inst)
     adm = s.mod("vb_admin")
@@ -662,7 +708,7 @@ def _threaded_starts(inst: b3.Install, apps: tuple[str, str]) -> dict[str, Any]:
 
     async def hold(name: str) -> None:
         if name == "kv":
-            await asyncio.to_thread(kv.wait, adm.ADMIN_OP_S / 2)
+            await asyncio.to_thread(kv.wait, 10)          # bounded; both starts reach it
 
     hooks.FAULT = fault
     adm.BODY_HOLD = hold
@@ -736,9 +782,12 @@ def test_cp7b_cred_f1_delayed_old_revoke(pg: s.PgCluster, tmp_path: Path) -> Non
     """F1 + 2.4: L1 loses its kv backend (involuntary loss) and stops; its revoke is held
     (resisting the cancel) while L2 acquires K_V and rotates; the late L1 revoke then runs its
     UPDATE by L1's OWN id only: L2's row stays valid and L2's token keeps working; L1's row ends
-    no later than L2's t_act."""
+    no later than L2's t_act. Proof the late revoke really ran: the server statement trace
+    shows an UPDATE on m05_vb_integrations from `<APP>1/v<L1>/adm` logged after the release,
+    and across the release only L1's own row may differ (every other row byte-equal)."""
     inst = _install(pg, tmp_path)
     line = _line(inst)
+    b3.trace_on(inst)
     cfg = s.mod("lifecycle").LifecycleConfig(t_quiesce=10)
     release = asyncio.Event()
     entered = asyncio.Event()
@@ -766,11 +815,24 @@ def test_cp7b_cred_f1_delayed_old_revoke(pg: s.PgCluster, tmp_path: Path) -> Non
         await lc2.start()
         try:
             id2 = str(lc2.voice.credential_id)
-            t_act2 = _by_id(inst)[id2]["valid_from"]
+            at_release = _by_id(inst)
+            t_act2 = at_release[id2]["valid_from"]
+            adm_app = f"{APP}1/v{lc1.voice.lifespan}/adm"
+            offset = _log_size(inst)
             release.set()
             res1 = await asyncio.wait_for(lc1.wait_stopped(), 60)
             assert calls == [] and res1.disposition != "terminal", (calls, res1)
+
+            def late_updates() -> list[str]:
+                return [x for x in _stmts_since(inst, offset, adm_app)
+                        if _UPDATE_INTEGRATIONS.search(x)]
+
+            assert await asyncio.to_thread(s.wait_for, late_updates, 10), \
+                _stmts_since(inst, offset, adm_app)
             rows = _by_id(inst)
+            assert set(rows) == set(at_release)
+            assert {k for k in rows if rows[k] != at_release[k]} <= {id1}
+            assert rows[id2] == at_release[id2]
             assert rows[id2]["valid_until"] is None
             assert rows[id1]["valid_until"] is not None
             assert rows[id1]["valid_until"] <= t_act2
@@ -860,6 +922,9 @@ def test_cp7b_cred_plaintext_absent_everywhere(pg: s.PgCluster, tmp_path: Path,
     for f in inst.st_dir.rglob("*"):
         if f.is_file():
             assert token.encode() not in f.read_bytes(), f.name
+    # positive control: the capture really saw the voice path's records
+    vb_records = [r for r in caplog.records if r.name.rsplit(".", 1)[-1].startswith("vb")]
+    assert vb_records, sorted({r.name for r in caplog.records})
     assert token not in caplog.text and _sha(token) not in caplog.text
     assert token not in (inst.c.root / "log").read_text(errors="replace")
     assert token not in seen["repr"]
@@ -878,10 +943,12 @@ def test_cp7b_cred_plaintext_absent_everywhere(pg: s.PgCluster, tmp_path: Path,
 # ---------------------------------------------------------------------------- commit uncertainty
 
 def test_cp7b_cred_rotate_commit_uncertain(pg: s.PgCluster, tmp_path: Path) -> None:
-    """2.2 + 3.4: the rotate's tail is held AFTER its SQL and COMMIT past ADMIN_OP_S
-    (TAIL_HOLD; cancellable) -> the start fails with VOICE_CREDENTIAL_UNCERTAIN through the
-    STARTUP_FAILED drain (not terminal), K_V released after quiesce; the committed row is not
-    valid after the next start, whose token is the only valid one."""
+    """2.2 + 3.4: the seam is TAIL_HOLD (contract placement, lead decision 2026-12-12:
+    awaited after the operation's SQL and its COMMIT, before its finally disposes the
+    connection); the rotate's tail is held there past ADMIN_OP_S (cancellable) -> the start
+    fails with VOICE_CREDENTIAL_UNCERTAIN through the STARTUP_FAILED drain (not terminal), K_V
+    released after quiesce; the committed row is not valid after the next start, whose token
+    is the only valid one."""
     inst = _install(pg, tmp_path)
     line = _line(inst)
     adm = s.mod("vb_admin")

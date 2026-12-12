@@ -49,7 +49,8 @@ ALEMBIC_INI = s.HALOFLOW / "alembic.ini"
 BOOKING_LOGGER = "haloflow.m05.vb_booking"
 
 CHILD_SOURCE = r'''
-"""CP7b logging child (TEST ONLY). argv[1] = JSON {here, environ, mode, out, alembic_ini, app}."""
+"""CP7b logging child (TEST ONLY). argv[1] = JSON {src, here, environ, mode, out, alembic_ini,
+app}."""
 import asyncio
 import json
 import logging
@@ -59,6 +60,7 @@ import sys
 
 cfg = json.loads(sys.argv[1])
 sys.path.insert(0, cfg["here"])
+sys.path.insert(0, cfg["src"])          # the worktree source first (python -I ignores PYTHONPATH)
 
 RECORDS = []
 
@@ -147,7 +149,10 @@ def main():
                 ROOT.setLevel(logging.DEBUG)
                 out["steps"]["call2"] = await call(app, tok)
                 restore(state)
-                out["restored"] = snapshot() == before
+                # fileConfig may CREATE loggers (alembic, sqlalchemy.engine); compare only the
+                # loggers that existed before it, as the parent fixture does.
+                after = snapshot()
+                out["restored"] = {k: v for k, v in after.items() if k in before} == before
                 out["steps"]["call3"] = await call(app, tok)
             out["forbidden"] = {"token": lc.voice.token, "runtime_repr": repr(lc.voice)}
         finally:
@@ -201,7 +206,8 @@ def run_child(pg: s.PgCluster, tmp_path: Path, mode: str) -> tuple[dict[str, Any
     child.write_text(CHILD_SOURCE)
     out = tmp_path / "cp7b_log_out.json"
     st_dir = s.state_dir(tmp_path)
-    payload = json.dumps({"here": str(HERE), "environ": s.environ_for(pg, st_dir), "mode": mode,
+    payload = json.dumps({"src": str(s.SRC), "here": str(HERE),
+                          "environ": s.environ_for(pg, st_dir), "mode": mode,
                           "out": str(out), "alembic_ini": str(ALEMBIC_INI),
                           "app": f"cp7b-log-{mode}"})
     done = subprocess.run([sys.executable, "-I", str(child), payload],

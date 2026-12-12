@@ -218,7 +218,8 @@ def test_cp7b_install_cli_profile_voice(pg: s.PgCluster, tmp_path: Path) -> None
     """A. `python -m haloflow.synthetic init --profile voice` (exit 0, phase ready, profile
     recorded), in the isolated B2 CLI environment (as EL4-P01a)."""
     st_dir = s.state_dir(tmp_path)
-    env = {"PATH": os.environ.get("PATH", ""), **s.environ_for(pg, st_dir)}
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(s.SRC),
+           **s.environ_for(pg, st_dir)}
     done = subprocess.run([sys.executable, "-m", "haloflow.synthetic", "init",
                            "--i-attest-disposable-cluster", "--profile", VOICE],
                           cwd=tmp_path, env=env, capture_output=True, text=True,
@@ -393,6 +394,7 @@ def test_cp7b_install_voice_profile_pin_equals_measurement() -> None:
     r = subprocess.run([sys.executable, str(s.HALOFLOW / "scripts" / "b2_measure_profile.py"),
                         "--check", "--profile", VOICE], capture_output=True, text=True,
                        timeout=1500, env={"PATH": os.environ.get("PATH", ""),
+                                          "PYTHONPATH": str(s.SRC),
                                           "HALOFLOW_SYNTHETIC_PG_BIN": str(s.pg_bin())})
     assert (r.returncode, r.stdout.strip().splitlines()[-1:]) == (0, ["profile pin MATCHES"]), \
         r.stdout[-2000:] + r.stderr[-2000:]

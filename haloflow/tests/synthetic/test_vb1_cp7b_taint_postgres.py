@@ -214,7 +214,10 @@ def _spawn_crash(inst: b3.Install, name: str, crash_at: str) -> tuple[subprocess
     bar = inst.tmp / f"bar-{name}"
     (bar / "cmd").mkdir(parents=True)
     (bar / "res").mkdir(parents=True)
-    payload = json.dumps({"bar": str(bar), "environ": inst.env, "app": name, "pause": [],
+    # `src`: the child inserts the worktree source first on sys.path (`python -I` ignores
+    # PYTHONPATH; the venv's editable install may point at another checkout).
+    payload = json.dumps({"bar": str(bar), "environ": inst.env, "app": name,
+                          "src": str(s.SRC), "pause": [],
                           "fault_pause": "", "lease_check_s": 30, "crash_at": crash_at})
     env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": os.environ.get("LC_ALL") or "C"}
     proc = subprocess.Popen([sys.executable, "-I", str(CHILD), payload], env=env,

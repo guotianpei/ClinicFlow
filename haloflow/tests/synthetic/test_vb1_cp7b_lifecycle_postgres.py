@@ -52,10 +52,11 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import b2_support as s
 import b3a_support as b3
+import b3b_support as bb
 import el4_support as e4
 import psycopg
 import pytest
@@ -65,6 +66,7 @@ pytestmark = pytest.mark.postgres
 VOICE = "voice"
 APP = "cp7b-lc"
 CLINIC = "syn-voice-clinic"
+SIM_ROUTE = "/synthetic/v1/simulator/voice"
 SLACK = 1.0
 LOOPS = ("recover", "abandon", "handoff", "late")
 # 3.1 acquisition points, in order; hooks.FAULT "b3.start.voice.<point>" fires right after
@@ -408,7 +410,14 @@ def test_cp7b_lc_lock_wait_revoke_row_lock(pg: s.PgCluster, tmp_path: Path) -> N
         await _until(lambda: [e for e in lc.voice.events if e in (
             "VOICE_REVOKE_SKIPPED", "VOICE_REVOKE_UNCERTAIN")], adm.ADMIN_OP_S + 5)
         elapsed = time.monotonic() - t_block
-        still = holder[0].holding() and not _adm_blocked(holder[0])
+
+        def unblocked_while_held() -> bool:
+            assert holder[0].holding(), "the blocker released before /adm left the wait"
+            return not _adm_blocked(holder[0])
+
+        # bounded poll: /adm leaves the lock wait while the blocker STILL holds its row lock
+        await _until(unblocked_while_held, SLACK)
+        still = holder[0].holding()
         res = await asyncio.wait_for(lc.wait_stopped(), 90)
         assert holder[0].holding()                      # the blocker held throughout
         return res, elapsed, still
@@ -651,11 +660,26 @@ def _f1_config() -> Any:
     return s.mod("lifecycle").LifecycleConfig(t_http=5)
 
 
+class _Park(asyncio.Event):
+    """The served request's existing pause seam (`bb.asgi(..., hold_body=)`): `parked` is set
+    when the response body send reaches the hold, i.e. the request is admitted, its handler
+    has finished, and it is still in flight (held before the HTTP drain can complete)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = asyncio.Event()
+
+    async def wait(self) -> Literal[True]:
+        self.parked.set()
+        return await super().wait()
+
+
 def test_cp7b_lc_f1_kv_poisoned_held_until_lease_step(pg: s.PgCluster, tmp_path: Path) -> None:
-    """3.4 F1: a delayed fence (BODY_HOLD sleeps past FENCE_S; its cancellation finishes at
-    once) while an admitted HTTP request holds the drain -> fence False, kv poisoned,
-    stop requested RUNTIME_LEASE_LOST; a second session's try-lock on K_V is false during the
-    HTTP hold, at the quiesce step and at the lease step's start; true after the stop."""
+    """3.4 F1 (design 8): a delayed fence (BODY_HOLD sleeps past FENCE_S; its cancellation
+    finishes at once) while an in-flight simulator HTTP request, held by its existing pause
+    seam (the response body hold), holds the drain -> fence False, kv poisoned, stop requested
+    RUNTIME_LEASE_LOST; a second session's try-lock on K_V is false during the HTTP hold, at
+    the quiesce step and at the lease step's start; true after the stop."""
     inst = _install(pg, tmp_path)
     adm = s.mod("vb_admin")
     calls: list[tuple[Any, ...]] = []
@@ -669,23 +693,36 @@ def test_cp7b_lc_f1_kv_poisoned_held_until_lease_step(pg: s.PgCluster, tmp_path:
         if p in ("b3.stop.quiesce", "b3.stop.lease"):
             seen[p] = _kv_free(inst)
 
-    async def body() -> Any:
+    async def body() -> tuple[Any, bb.Resp]:
         lc = _lc(inst, config=_f1_config(), fatal_exit=lambda *a: calls.append(a))
         await lc.start()
-        assert lc.http_enter()
-        _body_hold(slow)
-        t0 = time.monotonic()
-        assert await lc.voice.fence() is False
-        assert time.monotonic() - t0 <= adm.FENCE_S + SLACK
-        assert lc.voice.kv.poisoned is True and lc.voice.kv.closed is False
-        assert lc.stop_code == "RUNTIME_LEASE_LOST"
-        s.mod("hooks").FAULT = fault
-        seen["http_hold"] = await asyncio.to_thread(_kv_free, inst)
-        assert await lc.voice.fence() is False                 # every later check fails
-        lc.http_leave()
-        return await asyncio.wait_for(lc.wait_stopped(), 90)
+        app = s.mod("app").create_synthetic_app(lifecycle=lc, bind=bb.BIND)
+        tok = await bb.session_token(app)
+        hold = _Park()
+        held = asyncio.get_running_loop().create_task(bb.asgi(
+            app, "POST", SIM_ROUTE, headers=bb.post_headers(tok),
+            body=bb.jbody({"script": "book_and_confirm", "caller": "P1"}), hold_body=hold,
+            timeout=120))
+        try:
+            await asyncio.wait_for(hold.parked.wait(), 60)       # barrier: request parked
+            assert lc.http_in_flight == 1
+            _body_hold(slow)
+            t0 = time.monotonic()
+            assert await lc.voice.fence() is False
+            assert time.monotonic() - t0 <= adm.FENCE_S + SLACK
+            assert lc.voice.kv.poisoned is True and lc.voice.kv.closed is False
+            assert lc.stop_code == "RUNTIME_LEASE_LOST"
+            s.mod("hooks").FAULT = fault
+            seen["http_hold"] = await asyncio.to_thread(_kv_free, inst)
+            assert lc.http_in_flight == 1                           # still held at the check
+            assert await lc.voice.fence() is False                 # every later check fails
+        finally:
+            hold.set()
+        r = await held
+        return await asyncio.wait_for(lc.wait_stopped(), 90), r
 
-    res = asyncio.run(body())
+    res, held_resp = asyncio.run(body())
+    assert held_resp.status == 200, (held_resp.status, held_resp.raw[:300])
     assert calls == [] and res.disposition != "terminal", (calls, res)
     assert res.reason == "RUNTIME_LEASE_LOST"
     assert seen == {"http_hold": False, "b3.stop.quiesce": False, "b3.stop.lease": False}, seen
@@ -747,31 +784,50 @@ def test_cp7b_lc_f1_kv_backend_terminated(pg: s.PgCluster, tmp_path: Path) -> No
 
 def test_cp7b_lc_f1_queued_use_behind_poison(pg: s.PgCluster, tmp_path: Path) -> None:
     """3.4: a second fence queued behind the poisoning use fails closed WITHOUT entering its
-    body (the BODY_HOLD seam sees exactly one fence) and without a statement on kv."""
+    body (the BODY_HOLD seam sees exactly one fence) and without a statement on kv: the
+    count of /kv pg_locks statements taken right before the second use is queued equals the
+    count after it resolves. lease_check_s = 30 keeps the watcher's own /kv pg_locks check
+    out of that window; the log is flushed up to the window's end by a marker statement from
+    a test session (bounded poll until the marker is in the server log)."""
     inst = _install(pg, tmp_path)
     adm = s.mod("vb_admin")
     entered: list[str] = []
+    in_body = asyncio.Event()
     b3.trace_on(inst)
+    marker_app = "cp7b-lc-flush"
 
     async def slow(name: str) -> None:
         if name == "fence":
             entered.append(name)
+            in_body.set()
             await asyncio.sleep(adm.FENCE_S + 1)
 
+    def kv_pg_locks(prefix: str, pid: int) -> int:
+        return len([x for x in b3.trace(inst, prefix + "/kv").get(pid, []) if "pg_locks" in x])
+
+    def flushed(tag: str) -> Callable[[], bool]:
+        with psycopg.connect(inst.c.dsn("postgres"), application_name=marker_app,
+                             autocommit=True) as m:
+            m.execute(psycopg.sql.SQL("SELECT {}").format(psycopg.sql.Literal(tag)))
+        return lambda: any(tag in x for st in b3.trace(inst, marker_app).values() for x in st)
+
     async def body() -> None:
-        lc = _lc(inst)
+        lc = _lc(inst, config=s.mod("lifecycle").LifecycleConfig(lease_check_s=30))
         await lc.start()
-        (pid,) = b3.backends(inst, _prefix(lc) + "/kv")
+        p = _prefix(lc)
+        (pid,) = b3.backends(inst, p + "/kv")
         _body_hold(slow)
         first = asyncio.get_running_loop().create_task(lc.voice.fence())
-        await asyncio.sleep(0)
+        await asyncio.wait_for(in_body.wait(), 30)       # barrier: first use holds the lock
+        await _until(await asyncio.to_thread(flushed, "cp7b-before-second"), 10)
+        n_before = kv_pg_locks(p, pid)
         second = asyncio.get_running_loop().create_task(lc.voice.fence())
         assert await first is False
         assert await second is False
         assert entered == ["fence"]
-        time.sleep(0.3)                                    # server log flush, not a barrier
-        kv_stmts = b3.trace(inst, _prefix(lc) + "/kv").get(pid, [])
-        assert not [x for x in kv_stmts if "pg_locks" in x], kv_stmts
+        await _until(await asyncio.to_thread(flushed, "cp7b-after-second"), 10)
+        n_after = kv_pg_locks(p, pid)
+        assert n_after == n_before, b3.trace(inst, p + "/kv").get(pid, [])
         await _stop(lc)
 
     asyncio.run(body())

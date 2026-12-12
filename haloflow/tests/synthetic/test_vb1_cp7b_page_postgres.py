@@ -145,8 +145,8 @@ async def positive_control(inst: b3.Install, app: Any, tok: str, spy: IngressSpy
 def test_cp7b_page_json_valid_call_simulated(pg: s.PgCluster, tmp_path: Path,
                                             monkeypatch: pytest.MonkeyPatch) -> None:
     """A. A valid body runs one scripted call in process through the private ingress: 200,
-    labelled, mode SIMULATED; one session row finalized with outcome_mode SIMULATED; neither the
-    voice token nor its hash appears in the response."""
+    labelled, mode SIMULATED, boundary restart; one session row finalized with outcome_mode
+    SIMULATED; neither the voice token nor its hash appears in the response."""
     import hashlib
 
     inst = voice_install(pg, tmp_path)
@@ -157,6 +157,7 @@ def test_cp7b_page_json_valid_call_simulated(pg: s.PgCluster, tmp_path: Path,
             tok = await e4.token(app)
             r = await post_json(app, tok, bb.jbody(GOOD))
             assert_simulated_ok(r)
+            assert r.json.get("boundary") == "restart", r.json
             assert spy.calls == 1
             rows = e4.q(inst, "SELECT clinic_id, outcome_mode FROM {s}.m05_vb_call_sessions")
             assert rows == [(CLINIC, "SIMULATED")], rows
@@ -345,6 +346,22 @@ async def _page(app: Any) -> tuple[bb.Resp, b4.Page]:
     return await e4.page(app, PAGE)
 
 
+def _data_boundaries(raw: str) -> list[str]:
+    """Every `data-boundary` attribute value in the page (parsed, not matched as text)."""
+    from html.parser import HTMLParser
+
+    found: list[str] = []
+
+    class _P(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            found.extend(v or "" for k, v in attrs if k == "data-boundary")
+
+    p = _P()
+    p.feed(raw)
+    p.close()
+    return found
+
+
 def _assert_simulated_html(r: bb.Resp, pg_: b4.Page) -> None:
     assert r.status == 200, (r.status, r.raw[:300])
     assert r.header(bb.LABEL_HEADER) == ["true"], r.headers
@@ -357,8 +374,9 @@ def _assert_simulated_html(r: bb.Resp, pg_: b4.Page) -> None:
 
 def test_cp7b_page_staff_page_get_simulated(pg: s.PgCluster, tmp_path: Path) -> None:
     """A. GET /synthetic/simulator/voice: an HTML page labelled SIMULATED (header, title,
-    text), the restart boundary stated in the banner, one form posting to the voice form route
-    with the lifespan's CSRF token as a hidden field; the voice token is never rendered."""
+    text), the restart boundary marked on the banner (data-boundary="restart"; wording not
+    pinned), one form posting to the voice form route with the lifespan's CSRF token as a
+    hidden field; the voice token is never rendered."""
     inst = voice_install(pg, tmp_path)
 
     async def body() -> None:
@@ -366,7 +384,8 @@ def test_cp7b_page_staff_page_get_simulated(pg: s.PgCluster, tmp_path: Path) -> 
             tok = await e4.token(app)
             r, pg_ = await _page(app)
             _assert_simulated_html(r, pg_)
-            assert "restart" in pg_.text.lower(), pg_.text[:400]
+            # restart boundary: a non-wording observable only (banner wording is owner wording)
+            assert "restart" in _data_boundaries(pg_.raw), pg_.raw[:400]
             form = b4.form_of(pg_, FORM)
             assert form.method == "post"
             assert form.hidden("csrf") == tok
