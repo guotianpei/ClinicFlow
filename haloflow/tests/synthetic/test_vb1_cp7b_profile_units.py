@@ -136,14 +136,6 @@ def test_cp7b_u_effective_clock_floor_and_monotone() -> None:
     assert clock.bump(t0) == bumped                     # bump never moves backwards
 
 
-def test_cp7b_u_effective_clock_mutant_raw_base_discriminated() -> None:
-    """Mutant control: a raw base clock answers below the floor; the row above refuses it."""
-    t0 = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
-    floor = t0 + timedelta(seconds=3)
-    raw = lambda: t0                                    # noqa: E731
-    assert raw() < floor
-
-
 # ------------------------------------------------------------------------- R2 VoiceStop
 
 async def _worker(kind: str, stop: asyncio.Event, log: list[str]) -> None:
@@ -209,13 +201,28 @@ def test_cp7b_u_voicestop_empty_set_returns_without_wait() -> None:
 
 def test_cp7b_u_voicestop_cancel_stage_and_retry_joins_same_tasks() -> None:
     """Early wrapper cancel: children are cancelled and the retry joins the SAME tasks
-    without re-running the grace (mutants: child-cancel removed; retry re-runs grace)."""
+    without re-running the grace. Each child ignores `stop`, absorbs its first cancel and
+    exits on the second, so: mutant "child-cancel removed" leaves no cancel in the log after
+    the wrapper cancel; mutant "retry re-runs the grace" waits 0.5 B (0.5 s) before its
+    cancel stage and fails the < 0.3 s bound."""
     rt = _m("vb_runtime")
 
     async def main() -> None:
         stop = asyncio.Event()
         log: list[str] = []
-        tasks = [asyncio.create_task(_worker("slow", stop, log)) for _ in range(2)]
+
+        async def two_cancels() -> None:
+            seen = 0
+            while True:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    seen += 1
+                    log.append(f"cancel{seen}")
+                    if seen == 2:
+                        raise
+
+        tasks = [asyncio.create_task(two_cancels()) for _ in range(2)]
         await asyncio.sleep(0)
         vs = rt.VoiceStop(stop, lambda: list(tasks), 1.0)
         wrapper = asyncio.create_task(vs())
@@ -224,12 +231,13 @@ def test_cp7b_u_voicestop_cancel_stage_and_retry_joins_same_tasks() -> None:
         with pytest.raises(asyncio.CancelledError):
             await wrapper
         await asyncio.sleep(0)
-        assert all(t.cancelled() or t.done() for t in tasks)
+        assert sorted(log) == ["cancel1", "cancel1"]   # the wrapper cancelled its children
+        assert not any(t.done() for t in tasks)
         t0 = time.monotonic()
         await vs()                                      # retry: no grace, same tasks
         assert time.monotonic() - t0 < 0.3
         assert all(t.done() for t in tasks)
-        assert log.count("cancelled") == 2
+        assert sorted(log) == ["cancel1", "cancel1", "cancel2", "cancel2"]
 
     asyncio.run(main())
 
@@ -479,7 +487,13 @@ def test_cp7b_u_transfer_late_acquisition_closed_not_adopted() -> None:
         conn = _FakeConn()
 
         async def connect(op: Any) -> _FakeConn:
-            await asyncio.sleep(0.1)                    # completes after the deadline
+            # The deadline cancels this body (design 3.4: T.cancel()); a connect that completes
+            # anyway still returns the connection, which the transfer must close because
+            # op.abandoned is set.
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
             return conn
 
         with pytest.raises(adm.AdminDeadline):
@@ -509,7 +523,9 @@ def test_cp7b_u_transfer_caller_cancel_during_connect_closes() -> None:
         gate = asyncio.Event()
 
         async def connect(op: Any) -> _FakeConn:
-            await asyncio.shield(gate.wait())
+            while not gate.is_set():                    # absorbs the cancel, then completes
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gate.wait()
             return conn
 
         caller = asyncio.create_task(adm.acquire(sup, "taint", connect, 5, kind="taint"))
@@ -525,10 +541,66 @@ def test_cp7b_u_transfer_caller_cancel_during_connect_closes() -> None:
 
 
 def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
-    """Codex 81e5e05f: cancel an ACTIVE retained use whose cancellation tail is held, queue a
-    second use, then drain. The lock is owned by the OPERATION for its whole life: the second
-    body must not touch the session while the first operation task still runs, and after the
-    poisoning it must answer without touching the session at all."""
+    """Codex 81e5e05f: cancel the CALLER of an ACTIVE retained use whose cancellation tail is
+    held, queue a second use, then drain. Serialisation is owned by the OPERATION task for its
+    whole life: while the first operation's tail is held the queued body must not run; it runs
+    only after the first operation has really ended. A caller cancel abandons the operation but
+    does not poison the connection (design 3.4: only a missed use deadline poisons), so the
+    queued use then runs normally. Mutant: a caller-owned lock (released when the cancelled
+    caller unwinds) runs "second" while the tail is held."""
+    adm = _m("vb_admin")
+
+    async def main() -> None:
+        sup = adm.OpSupervisor()
+        conn = _FakeConn()
+
+        async def connect(op: Any) -> _FakeConn:
+            return conn
+
+        kv = await adm.acquire(sup, "kv", connect, 1, kind="kv")
+        tail = asyncio.Event()
+        started = asyncio.Event()
+        in_session: list[str] = []
+
+        async def first(c: Any, op: Any) -> bool:
+            in_session.append("first-start")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await tail.wait()                       # the held cancellation tail
+                in_session.append("first-end")
+                raise
+            return True
+
+        async def second(c: Any, op: Any) -> bool:
+            in_session.append("second")
+            return True
+
+        caller = asyncio.create_task(kv.use("fence", first, 5))
+        await asyncio.wait_for(started.wait(), 1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller                                # the caller unwinds at once
+        assert kv.poisoned is False
+        q = asyncio.create_task(kv.use("fence", second, 5))
+        await asyncio.sleep(0.1)
+        assert in_session == ["first-start"]            # second has not touched the session
+        assert not q.done()
+        assert len(sup.pending) == 1                    # the first operation is still owned
+        tail.set()
+        assert await asyncio.wait_for(q, 1) is True
+        assert in_session == ["first-start", "first-end", "second"]
+        assert await sup.join(1.0) is True
+        assert conn.closed is False
+
+    asyncio.run(main())
+
+
+def test_cp7b_u_retained_deadline_poisons_queued_use_fails_closed() -> None:
+    """Deadline variant (design 3.4): the first use misses its budget and POISONS kv; the
+    queued use waits for the first operation to end and then answers Poisoned without
+    touching the session; F1: the adopted kv is not closed."""
     adm = _m("vb_admin")
 
     async def main() -> None:
@@ -547,7 +619,7 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                await tail.wait()                       # the held cancellation tail
+                await tail.wait()
                 in_session.append("first-end")
                 raise
             return True
@@ -559,12 +631,12 @@ def test_cp7b_u_retained_active_use_cancel_held_tail_then_queued_use() -> None:
         with pytest.raises(adm.AdminDeadline):
             await kv.use("fence", first, 0.05)
         assert kv.poisoned is True
-        q = asyncio.create_task(kv.use("fence", second, 0.5))
+        q = asyncio.create_task(kv.use("fence", second, 5))
         await asyncio.sleep(0.1)
-        assert in_session == ["first-start"]            # second has not touched the session
+        assert in_session == ["first-start"] and not q.done()
         tail.set()
         with pytest.raises(adm.Poisoned):
-            await q
+            await asyncio.wait_for(q, 1)
         assert in_session == ["first-start", "first-end"]
         assert await sup.join(1.0) is True
         assert conn.closed is False                     # F1: adopted kv kept until lease
@@ -599,8 +671,12 @@ def test_cp7b_u_retained_mutant_caller_owned_lock_discriminated() -> None:
         async def second_op() -> None:
             log.append("second")
 
-        await caller_use(first_op, 0.05)
-        await caller_use(second_op, 0.5)
+        first = asyncio.create_task(caller_use(first_op, 5))
+        await asyncio.sleep(0.02)
+        first.cancel()                                  # the caller is cancelled
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        await caller_use(second_op, 0.5)                # the caller already released the lock
         tail.set()
         await asyncio.sleep(0.01)
         return log
@@ -618,7 +694,7 @@ def test_cp7b_u_retained_queued_caller_cancel_runs_nothing() -> None:
         async def connect(op: Any) -> _FakeConn:
             return conn
 
-        taint = await adm.acquire(sup, "taint", connect, 1, kind="taint")
+        kv = await adm.acquire(sup, "kv", connect, 1, kind="kv")
         gate = asyncio.Event()
         ran: list[str] = []
 
@@ -628,9 +704,9 @@ def test_cp7b_u_retained_queued_caller_cancel_runs_nothing() -> None:
         async def queued(c: Any, op: Any) -> None:
             ran.append("queued")
 
-        a = asyncio.create_task(taint.use("read", slow, 1))
+        a = asyncio.create_task(kv.use("fence", slow, 1))
         await asyncio.sleep(0.01)
-        b = asyncio.create_task(taint.use("read", queued, 1))
+        b = asyncio.create_task(kv.use("fence", queued, 1))
         await asyncio.sleep(0.01)
         b.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -639,6 +715,7 @@ def test_cp7b_u_retained_queued_caller_cancel_runs_nothing() -> None:
         await a
         await asyncio.sleep(0.01)
         assert ran == []
+        assert kv.poisoned is False
         assert await sup.join(1.0) is True
 
     asyncio.run(main())
@@ -665,12 +742,27 @@ def test_cp7b_u_retained_taint_poisoned_closed_after_use_then_reconnect() -> Non
                 raise
 
         with pytest.raises(adm.AdminDeadline):
-            await taint.use("read", stuck, 0.02)
+            await taint.use("taint_read", stuck, 0.02)
         assert taint.poisoned is True
         assert conn.closed is False                     # its use has not ended yet
         release.set()
         assert await sup.join(1.0) is True
         assert conn.closed is True                      # taint: closed after its use ends
+        with pytest.raises(adm.Poisoned):               # a poisoned taint answers at once
+            await taint.use("taint_read", stuck, 0.02)
+        conn2 = _FakeConn()                             # the next read reconnects (3.4)
+
+        async def connect2(op: Any) -> _FakeConn:
+            return conn2
+
+        fresh = await adm.acquire(sup, "taint", connect2, 1, kind="taint")
+
+        async def read(c: Any, op: Any) -> str:
+            assert c is conn2
+            return "ok"
+
+        assert await fresh.use("taint_read", read, 1) == "ok"
+        assert conn2.closed is False
 
     asyncio.run(main())
 
@@ -731,15 +823,38 @@ def test_cp7b_u_seams_none_and_never_assigned_by_src() -> None:
     adm = _m("vb_admin")
     rt = _m("vb_runtime")
     assert adm.TAIL_HOLD is None and adm.BODY_HOLD is None and rt.BOOK_PAUSE is None
-    offenders = []
+    # AST walk: assignments, annotated/augmented assignments, attribute targets, `global`
+    # rebinding and setattr; the only permitted binding is each seam's own module-level
+    # `NAME: ... = None`.
+    import ast
+
+    seams = {"TAIL_HOLD", "BODY_HOLD", "BOOK_PAUSE"}
+    home = {"vb_admin.py": {"TAIL_HOLD", "BODY_HOLD"}, "vb_runtime.py": {"BOOK_PAUSE"}}
+    offenders: list[tuple[str, int]] = []
     for path in SRC.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        for name in ("TAIL_HOLD =", "BODY_HOLD =", "BOOK_PAUSE =", "TAIL_HOLD=",
-                     "BODY_HOLD=", "BOOK_PAUSE="):
-            for line in text.splitlines():
-                stripped = line.strip()
-                if name in stripped and not stripped.startswith(name.split()[0]):
-                    offenders.append((path.name, stripped))
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        allowed = {id(n) for n in tree.body
+                   if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+                   and n.target.id in home.get(path.name, set())
+                   and isinstance(n.value, ast.Constant) and n.value.value is None}
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            rebinds = isinstance(node, ast.Global) and bool(seams & set(node.names))
+            sets = (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "setattr" and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value in seams)
+            if rebinds or sets:
+                offenders.append((path.name, getattr(node, "lineno", 0)))
+            for t in targets:
+                name = (t.id if isinstance(t, ast.Name)
+                        else t.attr if isinstance(t, ast.Attribute) else None)
+                if name in seams and id(node) not in allowed:
+                    offenders.append((path.name, node.lineno))
     assert offenders == []
 
 
