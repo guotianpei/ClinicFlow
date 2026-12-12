@@ -278,6 +278,18 @@ def test_cs_id21_foreign_run_record_fails(tmp_path: Path) -> None:
     assert check(tmp_path)
 
 
+def test_cs_id21b_foreign_run_record_alone_fails(tmp_path: Path) -> None:
+    """GREEN delta (CS GREEN mutation I-d survived ID21, which the duplicate rule also
+    catches): the only record for an entry comes from another run, matching in every other
+    respect. Only the run_id rule can reject it."""
+    for j, r, p in FULL:
+        if j != "verify-m01":
+            put(tmp_path, record(j, r, p))
+    put(tmp_path, record("verify-m01", None, None, run_id="999", attempt="1"))
+    problems = check(tmp_path)
+    assert any("run_id" in x for x in problems), problems
+
+
 def test_cs_id22_future_attempt_fails(tmp_path: Path) -> None:
     full_set(tmp_path)
     put(tmp_path, record("verify-m01", None, None, attempt="3"))

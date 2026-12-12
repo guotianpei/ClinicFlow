@@ -162,6 +162,20 @@ def test_cs_s05d_api_snapshot_decides_labels() -> None:
     expect(decide(pr([ch("M", M05)], labels=("full-ci",))), "FULL", 3, "label_full_ci")
 
 
+def test_cs_s05f_label_precedes_not_draft() -> None:
+    """GREEN delta (CS GREEN mutation S-a survived the frozen rows): row 3 is checked before
+    row 4, so a labelled non-draft PR reports row 3, on every PR action."""
+    for action in ("opened", "synchronize", "labeled", "ready_for_review"):
+        d = decide(pr([ch("M", M05)], action=action, draft=False, labels=("full-ci",)))
+        expect(d, "FULL", 3, "label_full_ci")
+    expect(
+        decide(pr([ch("M", M05)], draft=True, payload_draft=False, labels=("full-ci",))),
+        "FULL",
+        3,
+        "label_full_ci",
+    )
+
+
 def test_cs_s05e_label_name_exact() -> None:
     for name in ("Full-CI", "full_ci", "full-ci ", "fullci"):
         expect(decide(pr([ch("M", M05)], labels=(name,))), "SCOPED", 7, "scoped", ("tests/m05",))
