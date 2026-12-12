@@ -289,9 +289,10 @@ def test_cs_id24_retained_advisory_history_excluded_by_pattern(tmp_path: Path) -
     names matching the workflow's actual download pattern reach the checker."""
     from fnmatch import fnmatchcase
 
+    import gh_expr
     from test_cs_workflow import aggregate_download_pattern
 
-    pattern = aggregate_download_pattern().replace("${{ github.run_id }}", RUN)
+    pattern = gh_expr.render(aggregate_download_pattern(), {"github": {"run_id": RUN}})
     staging = tmp_path / "all"
     staging.mkdir()
     put(staging, record("verify-m01-scoped", None, None, kind="advisory"))
@@ -332,31 +333,53 @@ def test_cs_id31_advisory_prefixed_artifact_in_full_dir_fails(tmp_path: Path) ->
     assert check(tmp_path)
 
 
-def test_cs_idcli_check_cli_exit_codes(tmp_path: Path) -> None:
+def _needs(results: dict[str, str]) -> str:
+    """The aggregate's ``--needs`` value: GitHub's ``toJSON(needs)`` shape (outputs are strings)."""
+    need: dict[str, Any] = {j: {"result": results[j], "outputs": {}} for j in results}
+    need["resolve"]["outputs"] = {
+        "tested_sha": T,
+        "head_sha": HD,
+        "base_sha": BS,
+        "tested_parents": json.dumps([BS, HD]),
+        "mode": "FULL",
+    }
+    return json.dumps(need, indent=2)
+
+
+def test_cs_idcli_check_cli_reads_needs(tmp_path: Path) -> None:
+    """CLI: ``check --dir D --needs <toJSON(needs)> --run-id R --attempt A``; the resolved tuple
+    and every result are taken from ``needs`` (Codex RED R1: no separately supplied values)."""
     full_set(tmp_path)
-    base = [
-        sys.executable,
-        "-I",
-        str(CI / "ci_identity.py"),
-        "check",
-        "--dir",
-        str(tmp_path),
-        "--resolved",
-        json.dumps(RESOLVED),
-        "--run-id",
-        RUN,
-        "--attempt",
-        "1",
-    ]
-    p = subprocess.run(base + ["--results", json.dumps(RESULTS)], capture_output=True, text=True)
+
+    def run(results: dict[str, str], tested: str = T) -> subprocess.CompletedProcess[str]:
+        needs = _needs(results).replace(T, tested)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(CI / "ci_identity.py"),
+                "check",
+                "--dir",
+                str(tmp_path),
+                "--needs",
+                needs,
+                "--run-id",
+                RUN,
+                "--attempt",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    p = run(RESULTS)
     assert p.returncode == 0, p.stderr
-    p = subprocess.run(
-        base + ["--results", json.dumps({**RESULTS, "verify-m01": "skipped"})],
-        capture_output=True,
-        text=True,
-    )
+    for job in RESULTS:
+        p = run({**RESULTS, job: "skipped"})
+        assert p.returncode == 1 and "ci_identity: REFUSED" in p.stderr, (p.returncode, p.stderr)
+        assert job in p.stderr
+    p = run(RESULTS, tested="e" * 40)  # records disagree with needs.resolve.outputs
     assert p.returncode == 1 and "ci_identity: REFUSED" in p.stderr, (p.returncode, p.stderr)
-    assert "verify-m01" in p.stderr
 
 
 # --- stage against real repositories (ID09, ID23, ID26-ID30) ----------------------------------

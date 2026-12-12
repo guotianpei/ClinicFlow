@@ -104,29 +104,32 @@ def jobs() -> dict[str, Any]:
 
 
 def write_shim(directory: Path, name: str, scenario: Path) -> None:
-    """An executable ``gh``/``git`` replaying ``scenario``.
+    """An executable ``gh``/``git`` replaying ``scenario`` by **exact, complete argv**.
 
-    ``scenario`` is JSON: {"<tool> <argv prefix>": {"out", "code", "bytes"}}; longest prefix wins.
+    ``scenario`` is JSON: {"<tool> <arg1> <arg2> ...": {"out", "code", "bytes"}} (args joined by
+    single spaces). There is no prefix matching: a call with any different, missing or extra
+    argument is unmatched, exits 97 and is logged as such. Every call (matched or not) is
+    appended to ``calls.jsonl`` beside the scenario as {"cmd": "<tool> <args...>", "matched"}.
     """
     shim = directory / name
+    log = scenario.parent / "calls.jsonl"
     shim.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
         f"sc = json.load(open({str(scenario)!r}))\n"
-        f"tool = {name!r}\n"
-        "args = sys.argv[1:]\n"
-        "keys = [tool + ' ' + ' '.join(args[:n]) for n in range(len(args), 0, -1)] + [tool]\n"
-        "for k in keys:\n"
-        "    if k in sc:\n"
-        "        r = sc[k]\n"
-        "        out = r.get('out', '')\n"
-        "        if r.get('bytes'):\n"
-        "            sys.stdout.buffer.write(bytes.fromhex(out))\n"
-        "        else:\n"
-        "            sys.stdout.write(out)\n"
-        "        sys.exit(r.get('code', 0))\n"
-        "sys.stderr.write('shim: no scenario for ' + repr(args) + '\\n')\n"
-        "sys.exit(97)\n",
+        f"key = ' '.join([{name!r}] + sys.argv[1:])\n"
+        "hit = sc.get(key)\n"
+        f"with open({str(log)!r}, 'a') as fh:\n"
+        "    fh.write(json.dumps({'cmd': key, 'matched': hit is not None}) + '\\n')\n"
+        "if hit is None:\n"
+        "    sys.stderr.write('shim: unmatched ' + key + '\\n')\n"
+        "    sys.exit(97)\n"
+        "out = hit.get('out', '')\n"
+        "if hit.get('bytes'):\n"
+        "    sys.stdout.buffer.write(bytes.fromhex(out))\n"
+        "else:\n"
+        "    sys.stdout.write(out)\n"
+        "sys.exit(hit.get('code', 0))\n",
         encoding="utf-8",
     )
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -180,6 +183,54 @@ def run_resolve_cli(
     if output_writable:
         outputs = parse_github_output(out.read_text(encoding="utf-8"))
     return p.returncode, outputs, p.stderr
+
+
+def calls(tmp: Path) -> list[str]:
+    """The ordered gh/git call log of the last ``run_resolve_cli`` in ``tmp``."""
+    log = tmp / "calls.jsonl"
+    if not log.exists():
+        return []
+    out: list[str] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
+        assert rec["matched"], f"unmatched (wrong or extra argv) call: {rec['cmd']}"
+        out.append(str(rec["cmd"]))
+    return out
+
+
+def raw_calls(tmp: Path) -> list[dict[str, Any]]:
+    log = tmp / "calls.jsonl"
+    if not log.exists():
+        return []
+    return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+
+
+# The exact git/gh command lines the resolve CLI must issue (CS RED v1r1, Codex R2).
+def fetch_cmd(*shas: str) -> str:
+    return "git fetch --no-tags --depth=2 origin " + " ".join(shas)
+
+
+def deepen_cmd(base: str, head: str) -> str:
+    return f"git fetch --no-tags --deepen=50 origin {base} {head}"
+
+
+def catfile_cmd(sha: str) -> str:
+    return f"git cat-file commit {sha}"
+
+
+def merge_base_cmd(base: str, head: str) -> str:
+    return f"git merge-base {base} {head}"
+
+
+def diff_cmd(base: str, head: str) -> str:
+    return (
+        "git diff -z --name-status --find-renames --find-copies --no-color --no-ext-diff "
+        f"{base}...{head}"
+    )
+
+
+def pulls_cmd(number: int = 7) -> str:
+    return f"gh api repos/o/r/pulls/{number}"
 
 
 def parse_github_output(text: str) -> dict[str, str]:

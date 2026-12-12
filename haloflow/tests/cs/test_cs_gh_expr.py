@@ -45,6 +45,12 @@ def test_cs_ge01_evaluate(expr: str, want: Any) -> None:
     assert gh_expr.evaluate("${{ " + expr + " }}", CTX) == want
 
 
+def test_cs_ge01b_tojson_of_context() -> None:
+    import json
+
+    assert json.loads(gh_expr.evaluate("toJSON(needs)", CTX)) == CTX["needs"]
+
+
 def test_cs_ge02_render() -> None:
     assert gh_expr.render("a-${{ github.run_id }}-${{ github.run_attempt }}", CTX) == "a-9-1"
 
@@ -56,7 +62,7 @@ def test_cs_ge02_render() -> None:
         "fromJSON('[1]')",
         "github.event['x']",
         "github.run_id > 3",
-        "toJSON(github)",
+        "toJSON('literal')",
         "cancelled()",
         "a ? b : c",
         "'unterminated",

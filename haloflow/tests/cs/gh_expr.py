@@ -2,8 +2,8 @@
 
 Supported: string literals ('x', '' escapes), integers, true/false/null, context paths
 (a.b.c with letters, digits, '_' and '-'), ==, !=, &&, ||, !, parentheses, and the functions
-format(), always(). Anything else raises Unsupported (row CG00), so a test can never pass by
-silently mis-evaluating an unfamiliar construct.
+format(), always(), and toJSON() of a context path. Anything else raises Unsupported
+(row CG00), so a test can never pass by silently mis-evaluating an unfamiliar construct.
 
 Semantics follow GitHub's documented rules for this subset: && / || return an operand (not a
 bool), falsy = false, 0, '', null; string == string is case-insensitive.
@@ -11,6 +11,7 @@ bool), falsy = false, 0, '', null; string == string is case-insensitive.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -127,6 +128,8 @@ class _Parser:
             if not args or not isinstance(args[0], str):
                 raise Unsupported("format needs a string")
             return _format(args[0], args[1:])
+        if name == "toJSON" and len(args) == 1 and isinstance(args[0], dict):
+            return json.dumps(args[0], indent=2)
         if name == "always" and not args:
             return True
         raise Unsupported(f"function {name}")
