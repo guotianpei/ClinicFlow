@@ -686,6 +686,33 @@ def run_ok(life: Life, loop: str) -> None:
     assert r == {"ok": True}, (loop, r)                # the child returns {"error": ...} on raise
 
 
+SETTLE_S = 30.0
+
+
+def await_settled(inst: b3.Install, worker: str) -> None:
+    """Delta-2 D1: after the lease-age FIXTURE, L2's own `recover` loop (2 s cadence) and `late`
+    loop may claim an L1 op or observation concurrently with the rows' explicit run_once
+    commands; run_once then finds nothing and returns while the loop is still resolving. Wait
+    (bounded; the claimant runs in the L2 PROCESS, so a blocking poll does not starve it) until
+    every op of `worker` is terminal and none of its observations is PENDING, then assert as
+    before. SETTLE_S is a test allowance, not a runtime SLA; noncompletion fails."""
+    def settled() -> bool:
+        ops_open = inst.admin(
+            f"SELECT count(*) FROM {inst.schema}.m05_vb_operations WHERE origin_worker = %s"
+            " AND state NOT IN ('VERIFIED', 'FAILED', 'UNRESOLVED')", (worker,))[0][0]
+        obs_open = inst.admin(
+            f"SELECT count(*) FROM {inst.schema}.m05_vb_late_observations AS b"
+            f" JOIN {inst.schema}.m05_vb_operations AS o ON o.op_id = b.op_id"
+            " WHERE o.origin_worker = %s AND b.status = 'PENDING'", (worker,))[0][0]
+        return int(ops_open) == 0 and int(obs_open) == 0
+
+    try:
+        s.wait_for(settled, SETTLE_S)
+    except AssertionError:
+        raise AssertionError(
+            f"L1 ops/observations of {worker} not settled within {SETTLE_S} s") from None
+
+
 def lo_expect(state: str, op_ref: Any, op_id: str, kind: str,
               obs_ref: Any) -> tuple[str, tuple[str, str] | None]:
     """test_vb1_late_postgres.py::LO_ROWS (LO1-LO7) -> (disposition, item)."""
@@ -1014,6 +1041,7 @@ def test_cp7b_takeover_inflight_kill_at_pause(pg: s.PgCluster, tmp_path: Path,
     run_ok(l2, "recover")
     run_ok(l2, "recover")                              # a second pass: one op per claim at most
     run_ok(l2, "late")
+    await_settled(inst, w1)                            # D1: either claimant (L2 loop or run_once)
     l1_ops = op_rows(inst, w1)
     for op in l1_ops:
         if point != "after_fence":
@@ -1101,6 +1129,7 @@ def test_cp7b_takeover_kill_after_positive_fence_residual(pg: s.PgCluster, tmp_p
     run_ok(l2, "recover")
     run_ok(l2, "recover")
     run_ok(l2, "late")
+    await_settled(inst, w1)                            # D1: either claimant (L2 loop or run_once)
     (op_row,) = op_rows(inst, w1)
     assert op_row["appointment_ref"] == post_ref, (branch, op_row)   # never fabricated/changed
     for kind, obs_ref, _st, _disp in obs_of(inst, op_row["op_id"]):

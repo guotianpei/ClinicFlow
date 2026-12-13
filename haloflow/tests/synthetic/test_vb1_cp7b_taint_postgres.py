@@ -278,6 +278,90 @@ def _late_receive(inst: b3.Install, op: tuple[Any, ...], ref: str) -> None:
                 sql.Identifier(inst.schema)), (json.dumps(cmd),))
 
 
+# ------------------------------------------------------- delta-2 D1: yielding bounded waits
+# The running lifespan's own `recover` / `late` loop (run_loop steps at once, then on its
+# cadence) may claim the item the row drives with `run_once`; whichever claimant wins, the
+# row's observable is the resolution. The wait YIELDS to the event loop between reads (a
+# synchronous sleep would starve a same-loop claimant), targets one exact row, and fails
+# when the bound passes. COMPLETION_S is a test allowance, not a runtime recovery SLA.
+
+COMPLETION_S = 30.0
+
+
+async def _await_value(read: Any, want: Any, what: str, timeout: float = COMPLETION_S) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        got = read()
+        if got == want:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what}: {want!r} not reached within {timeout} s (last {got!r})")
+        await asyncio.sleep(0.05)
+
+
+def _op_state(inst: b3.Install, op_id: str) -> Any:
+    rows = inst.admin(f"SELECT state FROM {inst.schema}.m05_vb_operations"
+                      " WHERE op_id = %s::uuid", (op_id,))
+    return rows[0][0] if rows else None
+
+
+def _obs_status(inst: b3.Install, ref: str) -> Any:
+    rows = inst.admin(f"SELECT status FROM {inst.schema}.m05_vb_late_observations"
+                      " WHERE appointment_ref = %s", (ref,))
+    return rows[0][0] if len(rows) == 1 else rows
+
+
+async def _await_op_state(inst: b3.Install, op_id: str, want: str) -> None:
+    await _await_value(lambda: _op_state(inst, op_id), want, f"op {op_id} state")
+
+
+async def _await_obs_status(inst: b3.Install, ref: str, want: str) -> None:
+    await _await_value(lambda: _obs_status(inst, ref), want, f"observation {ref} status")
+
+
+def test_cp7b_taint_d1_wait_yields_to_same_loop_claimant() -> None:
+    """D1 helper, background-claim path: the value is set by ANOTHER task on the same event loop
+    after the wait has started; the yielding wait lets it run and returns (a synchronous sleep
+    loop would never let that task run)."""
+    box = {"v": "WRITTEN"}
+
+    async def claimant() -> None:
+        await asyncio.sleep(0.2)
+        box["v"] = "UNRESOLVED"
+
+    async def main() -> float:
+        t = asyncio.create_task(claimant())
+        t0 = time.monotonic()
+        await _await_value(lambda: box["v"], "UNRESOLVED", "box", timeout=5)
+        await t
+        return time.monotonic() - t0
+
+    assert 0.15 < asyncio.run(main()) < 2.0
+
+
+def test_cp7b_taint_d1_wait_explicit_path_returns_at_once() -> None:
+    """D1 helper, explicit run_once path: the value is already reached; no wait."""
+
+    async def main() -> float:
+        t0 = time.monotonic()
+        await _await_value(lambda: "UNRESOLVED", "UNRESOLVED", "box", timeout=5)
+        return time.monotonic() - t0
+
+    assert asyncio.run(main()) < 0.05
+
+
+def test_cp7b_taint_d1_wait_noncompletion_fails_bounded() -> None:
+    """D1 helper, negative control: a value that never arrives fails at the bound."""
+
+    async def main() -> None:
+        await _await_value(lambda: "WRITTEN", "UNRESOLVED", "box", timeout=0.3)
+
+    t0 = time.monotonic()
+    with pytest.raises(AssertionError, match="not reached within 0.3 s"):
+        asyncio.run(main())
+    assert time.monotonic() - t0 < 2.0
+
+
 # ------------------------------------------------------------------------ rows
 
 def test_cp7b_taint_foreign_booked_slot_answers(pg: s.PgCluster, tmp_path: Path) -> None:
@@ -366,6 +450,7 @@ def test_cp7b_taint_crash_after_write_recovery_then_second_restart(
         async with e4.running(inst, profile="voice", app_name="tt-c2") as (lc, _app):
             await _assert_slot_tainted(Drive(inst, lc), a)
             await lc.voice.run_once("recover")
+            await _await_op_state(inst, op_id, "UNRESOLVED")   # D1: either claimant
             assert _ops(inst)[0][1] == "UNRESOLVED"
             assert _items(inst, op_id) == ["write_unconfirmed_ambiguous"]
         async with e4.running(inst, profile="voice", app_name="tt-c3") as (lc, _app):
@@ -386,6 +471,7 @@ def test_cp7b_taint_r_foreign_written_readback(pg: s.PgCluster, tmp_path: Path) 
     async def body() -> None:
         async with e4.running(inst, profile="voice", app_name="tt-d2") as (lc, _app):
             await lc.voice.run_once("recover")
+            await _await_op_state(inst, op_id, "UNRESOLVED")   # D1: either claimant
             assert _ops(inst)[0][1] == "UNRESOLVED"
             assert _items(inst, op_id) == ["write_unconfirmed_readback"]
             await _assert_slot_tainted(Drive(inst, lc), a)
@@ -408,6 +494,7 @@ def test_cp7b_taint_late_observation_refs_pending_and_processed(
             (op,) = _ops(inst)
             _late_receive(inst, op, processed)
             await lc.voice.run_once("late")
+            await _await_obs_status(inst, processed, "PROCESSED")   # D1: either claimant
         _late_receive(inst, op, pending)
         status = dict(inst.admin(f"SELECT appointment_ref, status FROM {inst.schema}"
                                  ".m05_vb_late_observations WHERE kind = 'BOOKED'"))
@@ -418,6 +505,52 @@ def test_cp7b_taint_late_observation_refs_pending_and_processed(
                 got = await lc.voice.adapter.get_appointment(b, ref)
                 assert got == c.Unknown("simulator_restarted"), (ref, got)
 
+    asyncio.run(body())
+
+
+def test_cp7b_taint_obs_own_lifespan_not_tainted(pg: s.PgCluster, tmp_path: Path) -> None:
+    """Delta-2 D3 (design 4.3, the observation branch's origin predicate): a BOOKED late
+    observation of the READING lifespan's own op is not in its taint; a foreign op's is.
+    Both refs are observation-only (never written to any simulator, not a generic ref, not a
+    slot ref, not an op appointment_ref), so only the observation branch can select them.
+    Oracles: the fresh taint set, and get_appointment on the neutral ref (own: the simulator's
+    NotFound; foreign: Unknown(simulator_restarted)). Mutant obs-origin (predicate dropped) puts
+    the own ref in the taint -> Unknown instead of NotFound."""
+    c = importlib.import_module("haloflow.m05.vb_contract")
+    foreign_ref, own_ref = "OBS-FOREIGN-NEUTRAL-1", "OBS-OWN-NEUTRAL-1"
+
+    async def body() -> None:
+        async with e4.running(inst, profile="voice", app_name="tt-g1") as (lc, _app):
+            d = Drive(inst, lc)
+            sid, offers = await d.offers("P1")
+            assert (await d.book(sid, offers[0]))["kind"] == "OP_BOOKED"
+        (f_op,) = _ops(inst)
+        _late_receive(inst, f_op, foreign_ref)          # foreign (to the next lifespan) BOOKED obs
+        async with e4.running(inst, profile="voice", app_name="tt-g2") as (lc, _app):
+            d = Drive(inst, lc)
+            sid, offers = await d.offers("P2")
+            assert (await d.book(sid, offers[0]))["kind"] == "OP_BOOKED"
+            own = [op for op in _ops(inst) if op[0] != f_op[0]]
+            assert len(own) == 1 and own[0][2] == lc.voice.worker_id, own
+            _late_receive(inst, own[0], own_ref)        # own BOOKED obs, real LR gateway
+            # isolation: neither ref is selectable by any other taint rule
+            op_refs = {op[3] for op in _ops(inst)}
+            slot_refs = {o["slot_ref"] for o in offers} | {op[5] for op in _ops(inst)}
+            b = d.binding()
+            for ref in (foreign_ref, own_ref):
+                assert ref not in op_refs, ref           # not via the op branch
+                assert not ref.startswith("APPT-"), ref  # not a generic ref (foreign-ref rule)
+                assert ref not in slot_refs, ref         # not a slot (canonical-slot rule)
+            ts = await lc.voice.taint_read()
+            assert ts is not None
+            assert foreign_ref in ts.refs                # control: foreign obs selected
+            assert own_ref not in ts.refs                # own obs not selected
+            got_foreign = await lc.voice.adapter.get_appointment(b, foreign_ref)
+            assert got_foreign == c.Unknown("simulator_restarted"), got_foreign
+            got_own = await lc.voice.adapter.get_appointment(b, own_ref)
+            assert isinstance(got_own, c.NotFound), got_own
+
+    inst = _install(pg, tmp_path)
     asyncio.run(body())
 
 

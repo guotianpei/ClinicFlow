@@ -223,21 +223,36 @@ def test_cp7b_u_voicestop_cancel_stage_and_retry_joins_same_tasks() -> None:
                         raise
 
         tasks = [asyncio.create_task(two_cancels()) for _ in range(2)]
-        await asyncio.sleep(0)
-        vs = rt.VoiceStop(stop, lambda: list(tasks), 1.0)
-        wrapper = asyncio.create_task(vs())
-        await asyncio.sleep(0.05)                      # inside the grace wait
-        wrapper.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await wrapper
-        await asyncio.sleep(0)
-        assert sorted(log) == ["cancel1", "cancel1"]   # the wrapper cancelled its children
-        assert not any(t.done() for t in tasks)
-        t0 = time.monotonic()
-        await vs()                                      # retry: no grace, same tasks
-        assert time.monotonic() - t0 < 0.3
-        assert all(t.done() for t in tasks)
-        assert sorted(log) == ["cancel1", "cancel1", "cancel2", "cancel2"]
+        owned: list[asyncio.Task[Any]] = list(tasks)
+        try:
+            await asyncio.sleep(0)
+            vs = rt.VoiceStop(stop, lambda: list(tasks), 1.0)
+            wrapper = asyncio.create_task(vs())
+            owned.append(wrapper)
+            await asyncio.sleep(0.05)                  # inside the grace wait
+            wrapper.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await wrapper
+            await asyncio.sleep(0)
+            assert sorted(log) == ["cancel1", "cancel1"]   # the wrapper cancelled its children
+            assert not any(t.done() for t in tasks)
+            t0 = time.monotonic()
+            await vs()                                  # retry: no grace, same tasks
+            assert time.monotonic() - t0 < 0.3
+            assert all(t.done() for t in tasks)
+            assert sorted(log) == ["cancel1", "cancel1", "cancel2", "cancel2"]
+        finally:
+            # Delta-2 C: bounded test cleanup AFTER every observation above (a no-op when they
+            # passed). It never supplies a cancel before the assertion that detects a missing
+            # one; it only ends whatever is left (each child exits on its second cancel), so a
+            # failing row reports its assertion instead of hanging asyncio.run teardown.
+            for _ in range(3):
+                left = [t for t in owned if not t.done()]
+                if not left:
+                    break
+                for t in left:
+                    t.cancel()
+                await asyncio.wait(left, timeout=1.0)
 
     asyncio.run(main())
 
