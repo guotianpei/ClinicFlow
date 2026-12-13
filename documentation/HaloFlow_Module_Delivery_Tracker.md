@@ -21,7 +21,7 @@ Last updated: 2026-12-13 (**CS change-scoped CI merged** — PR #142: each CI ru
   6. merged.
   - Live rows L1–L5, L8 and L9 ran before the merge (records in the GREEN v1r1 evidence).
   - Evidence: `Work Session 2026-12-06/claude_cs-green-v1r1-2026-12-12.md`, `claude_cs-green-evidence/d86ffac/` and `claude_cs-merge-handoff-2026-12-12.md`.
-- **CS is not complete yet.** The live rows L6 (dispatch with the correct head: resolve passes, FULL) and L7 (dispatch with an old head: resolve fails, no execution jobs, the aggregate fails) need `workflow_dispatch`, which exists only on `main`. They run after this merge, on this tracker PR. Until Codex reviews them, no later checkpoint relies on dispatch.
+- **CS is not complete yet.** The live rows L6 (dispatch with the correct head: resolve passes, FULL) and L7 (dispatch with an old head: resolve fails, no execution jobs, the aggregate fails) need `workflow_dispatch`, which exists only on `main`. They run after this merge, on this tracker PR (#145). Until Codex reviews them, no later checkpoint relies on dispatch.
 - **Limit carried:** the stale API-read/admission window (CS CP0 §6) is a disclosed design limit, not closed. Exact-current-head checks remain required.
 - Runtime supported schema set unchanged: `frozenset({36})`. The production registry and catalogue are unchanged.
 - **In progress (not on main):**
