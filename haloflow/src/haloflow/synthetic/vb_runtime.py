@@ -419,6 +419,8 @@ class VbRuntime:
         self.ops = OpSupervisor()
         self.kv: RetainedConn[Any] | None = None
         self.taint: RetainedConn[Any] | None = None
+        # serialises the lazy `taint` reconnect: one replacement connection, never two (3.4)
+        self._taint_gate = asyncio.Lock()
         self.tasks: dict[str, asyncio.Task[Any]] = {}
         self.stop = asyncio.Event()
         self.events: list[str] = []
@@ -599,6 +601,7 @@ class VbRuntime:
         (possibly during COMMIT) is VOICE_CREDENTIAL_UNCERTAIN; the task stays owned."""
         assert self.credential_id is not None and self._token is not None
         cid, token_sha = self.credential_id, hashlib.sha256(self._token.encode()).hexdigest()
+        committing = [False]
 
         async def body(op: Op) -> None:
             conn = await admin_op_connect(self._endpoint, ADMIN_OP_S, read_only=False,
@@ -644,6 +647,7 @@ class VbRuntime:
                     self._ident("m05_vb_integrations")),
                     (cid, token_sha, line, t_act, replaces, t_act))
                 self.clock, self.valid_from, self.line_id = clock, t_act, line
+                committing[0] = True
                 await conn.commit()
                 await tail_hold("rotate")
             finally:
@@ -652,8 +656,17 @@ class VbRuntime:
 
         try:
             await self.ops.run("rotate", body, ADMIN_OP_S)
+        except asyncio.CancelledError:
+            raise
         except AdminDeadline:
             raise SyntheticRefused("VOICE_CREDENTIAL_UNCERTAIN") from None
+        except SyntheticRefused:
+            raise
+        except Exception:
+            # 2.2(3): a COMMIT that failed (the connection lost during it) has an unknown outcome
+            if committing[0]:
+                raise SyntheticRefused("VOICE_CREDENTIAL_UNCERTAIN") from None
+            raise
 
     async def revoke(self) -> None:
         """2.4 at the pool step (after the HTTP drain). Refused, failed or deadline: the closed
@@ -757,8 +770,28 @@ class VbRuntime:
     async def taint_read(self, budget: float = TAINT_READ_S) -> TaintSet | None:
         """4.3: one fresh read on the retained `taint` (None = the Unknown classes). A poisoned
         taint whose use still runs answers None at once; once its use ended it is closed and
-        the read reconnects (lazy reconnect, 3.4)."""
+        the read reconnects (lazy reconnect, 3.4). Concurrent readers share one reconnect: the
+        gate is taken within the budget and `taint` is re-read under it."""
         entry = time.monotonic()
+        try:
+            rc = self.taint
+            if rc is None or rc.poisoned or rc.closed:
+                rc = await self._taint_reconnect(entry, budget)
+                if rc is None:
+                    return None
+            rows = await rc.use("taint_read", self._taint_body,
+                                budget - (time.monotonic() - entry))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - fail closed (Unknown)
+            return None
+        return parse_taint(rows)
+
+    async def _taint_reconnect(self, entry: float, budget: float) -> RetainedConn[Any] | None:
+        """Under `_taint_gate`: dispose of an unusable `taint` (None while its use still runs)
+        and acquire the replacement; a reader that waited finds the replacement already set."""
+        await asyncio.wait_for(self._taint_gate.acquire(),
+                               max(0.0, budget - (time.monotonic() - entry)))
         try:
             rc = self.taint
             if rc is not None and (rc.poisoned or rc.closed):
@@ -767,15 +800,12 @@ class VbRuntime:
                 await rc.close_owned()
                 rc = None
             if rc is None:
-                rc = await acquire(self.ops, "taint", self._connect_taint, budget, kind="taint")
+                rc = await acquire(self.ops, "taint", self._connect_taint,
+                                   budget - (time.monotonic() - entry), kind="taint")
                 self.taint = rc
-            rows = await rc.use("taint_read", self._taint_body,
-                                budget - (time.monotonic() - entry))
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - fail closed (Unknown)
-            return None
-        return parse_taint(rows)
+            return rc
+        finally:
+            self._taint_gate.release()
 
     # -- stop pieces -------------------------------------------------------------------------
 

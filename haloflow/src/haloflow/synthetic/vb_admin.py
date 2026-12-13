@@ -114,12 +114,18 @@ class OpSupervisor:
         """Own a disposal task (joined at quiescence like every operation)."""
         self.spawn(name, lambda _op: coro_fn())
 
-    async def wait_for(self, op: Op, task: asyncio.Task[T], timeout: float) -> T:
+    async def wait_for(self, op: Op, task: asyncio.Task[T], timeout: float,
+                       orphan: Callable[[T], None] | None = None) -> T:
         try:
             done, _ = await asyncio.wait({task}, timeout=max(0.0, timeout))
         except asyncio.CancelledError:
             op.abandoned = True
             task.cancel()
+            # The task may already have finished before this caller resumed (cancel() is then
+            # a no-op): its result is handed to `orphan` for disposal, never dropped.
+            if (orphan is not None and task.done() and not task.cancelled()
+                    and task.exception() is None):
+                orphan(task.result())
             raise
         if not done:
             op.abandoned = True
@@ -127,9 +133,10 @@ class OpSupervisor:
             raise AdminDeadline(op.name)
         return task.result()
 
-    async def run(self, name: str, body: Callable[[Op], Awaitable[T]], budget: float) -> T:
+    async def run(self, name: str, body: Callable[[Op], Awaitable[T]], budget: float,
+                  orphan: Callable[[T], None] | None = None) -> T:
         op, task = self.spawn(name, body)
-        return await self.wait_for(op, task, budget)
+        return await self.wait_for(op, task, budget, orphan)
 
     async def join(self, timeout: float) -> bool:
         """True when every owned operation (abandoned ones included) has ended in time."""
@@ -229,7 +236,9 @@ async def acquire(sup: OpSupervisor, name: str, connect: Callable[[Op], Awaitabl
                   on_poison: Callable[[], None] | None = None) -> RetainedConn[Any]:
     """Acquire a retained connection. Transfer rule: adopted only when the operation is not
     abandoned at the moment the connection exists (no await between check and adoption); a late
-    or cancelled acquisition is closed (for kv the session end releases a lock never adopted)."""
+    or cancelled acquisition is closed (for kv the session end releases a lock never adopted).
+    A caller cancelled after the acquisition finished but before it resumed never adopts the
+    result: the connection is closed by an owned disposal operation (joined at quiescence)."""
 
     async def body(op: Op) -> RetainedConn[Any] | None:
         conn = await connect(op)
@@ -239,7 +248,11 @@ async def acquire(sup: OpSupervisor, name: str, connect: Callable[[Op], Awaitabl
             return None
         return RetainedConn(sup, name, conn, kind, on_poison)
 
-    held = await sup.run(name, body, budget)
+    def orphan(held: RetainedConn[Any] | None) -> None:
+        if held is not None:
+            sup.track(f"{name}-orphan", held._close)
+
+    held = await sup.run(name, body, budget, orphan)
     if held is None:                               # pragma: no cover - abandoned is raised
         raise AdminDeadline(name)
     return held
