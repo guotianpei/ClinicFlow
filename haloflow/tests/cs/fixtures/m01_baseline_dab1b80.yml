@@ -1,0 +1,674 @@
+name: M01 tenant isolation
+
+on:
+  pull_request:
+    paths:
+      - "haloflow/**"
+      - ".github/workflows/m01.yml"
+  push:
+    branches:
+      - main
+      - feature/m01-tenant-context
+
+# Only FIRST-attempt pull_request runs of the same PR share a group and cancel an older
+# head's run; every re-run attempt, every push (main, feature) and any other event gets a
+# unique run-id + attempt group with cancel-in-progress false, so it is never cancelled and
+# never cancels the latest candidate. Gate, trace, reachability and mutation semantics are
+# unchanged. Design: claude_ci-concurrency-proposal-v1r1-2026-11-10.md (Codex ALIGN
+# 20261110T235734Z).
+concurrency:
+  group: >-
+    m01-${{ github.workflow }}-${{
+    (github.event_name == 'pull_request' && github.run_attempt == '1')
+    && format('pr-{0}', github.event.pull_request.number)
+    || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+jobs:
+  # Split 2026-11-14 (claude_ci-job-split-v1-2026-11-14.md): the single job reached the
+  # GitHub-hosted 6h job limit (run 43507449720, cancelled in b2_mutants). The same steps,
+  # unchanged and in their original order, now run in three parallel jobs with the
+  # identical setup; verify-m01-all is green only when all three succeeded. The three
+  # gate-reachability markers stay in verify-m01 only, and verify-m01 stays first.
+  # Split 2026-11-20 (claude_e3a-ci-timeout-diagnosis.md, Codex ALIGN 3e007128): the
+  # gate-reachability run (about 8x the pytest step) passed the 6h limit in verify-m01
+  # (run 44661617305). Its rows now run in verify-m01-reach, one matrix job per row
+  # group, at the same commit with the same verified install and PostgreSQL 17; every
+  # runner, specimen, baseline, post-run and marker is unchanged. The self-test stays here.
+  verify-m01:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_m01
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_m01"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    defaults:
+      run:
+        working-directory: haloflow
+
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_m01
+      # L-1W W2: the postgres:17 service above is a fresh container per run, so the
+      # L-1W harness may create its token-named synthetic LOGIN roles here
+      # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      # One verified install stage, shared with local verification. It creates a
+      # fresh virtualenv, installs from the hash-pinned locks it snapshots into the
+      # evidence, and checks every premise: approved target, lock parse, coverage in
+      # both directions, installed artifact hashes against the lock, pip check,
+      # declared requirements and the dev extra against the lock, editable-install
+      # source path. It runs no gates; the gates below are CI's.
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/verify-evidence"
+          --envdir "$RUNNER_TEMP/verify-env"
+          --source-revision "$GITHUB_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
+      # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
+      # here (create_main_cluster = false) and the suite's service container is never
+      # used by those rows except one read-only negative attestation. Without this
+      # variable the B2 PostgreSQL rows FAIL (class-B rule); they never skip.
+      - name: PostgreSQL 17 binaries for B2 per-case clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      # The three gate steps. Each `run:` stays on one line and is preceded by
+      # exactly one marker comment: scripts/gate-reachability.sh resolves the
+      # commands from these markers and fails closed if one is missing,
+      # duplicated or does not start with the expected tool (CP2-2a I-9, 2A-C10).
+      # gate-reachability: lint
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
+      # gate-reachability: type
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf
+      # The FULL set. No -m "not postgres" here: the service above exists for these.
+      # gate-reachability: test
+      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf -q -rA
+        id: pytest
+        # The JUnit report, the session record (ci/ci_pytest_session.py: pytest's
+        # own final exit status and collected count) and the node record
+        # (ci/ci_pytest_nodes.py, RF: exact collected node ids and per-phase
+        # signatures) are requested through this step's environment only, so the gated
+        # one-line command above (resolved by gate-reachability) is unchanged by them and
+        # the later reachability specimen runs cannot overwrite any file. ci/ holds only
+        # the two plugins and the manifest.
+        env:
+          PYTHONPATH: ${{ github.workspace }}/haloflow/ci
+          CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
+          CI_PYTEST_NODES_FILE: ${{ runner.temp }}/verify-evidence/pytest/nodes.json
+          PYTEST_ADDOPTS: >-
+            -p ci_pytest_session
+            -p ci_pytest_nodes
+            -o junit_family=xunit1
+            --junitxml=${{ runner.temp }}/verify-evidence/pytest/junit.xml
+      # Diagnostic only: complete node classification saved with the evidence, and
+      # notices (check-run annotations) with status, counts and the non-passing
+      # list. Never changes the job outcome; the gate is pytest's exit status above.
+      - if: ${{ !cancelled() }}
+        env:
+          PYTEST_OUTCOME: ${{ steps.pytest.outcome }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: >-
+          python3 -I scripts/ci_test_report.py
+          --junit "$RUNNER_TEMP/verify-evidence/pytest/junit.xml"
+          --session "$RUNNER_TEMP/verify-evidence/pytest/session.json"
+          --manifest ci/expected-red.json
+          --out "$RUNNER_TEMP/verify-evidence/pytest/classification.json"
+          --pytest-outcome "$PYTEST_OUTCOME"
+          --source-sha "$GITHUB_SHA"
+          --head-sha "$HEAD_SHA"
+          --nodes "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+          --require-nodes
+      # RF node-record self-check (enforcing): the gate run's node record must be a valid,
+      # complete record of a completed run (comparing it with itself is "equal" only
+      # then). A missing, malformed or incomplete record fails this step.
+      - if: ${{ !cancelled() }}
+        run: >-
+          python3 -I scripts/ci_compare_nodes.py
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+          "$RUNNER_TEMP/verify-evidence/pytest/nodes.json"
+      # UC1 B5 closeout trace controls (Codex 24f9221d R5: measured in CI). They
+      # run even when pytest failed, so a red tranche measures them too.
+      - if: ${{ !cancelled() }}
+        run: $VENV/bin/pytest scripts/test_uc1_trace.py scripts/test_l1w_trace.py -q -rA -p no:cacheprovider
+      # CP2-2a gate reachability self-test (2A-C10/C11 negative controls). The
+      # reachability rows themselves (2A-C07..C11, F03) run in verify-m01-reach.
+      - run: >-
+          scripts/gate-reachability.sh --selftest
+          --venv "$VENV"
+          --workflow ../.github/workflows/m01.yml
+          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-selftest"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-evidence
+
+  # CP2-2a gate reachability (2A-C07..C11, F03), amended 2026-11-20: a separate
+  # harness invocation in a dedicated job of this workflow run, at the same commit, with
+  # the same verified install and PostgreSQL 17 service as verify-m01, executing the gate
+  # commands it resolves from verify-m01's markers. One --rows group per job, each with
+  # its own 6h budget; every matrix entry is required by verify-m01-all. Nothing is
+  # committed; each job uploads its own log as separately named evidence.
+  # Amended 2026-12-06 (P1): the test-ci and test-make C09 rows ran four full gate test
+  # runs each and passed the 6h limit (run 47611158934). Each is split into --part a
+  # (baseline + m02 specimen) and --part b (m01 specimen + post-run), two runs per job.
+  verify-m01-reach:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {rows: lint-type, part: full}
+          - {rows: test-ci, part: a}
+          - {rows: test-ci, part: b}
+          - {rows: test-make, part: a}
+          - {rows: test-make, part: b}
+          - {rows: test-unit, part: full}
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_m01
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_m01"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    defaults:
+      run:
+        working-directory: haloflow
+
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_m01
+      # L-1W W2: the postgres:17 service above is a fresh container per run, so the
+      # L-1W harness may create its token-named synthetic LOGIN roles here
+      # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      # One verified install stage, shared with local verification. It creates a
+      # fresh virtualenv, installs from the hash-pinned locks it snapshots into the
+      # evidence, and checks every premise: approved target, lock parse, coverage in
+      # both directions, installed artifact hashes against the lock, pip check,
+      # declared requirements and the dev extra against the lock, editable-install
+      # source path. It runs no gates; the gates below are CI's.
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/verify-evidence"
+          --envdir "$RUNNER_TEMP/verify-env"
+          --source-revision "$GITHUB_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
+      # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
+      # here (create_main_cluster = false) and the suite's service container is never
+      # used by those rows except one read-only negative attestation. Without this
+      # variable the B2 PostgreSQL rows FAIL (class-B rule); they never skip.
+      - name: PostgreSQL 17 binaries for B2 per-case clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - run: >-
+          scripts/gate-reachability.sh
+          --rows "${{ matrix.rows }}"
+          --part "${{ matrix.part }}"
+          --venv "$VENV"
+          --workflow ../.github/workflows/m01.yml
+          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}-${{ matrix.part }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-reach-${{ matrix.rows }}-${{ matrix.part }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-evidence
+
+  verify-m01-mutation:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_m01
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_m01"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    defaults:
+      run:
+        working-directory: haloflow
+
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_m01
+      # L-1W W2: the postgres:17 service above is a fresh container per run, so the
+      # L-1W harness may create its token-named synthetic LOGIN roles here
+      # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      # One verified install stage, shared with local verification. It creates a
+      # fresh virtualenv, installs from the hash-pinned locks it snapshots into the
+      # evidence, and checks every premise: approved target, lock parse, coverage in
+      # both directions, installed artifact hashes against the lock, pip check,
+      # declared requirements and the dev extra against the lock, editable-install
+      # source path. It runs no gates; the gates below are CI's.
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/verify-evidence"
+          --envdir "$RUNNER_TEMP/verify-env"
+          --source-revision "$GITHUB_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
+      # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
+      # here (create_main_cluster = false) and the suite's service container is never
+      # used by those rows except one read-only negative attestation. Without this
+      # variable the B2 PostgreSQL rows FAIL (class-B rule); they never skip.
+      - name: PostgreSQL 17 binaries for B2 per-case clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      # UC1 part A mutation controls for haloflow.m02.observation (Codex
+      # 20261031T152545Z): the service test module must pass on the unmodified
+      # source and fail on each single-change mutant; the source is restored and its
+      # SHA-256 re-checked. Results go to the evidence and to one notice.
+      # The checker's own controls first (F-MUT1): synthetic evidence, no database.
+      - run: $VENV/bin/pytest scripts/test_m02_observation_mutants.py -q -p no:cacheprovider
+      - run: >-
+          python3 -I scripts/m02_observation_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/mutation"
+      # UC1 part B, B2 (Codex 20261101T003810Z): four named mutants of
+      # m05_create_item, judged by the part A checker's rules (predeclared kill
+      # sets, structured evidence, restored source). Its static controls first.
+      - run: $VENV/bin/pytest scripts/test_m05_create_mutants.py -q -p no:cacheprovider
+      - run: >-
+          python3 -I scripts/m05_create_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/m05-mutation"
+      # UC1 part B, B4 (package v2 7): nine named mutants of the resolve SQL and
+      # service, in four groups, judged by the same checker. Static controls first.
+      - run: $VENV/bin/pytest scripts/test_m05_resolve_mutants.py -q -p no:cacheprovider
+      - run: >-
+          python3 -I scripts/m05_resolve_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/m05-resolve-mutation"
+      # UC1 part B, B5 (package v2 + v2r1): ten predeclared SU mutants of the
+      # trusted startup and the activation validator, in four groups, judged by
+      # the same checker. Static controls first.
+      - run: $VENV/bin/pytest scripts/test_b5_startup_mutants.py -q -p no:cacheprovider
+      - run: >-
+          python3 -I scripts/b5_startup_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/b5-startup-mutation"
+      # L-1W W1: 28 predeclared security mutants of the verifier and the key-set
+      # client, two groups, judged by the same checker. Static controls first.
+      - run: $VENV/bin/pytest scripts/test_l1w_w1_mutants.py -q -p no:cacheprovider
+      - run: >-
+          python3 -I scripts/l1w_w1_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w1-mutation"
+      # L-1W W2: 35 predeclared security mutants of alembic 008, each run on its own
+      # fresh database in this disposable cluster, judged by the same checker.
+      - run: $VENV/bin/pytest scripts/test_l1w_w2_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/l1w_w2_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w2-mutation"
+      # L-1W W3a: targeted mutants of t029/t032 and the M05 v2 actions (guard before
+      # membership, membership before item, role authority), fresh database per run.
+      - run: $VENV/bin/pytest scripts/test_l1w_w3a_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/l1w_w3a_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w3a-mutation"
+      # L-1W W3b: 18 targeted mutants (t034 first member, the acl_closure_v1 kind,
+      # t029 replay integrity, and v2 equivalents of the historical v1 rows), five
+      # groups, fresh database per run, judged by the same checker.
+      - run: $VENV/bin/pytest scripts/test_l1w_w3b_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/l1w_w3b_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w3b-mutation"
+      # L-1W W4a: 15 predeclared mutants of the platform admission adapter (PG17
+      # rows), the app lifespan/mapping and the outermost gate (unit rows).
+      - run: $VENV/bin/pytest scripts/test_l1w_w4a_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/l1w_w4a_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w4a-mutation"
+      # L-1W W4b: 17 predeclared mutants in three unit groups (w4b_capabilities:
+      # haloflow.platform.capabilities; w4b_routes: haloflow.platform.routes and the
+      # closed status map in haloflow.platform.http), kill sets in
+      # scripts/l1w_w4b_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_l1w_w4b_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/l1w_w4b_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/l1w-w4b-mutation"
+      # L-1S S-A: 17 predeclared mutants (M1..M17, red package v1/v1r1/v1r2) in four
+      # PostgreSQL 17 groups (haloflow.m05.intake_units against the directory/dispatch,
+      # inbound and timer/interleaving modules; haloflow.m05.intake against the service
+      # module), kill sets in scripts/sa_intake_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sa_intake_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sa_intake_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sa-intake-mutation"
+      # L-1S package S-B due-window mutation controls M1-M11: four groups (t045 unit SQL
+      # against the selector module; the runner against the runner, cancellation and
+      # static modules), kill sets in scripts/sb_due_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sb_due_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sb_due_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sb-due-mutation"
+      # L-1S package S-C activation-switch mutation controls SC1-SC13: four groups (the
+      # handle against the static module; the gateway, startup and t046 unit against the
+      # PostgreSQL / static modules), kill sets in scripts/sc_activation_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sc_activation_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sc_activation_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sc-activation-mutation"
+      # Eligibility E1 mutation controls M01r..M09: two groups (the pure rules against the unit
+      # module; the t098..t105 SQL against the PostgreSQL module), kill sets in
+      # scripts/el1_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_el1_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/el1_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el1-mutation"
+      # Eligibility E2 mutation controls M01r..M09: two groups (the pure results rules against
+      # the unit module; the t106..t117 SQL against the PostgreSQL module), kill sets in
+      # scripts/el2_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_el2_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/el2_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el2-mutation"
+      # Eligibility E3a mutation controls M05, M07, M09..M12: two groups (the case service
+      # against the unit module; the t118..t121 SQL against the PostgreSQL module), kill sets
+      # in scripts/el3a_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_el3a_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/el3a_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el3a-mutation"
+      # Eligibility E3b mutation controls M01, M02, M03, M03w, M04, M06: one group (the
+      # t122..t126 SQL against the PostgreSQL module), kill sets in
+      # scripts/el3b_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_el3b_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/el3b_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el3b-mutation"
+      # Eligibility E4 mutation controls M-E4-1..M-E4-9 (profiles, drain, staff screen and its
+      # summary renderer, clearinghouse control, labels, the t127 item scope): the
+      # declared-rows rule of b3_mutants.py over the E4 units / PostgreSQL rows; M-E4-9
+      # re-pins the eligibility installed-state profile before its rows run.
+      - run: $VENV/bin/pytest scripts/test_el4_mutants.py -q -p no:cacheprovider
+      - run: $VENV/bin/python -I scripts/el4_mutants.py --check
+      - run: >-
+          $VENV/bin/python -I scripts/el4_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el4-mutation"
+      # Eligibility E5 mutation controls M-E5-1..M-E5-16 (simulated chart documentation:
+      # selection, wording, content source, store uniqueness and isolation, delivery and
+      # reconciliation, failure item, confirmation and manual closure): the declared-rows rule
+      # of b3_mutants.py over the E5 PostgreSQL rows; the SQL mutants re-pin the eligibility
+      # installed-state profile before their rows run.
+      - run: $VENV/bin/pytest scripts/test_el5_mutants.py -q -p no:cacheprovider
+      - run: $VENV/bin/python -I scripts/el5_mutants.py --check
+      - run: >-
+          $VENV/bin/python -I scripts/el5_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/el5-mutation"
+      # Incoming fax routing FX-IN FX1 mutation controls M1r..M8: two groups (the pure
+      # fax_rules against the unit module; the t136..t139 SQL against the PostgreSQL module),
+      # kill sets in scripts/fx1_mutant_kills.json (measured before the CI run).
+      - run: $VENV/bin/pytest scripts/test_fx1_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/fx1_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/fx1-mutation"
+      # Incoming fax routing FX-IN FX2 mutation controls M1..M9: three groups (the t140..t143
+      # staff SQL, the offline line provisioner, and the FX1 receipt fence) against the FX2
+      # PostgreSQL module, kill sets in scripts/fx2_mutant_kills.json (measured before the run).
+      - run: $VENV/bin/pytest scripts/test_fx2_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/fx2_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/fx2-mutation"
+      # L-1S package S-H H1 send/recovery mutation controls M1-M10: three groups (units and
+      # statements against the PostgreSQL module, the worker against the unit module),
+      # kill sets in scripts/sh_h1_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sh_h1_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sh_h1_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sh-h1-mutation"
+      # L-1S package S-H H2 scheduling / send-ticket mutation controls M1-M16 (M7 via the
+      # P35 row-lock fixture): three groups (units and statements against the PostgreSQL
+      # module, the worker against the unit module), kill sets in
+      # scripts/sh_h2_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sh_h2_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sh_h2_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sh-h2-mutation"
+      # L-1S package S-H H3 reminder-scheduler / t075 mutation controls X1-X19: three groups
+      # (scheduler against the unit module, X1p-X3p and the t075 SQL against the PostgreSQL
+      # module), kill sets in scripts/sh_h3_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sh_h3_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sh_h3_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sh-h3-mutation"
+      # L-1S package S-I write-back mutation controls E1-E4, W1-W8, S1-S15, S17, V1-V11: five
+      # groups (simulated EHR and workers against the unit module, the unit bodies against
+      # the SQL-path module, the service and its SQL against the service module), kill
+      # sets in scripts/si_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_si_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/si_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/si-mutation"
+      # L-1S package S-J write-back scheduler mutation controls J-M1..J-M11 (J-M6a/b): three
+      # groups (the scheduler against the unit module and against the combined-lifespan
+      # PostgreSQL module; the TEST-ONLY harness orchestration against the PostgreSQL
+      # module), kill sets in scripts/sj_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_sj_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/sj_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/sj-mutation"
+      # Option B B1 mutation controls B1-M1..B1-M10 (safety-focused, Codex Q5): the exact
+      # second composition root (repository-control checker), the transitive production
+      # fence walker, the synthetic composition against the frozen pre-move oracle, and a
+      # production entry point importing the synthetic package. Kill sets in
+      # scripts/b1_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_b1_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/b1_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/b1-mutation"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-mutation-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-evidence
+
+  verify-m01-b2-mutation:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_m01
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_m01"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    defaults:
+      run:
+        working-directory: haloflow
+
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_m01
+      # L-1W W2: the postgres:17 service above is a fresh container per run, so the
+      # L-1W harness may create its token-named synthetic LOGIN roles here
+      # (Codex final disposition pin 4; tests/platform/l1w_db_support.py).
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      # One verified install stage, shared with local verification. It creates a
+      # fresh virtualenv, installs from the hash-pinned locks it snapshots into the
+      # evidence, and checks every premise: approved target, lock parse, coverage in
+      # both directions, installed artifact hashes against the lock, pip check,
+      # declared requirements and the dev extra against the lock, editable-install
+      # source path. It runs no gates; the gates below are CI's.
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/verify-evidence"
+          --envdir "$RUNNER_TEMP/verify-env"
+          --source-revision "$GITHUB_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/verify-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      # Option B B2: PostgreSQL 17 BINARIES (initdb/pg_ctl/postgres) for the per-case
+      # disposable clusters of tests/synthetic/test_b2_*_postgres.py. No cluster is created
+      # here (create_main_cluster = false) and the suite's service container is never
+      # used by those rows except one read-only negative attestation. Without this
+      # variable the B2 PostgreSQL rows FAIL (class-B rule); they never skip.
+      - name: PostgreSQL 17 binaries for B2 per-case clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      # Option B B2 mutation controls B2-M1..B2-M19 (safety-focused, B2-I1 + red-packet
+      # mutation lists): DSN and state-directory defences, protocol F's guard / takeover /
+      # reservation ordering, the fresh attestation, and the installer's commit-ack /
+      # ownership / expiry / ordering rules. PostgreSQL groups use the per-case clusters
+      # (HALOFLOW_SYNTHETIC_PG_BIN). Kill sets in scripts/b2_mutant_kills.json.
+      - run: $VENV/bin/pytest scripts/test_b2_mutants.py -q -p no:cacheprovider
+      - run: >-
+          $VENV/bin/python -I scripts/b2_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/b2-mutation"
+      # Option B B3a mutation controls B3-M1..B3-M40 (runtime seal, guard, lifecycle and
+      # drain; v1r1 section 5, v1r2, plus M35 pinned-digest and M36 F-R1): one exact edit each,
+      # judged on its DECLARED killing rows (scripts/b3_mutants.py docstring); a clean control
+      # over the union of those rows must pass first. --check fails on a stale edit.
+      - run: $VENV/bin/python -I scripts/b3_mutants.py --check
+      - run: >-
+          $VENV/bin/python -I scripts/b3_mutants.py
+          --pytest "$VENV/bin/pytest"
+          --evidence "$RUNNER_TEMP/verify-evidence/b3-mutation"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-b2-mutation-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-evidence
+
+  verify-m01-all:
+    if: ${{ always() }}
+    needs: [verify-m01, verify-m01-reach, verify-m01-mutation, verify-m01-b2-mutation]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All verification jobs succeeded
+        env:
+          R_GATES: ${{ needs.verify-m01.result }}
+          R_REACH: ${{ needs.verify-m01-reach.result }}
+          R_MUT: ${{ needs.verify-m01-mutation.result }}
+          R_B2: ${{ needs.verify-m01-b2-mutation.result }}
+        run: |
+          echo "verify-m01=$R_GATES verify-m01-reach=$R_REACH verify-m01-mutation=$R_MUT verify-m01-b2-mutation=$R_B2"
+          test "$R_GATES" = success && test "$R_REACH" = success && test "$R_MUT" = success && test "$R_B2" = success

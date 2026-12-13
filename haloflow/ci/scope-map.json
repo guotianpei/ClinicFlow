@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "max_files": 3000,
+  "docs_allowlist": [
+    "documentation/**/*.md",
+    "documentation/**/*.png",
+    "documentation/**/*.jpg",
+    "documentation/**/*.svg",
+    "*.md"
+  ],
+  "docs_denylist": ["CLAUDE.md", "AGENTS.md"],
+  "always_full": [
+    "haloflow/src/haloflow/m01/**",
+    "haloflow/src/haloflow/platform/**",
+    "haloflow/src/haloflow/composition.py",
+    "haloflow/src/haloflow/startup.py",
+    "haloflow/tests/conftest.py",
+    "haloflow/alembic/**",
+    "haloflow/ci/**",
+    "haloflow/scripts/**",
+    "haloflow/locks/**",
+    "haloflow/pyproject.toml",
+    "haloflow/Makefile",
+    "haloflow/alembic.ini",
+    ".github/**"
+  ],
+  "scoped": [
+    {
+      "paths": ["haloflow/src/haloflow/m05/**", "haloflow/tests/m05/**"],
+      "targets": ["tests/m05"]
+    },
+    {
+      "paths": ["haloflow/src/haloflow/m02/**", "haloflow/tests/m02/**"],
+      "targets": ["tests/m02", "tests/m05"]
+    },
+    {
+      "paths": ["haloflow/src/haloflow/synthetic/**", "haloflow/tests/synthetic/**"],
+      "targets": ["tests/m05", "tests/synthetic"]
+    },
+    {"paths": ["haloflow/tests/platform/**"], "targets": ["tests/platform"]}
+  ]
+}
