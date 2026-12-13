@@ -9,7 +9,7 @@ Last updated: 2026-12-13 (**CS change-scoped CI merged** — PR #142: each CI ru
 | PR | Merged | Merge commit | Content |
 |---|---|---|---|
 | #141 | 12-07 | `dab1b80` [47864747968, success] | This tracker, 2026-12-07 paragraph |
-| #142 | 12-13 08:26 | `f9ba7a1` [49115315071, in progress at writing] | **CS: change-scoped CI (resolver, mode selector, execution identity, aggregate check).** A resolve job reads the PR and its changed paths, then selects a mode. FULL applies to a protected push, a dispatch, the `full-ci` label, a PR that is not a draft, or any risky or unmapped path. SCOPED applies to draft PRs that touch only mapped test areas, which get a short advisory run. NONE means docs only, and STALE means a superseded head. Concurrency is set per job and per mode, so a SCOPED run never cancels a FULL one. Each execution job writes an identity record, and `verify-m01-all` passes only when all nine records match the resolved tested commit. A scope-map fault is a phase-B condition (FULL row 5 `scope_map_error`), never a phase-A refusal. |
+| #142 | 12-13 08:26 | `f9ba7a1` [49115315071, success] | **CS: change-scoped CI (resolver, mode selector, execution identity, aggregate check).** A resolve job reads the PR and its changed paths, then selects a mode. FULL applies to a protected push, a dispatch, the `full-ci` label, a PR that is not a draft, or any risky or unmapped path. SCOPED applies to draft PRs that touch only mapped test areas, which get a short advisory run. NONE means docs only, and STALE means a superseded head. Concurrency is set per job and per mode, so a SCOPED run never cancels a FULL one. Each execution job writes an identity record, and `verify-m01-all` passes only when all nine records match the resolved tested commit. A scope-map fault is a phase-B condition (FULL row 5 `scope_map_error`), never a phase-A refusal. |
 
 - **Owner basis:** no new owner decision. CS is step 2 of the RF → CS → PT plan under the 2026-10-25 delegation. Rachel merged it.
 - **CS review line:**
@@ -21,11 +21,15 @@ Last updated: 2026-12-13 (**CS change-scoped CI merged** — PR #142: each CI ru
   6. merged.
   - Live rows L1–L5, L8 and L9 ran before the merge (records in the GREEN v1r1 evidence).
   - Evidence: `Work Session 2026-12-06/claude_cs-green-v1r1-2026-12-12.md`, `claude_cs-green-evidence/d86ffac/` and `claude_cs-merge-handoff-2026-12-12.md`.
-- **CS is not complete yet.** The live rows L6 (dispatch with the correct head: resolve passes, FULL) and L7 (dispatch with an old head: resolve fails, no execution jobs, the aggregate fails) need `workflow_dispatch`, which exists only on `main`. They run after this merge, on this tracker PR (#145). Until Codex reviews them, no later checkpoint relies on dispatch.
+- **CS is complete (within the agreed scope).** The post-merge live rows ran on this tracker PR (#145), because `workflow_dispatch` exists only on `main`:
+  - L6, dispatch with the current head: run 49115504511 succeeded. It resolved FULL on the tested merge `05d6912`, all nine FULL execution jobs succeeded, `ci_identity: 9 FULL records match resolve`, and 9,247 gate tests passed.
+  - L7, dispatch with a superseded head: run 49115502031 was refused in phase A ("PR head is not inputs.head"). Every execution job was skipped and the aggregate failed, with no cancellation involved.
+  - Codex ACCEPT e44777eb (`codex_cs-postmerge-l6-l7-review.md`). Evidence: `Work Session 2026-12-06/claude_cs-postmerge-l6-l7-2026-12-13.md` and `claude_cs-postmerge-evidence/`.
+  - Main CI 49115315071 on `f9ba7a1` succeeded: FULL, nine identity records match, 9,247 passed. Later checkpoints may now rely on dispatch.
 - **Limit carried:** the stale API-read/admission window (CS CP0 §6) is a disclosed design limit, not closed. Exact-current-head checks remain required.
 - Runtime supported schema set unchanged: `frozenset({36})`. The production registry and catalogue are unchanged.
 - **In progress (not on main):**
-  - Inbound voice booking V1 (VB1, synthetic, simulated EHR) continues on feature branches. CP7b (runtime loops, takeover, taint, credential revocation): Codex accepted RED delta-2 at `54fa440`. GREEN is in progress: the full local regression at that head has passed every part so far.
+  - Inbound voice booking V1 (VB1, synthetic, simulated EHR) continues on feature branches. CP7b (runtime loops, takeover, taint, credential revocation): Codex accepted RED delta-2 at `54fa440`, and the full local regression passed at that head. GREEN is in progress. The production review fixed two connection-leak defects and the rotate COMMIT classification at `7d67801`, and the full regression is rerunning there.
   - Next is PT (parallel tests), before the next VB1 checkpoint's gated runs (Rachel, 2026-12-12).
 - **Open and holds:** unchanged from the 2026-12-05 paragraph below. **Open PRs:** #36 and #79 (drafts, do not merge).
 
