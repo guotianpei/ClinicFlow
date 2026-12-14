@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 PREFIX = "haloflow-pt-"
+SOCKET_PREFIX = "haloflow-pts-"
 
 
 def parse_duration(text: str) -> float:
@@ -112,6 +113,15 @@ def owner_check(inv: Path, data_dir: Path, token: str) -> str | None:
     return None
 
 
+def remove(inv: Path, info: dict[str, Any]) -> None:
+    """Remove the invocation directory and its recorded short socket directory, if any."""
+
+    shutil.rmtree(inv)
+    sock = info.get("socket_root")
+    if isinstance(sock, str) and Path(sock).name.startswith(SOCKET_PREFIX):
+        shutil.rmtree(sock, ignore_errors=True)
+
+
 def stop(data_dir: Path) -> None:
     subprocess.run(
         [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "-m", "fast", "-w", "-t", "60", "stop"],
@@ -145,7 +155,7 @@ def classify(inv: Path, older_than: float, stop_orphans: bool) -> list[dict[str,
         if still or lock_held(inv / "controller.lock"):
             result.append(out("orphan-running", "refused", running=[str(d) for d in still]))
             return result
-        shutil.rmtree(inv)
+        remove(inv, info)
         result.append(out("orphan-running", "removed"))
         return result
     age = time.time() - float(info.get("created_at", 0))
@@ -154,7 +164,7 @@ def classify(inv: Path, older_than: float, stop_orphans: bool) -> list[dict[str,
     # Recheck immediately before deletion: nothing running, lock still free.
     if any(running(d) for d in dirs) or lock_held(inv / "controller.lock"):
         return [out("stale-stopped", "refused", reason="changed during check")]
-    shutil.rmtree(inv)
+    remove(inv, info)
     return [out("stale-stopped", "removed", age_seconds=round(age, 1))]
 
 

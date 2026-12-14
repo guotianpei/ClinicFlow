@@ -69,6 +69,9 @@ DBNAME = "haloflow_test_pt"
 PORT_RANGE = (20000, 29999)
 START_ATTEMPTS = 3
 MIN_SERVER_VERSION = 170000
+SOCKET_PREFIX = "haloflow-pts-"
+# sun_path size (including the terminating NUL): 104 on macOS/BSD, 108 on Linux.
+SOCKET_PATH_LIMIT = 104 if sys.platform == "darwin" else 108
 
 
 class PTError(Exception):
@@ -319,6 +322,20 @@ class Invocation:
         self.serial_url_ignored: str | None = None
         self.teardown: dict[str, Any] | None = None
         self.closed = False
+        # Sockets live in w<i>/ when the path fits the platform limit; otherwise in one short
+        # directory of this invocation (recorded, removed with it; pt_clean removes it too).
+        probe = self.dir / "w0" / f".s.PGSQL.{PORT_RANGE[1]}"
+        if len(os.fsencode(str(probe))) + 1 > SOCKET_PATH_LIMIT:
+            self.socket_root: Path | None = Path(tempfile.mkdtemp(prefix=SOCKET_PREFIX, dir="/tmp"))
+        else:
+            self.socket_root = None
+
+    def socket_dir(self, index: int) -> Path:
+        if self.socket_root is None:
+            return self.dir / f"w{index}"
+        path = self.socket_root / f"w{index}"
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path
 
     @property
     def data_dirs(self) -> list[str]:
@@ -333,6 +350,7 @@ class Invocation:
             "controller_pid": os.getpid(),
             "created_at": self.created_at,
             "data_dirs": self.data_dirs,
+            "socket_root": None if self.socket_root is None else str(self.socket_root),
             "serial_url_ignored": self.serial_url_ignored,
         }
 
@@ -351,7 +369,7 @@ class Invocation:
             module = sys.modules[__name__]
             module._initdb(data_dir)
             entry: dict[str, Any] = {
-                "worker": index, "data_dir": str(data_dir), "socket_dir": str(wdir),
+                "worker": index, "data_dir": str(data_dir), "socket_dir": str(self.socket_dir(index)),
             }
             for attempt in range(1, START_ATTEMPTS + 1):
                 entry["port"] = module._choose_port()
@@ -401,6 +419,8 @@ class Invocation:
             if not still:
                 shutil.rmtree(self.dir, ignore_errors=True)
                 removed = not self.dir.exists()
+                if self.socket_root is not None:
+                    shutil.rmtree(self.socket_root, ignore_errors=True)
             self.teardown = {"stopped": stopped, "removed": removed, "still_running": still}
             target = os.environ.get(EVIDENCE_ENV)
             if target:
