@@ -87,6 +87,10 @@ strict = true
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
+# PT: load the asyncio plugin explicitly, so runs with PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 (the
+# PT nested-run environment, D6) handle async fixtures exactly as autoloading runs do. With
+# autoload on, the entry point is the same plugin and is not registered twice.
+addopts = ["-p", "asyncio"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
