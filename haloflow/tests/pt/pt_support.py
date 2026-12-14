@@ -207,6 +207,7 @@ def run_nested(
     ini: str | None = None,
     timeout: float = 600,
     spawn: bool = False,
+    cwd: Path | None = None,
 ) -> Nested:
     """Run a real nested pytest on synthetic files with the D6 child environment.
 
@@ -259,7 +260,7 @@ def run_nested(
     nested.extra["env"] = child_env(**explicit)
     if spawn:
         nested.extra["popen"] = subprocess.Popen(
-            args, cwd=workdir, env=nested.extra["env"],
+            args, cwd=cwd or workdir, env=nested.extra["env"],
             stdout=(out / "stdout.txt").open("w"), stderr=(out / "stderr.txt").open("w"),
             text=True,
         )
@@ -267,7 +268,7 @@ def run_nested(
     try:
         proc = subprocess.run(
             args,
-            cwd=workdir,
+            cwd=cwd or workdir,
             env=nested.extra["env"],
             capture_output=True,
             text=True,
