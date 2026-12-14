@@ -169,6 +169,8 @@ def test_c7_duplicated_call_report_invalid(tmp_path: Path) -> None:
         plugins=("ci_pytest_session", "ci_pytest_nodes", "pt_inject"),
         env={"PT_INJECT": json.dumps({"duplicate_call": "test_a.py::test_a1"})},
     )
+    # RED r1: the record must exist, so comparator exit 2 cannot come from "missing record".
+    assert par.nodes.exists(), par.output[-2000:]
     rc, out = s.compare_cli(par.nodes, par.nodes)
     assert rc == 2, out
     assert "test_a.py::test_a1" in out
