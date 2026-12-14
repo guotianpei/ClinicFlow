@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pt_support as s
@@ -41,7 +42,11 @@ type:
 \t$(VENV)/bin/mypy src
 """
 PLAIN = "def test_ok():\n    assert True\n"
+# RED r5 (Codex 2749f72d): the generated module imports os itself, so the baseline collects
+# cleanly and only the specimen's presence raises the collection error (control: R5c below).
 BROKEN_DURING_SPECIMEN = '''
+import os
+
 if os.path.exists(os.path.join(os.path.dirname(__file__), "test_c09_specimen.py")):
     raise ImportError("collection error injected while the specimen exists")
 
@@ -124,7 +129,41 @@ def test_r5_collection_error_in_parallel_mode_refused(tmp_path: Path) -> None:
     rc, log = _harness(hf, workflow, tmp_path / "E", "--rows", "test-ci", "--part", "a",
                        workers="2")
     assert rc != 0
+    assert "NameError" not in log, log[-4000:]
     assert "a collection error, not an assertion failure" in log, log[-4000:]
+
+
+def _collect(where: Path) -> tuple[int, str]:
+    args = [sys.executable, "-I", "-m", "pytest", "--collect-only", "-q",
+            "-p", "no:cacheprovider", "-c", str(where / "pytest.ini"), "--rootdir", str(where),
+            str(where)]
+    env = s.child_env()
+    proc = subprocess.run(args, cwd=where, env=env, capture_output=True, text=True,
+                          check=False, timeout=120)
+    s.record_child("r5c-collect", args, str(where), env, proc.returncode, proc.stdout,
+                   proc.stderr)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def test_r5c_broken_module_control_no_pg(tmp_path: Path) -> None:
+    """RED r5 (Codex 2749f72d): no-PG control for the R5 fixture. Without the specimen the
+    generated module collects cleanly; with the specimen present it raises the injected
+    ImportError (not a NameError) at collection."""
+
+    where = tmp_path / "c"
+    s.write_files(where, {"pytest.ini": "[pytest]\n",
+                          "test_m02_broken.py": BROKEN_DURING_SPECIMEN})
+    rc, out = _collect(where)
+    assert rc == 0, out[-4000:]
+    assert "test_m02_broken.py::test_fine" in out, out[-4000:]
+    assert "Error" not in out, out[-4000:]
+
+    (where / "test_c09_specimen.py").write_text("def test_specimen():\n    assert False\n")
+    rc, out = _collect(where)
+    assert rc != 0, out[-4000:]
+    assert "ImportError" in out and "collection error injected while the specimen exists" in out, (
+        out[-4000:])
+    assert "NameError" not in out, out[-4000:]
 
 
 def test_r6_selftest_includes_agreement_cases(tmp_path: Path) -> None:
