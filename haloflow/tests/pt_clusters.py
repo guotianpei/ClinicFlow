@@ -62,6 +62,7 @@ TOKEN_ENV = "HALOFLOW_TEST_PT_TOKEN"
 EVIDENCE_ENV = "HALOFLOW_TEST_PT_EVIDENCE"
 ROOT_ENV = "HALOFLOW_TEST_PT_ROOT"
 IGNORED_ENV = "HALOFLOW_TEST_SERIAL_URL_IGNORED"
+CRASH_ENV = "HALOFLOW_TEST_PT_CRASH_CONTROL"  # A3 only; see _crash_spec
 URL_VARS = ("HALOFLOW_TEST_DATABASE_URL", "HALOFLOW_MIGRATION_DATABASE_URL")
 WORKER_ENV = "PYTEST_XDIST_WORKER"
 PREFIX = "haloflow-pt-"
@@ -573,8 +574,41 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     count = _opt_in(config)
     if count is None:
+        if CRASH_ENV in os.environ:
+            raise _usage(f"{CRASH_ENV} is set but this is not an opted-in parallel run")
         return
+    _crash_spec()  # malformed values are a usage error before any worker starts
     start_controller(count)
+
+
+_crash_finished = 0
+
+
+def _crash_spec() -> tuple[str, int] | None:
+    """A3 crash control (PT CP0 A3): ``HALOFLOW_TEST_PT_CRASH_CONTROL=<worker id>:<k>`` makes
+    that worker SIGKILL itself after its k-th finished test. Only `pt_accept.py a3` sets it;
+    it is honoured only on an opted-in xdist worker and refused anywhere else."""
+    raw = os.environ.get(CRASH_ENV)
+    if raw is None:
+        return None
+    match = re.fullmatch(r"(gw\d+):([1-9]\d*)", raw)
+    if match is None:
+        raise _usage(f"{CRASH_ENV}={raw!r} is not <worker id>:<k>")
+    return match.group(1), int(match.group(2))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
+    global _crash_finished
+    worker = os.environ.get(WORKER_ENV)
+    if not worker or CRASH_ENV not in os.environ or WORKERS_ENV not in os.environ:
+        return
+    spec = _crash_spec()
+    if spec is None or spec[0] != worker:
+        return
+    _crash_finished += 1
+    if _crash_finished >= spec[1]:
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 @pytest.hookimpl(trylast=True)

@@ -663,6 +663,77 @@ def cmd_a2(hf: Path, venv: Path, evidence: Path, ref_path: Path, digest: str) ->
     return 0
 
 
+CRASH_ENV = "HALOFLOW_TEST_PT_CRASH_CONTROL"
+CRASH_WORKER = "gw1"
+
+
+def crash_problems(meta: dict[str, Any]) -> list[str]:
+    return [p for p in meta.get("problems", [])
+            if "crash item" in p or "testnodedown" in p or "went down" in p
+            or "started twice" in p]
+
+
+def cmd_a3(hf: Path, venv: Path, evidence: Path, ref_path: Path, digest: str,
+           workers: int, kill_after: int) -> int:
+    """A3 real crash control: the full PT_PATHS at -n <workers>; worker gw1 SIGKILLs itself
+    after its <kill_after>-th finished test. Passes only if the run fails, the xdist metadata
+    names the crash, the comparator against the verified A1 serial record exits 2, and no
+    cluster of the invocation is left running."""
+    common_prerequisites(hf, venv)
+    if workers < 2:
+        raise Refused("workers", "a3 needs at least two workers")
+    if kill_after < 1:
+        raise Refused("kill_after", "--kill-after must be at least 1")
+    reference = verify_reference(hf, venv, ref_path, digest)
+    a1 = ref_path.parent
+    a3 = evidence / "a3"
+    if a3.exists():
+        raise Refused("evidence_exists", f"{a3} exists; a3 never reuses an evidence directory")
+    head = reference["identity"]["head"]
+    paths = makefile_paths(hf)
+    root = Root()
+    say(f"PT-ACCEPT: a3 root {root.path}")
+    summary: dict[str, Any] = {"subcommand": "a3", "tmp_root": str(root.path), "head": head,
+                               "reference": str(ref_path), "reference_sha256": digest,
+                               "workers": workers,
+                               "crash_control": f"{CRASH_WORKER}:{kill_after}"}
+    failures: list[tuple[str, str]] = []
+    os.environ[CRASH_ENV] = f"{CRASH_WORKER}:{kill_after}"
+    try:
+        result = pytest_run(hf, venv, a3, paths, root.path / "c", workers, True, root.path / "pg")
+    finally:
+        os.environ.pop(CRASH_ENV, None)
+    summary["run"] = result
+    if int(result["exit"]) == 0:
+        failures.append(("crash_exit", "the crashed run exited 0"))
+    try:
+        meta = json.loads((a3 / "xdist.json").read_text())
+    except (OSError, ValueError) as exc:
+        meta = {}
+        failures.append(("xdist", f"xdist metadata unreadable: {exc}"))
+    named = crash_problems(meta)
+    summary["xdist_crash_entries"] = named
+    if meta and not named:
+        failures.append(("crash_entry", f"no crash entry in xdist problems {meta.get('problems')}"))
+    code, text = compare(hf, a1 / "serial" / "nodes.json", a3 / "nodes.json")
+    summary["compare_with_serial"] = code
+    if code != 2:
+        failures.append(("compare", f"serial vs crashed run: comparator exit {code} (want 2): "
+                         f"{text[:500]}"))
+    left = sorted(str(p) for p in (root.path / "pg").rglob("postmaster.pid"))
+    summary["postmaster_pid_files_left"] = left
+    if left:
+        failures.append(("clusters_left", f"postmaster.pid still present: {left}"))
+    diff = identity_diff(reference.get("identity", {}), identity(hf, venv))
+    failures += [("identity", f"changed during a3: {d}") for d in diff]
+    ok = finish(root, failures, summary, a3 / "summary.json")
+    if not ok:
+        return 1
+    remove_root(root)
+    say(f"PT-ACCEPT: a3 passed; crash detected ({len(named)} entries), comparator exit 2")
+    return 0
+
+
 def parse_workers(text: str) -> list[int]:
     values = [int(v) for v in text.split(",") if v.strip()]
     if not values or any(v < 1 for v in values):
@@ -675,17 +746,24 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p1 = sub.add_parser("a1")
     p2 = sub.add_parser("a2")
-    for p in (p1, p2):
+    p3 = sub.add_parser("a3")
+    for p in (p1, p2, p3):
         p.add_argument("--venv", type=Path, required=True)
         p.add_argument("--evidence", type=Path, required=True)
     p1.add_argument("--workers", type=parse_workers, default=[2, 4])
-    p2.add_argument("--reference", type=Path, required=True)
-    p2.add_argument("--reference-sha256", required=True)
+    for p in (p2, p3):
+        p.add_argument("--reference", type=Path, required=True)
+        p.add_argument("--reference-sha256", required=True)
+    p3.add_argument("--workers", type=int, default=2)
+    p3.add_argument("--kill-after", type=int, default=50)
     args = parser.parse_args(argv)
     hf = Path.cwd()
     try:
         if args.cmd == "a1":
             return cmd_a1(hf, args.venv, args.evidence, args.workers)
+        if args.cmd == "a3":
+            return cmd_a3(hf, args.venv, args.evidence, args.reference, args.reference_sha256,
+                          args.workers, args.kill_after)
         return cmd_a2(hf, args.venv, args.evidence, args.reference, args.reference_sha256)
     except Refused as refused:
         say(f"PT-ACCEPT: refused: {refused.key}: {refused.detail}")

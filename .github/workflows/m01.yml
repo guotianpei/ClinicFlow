@@ -940,7 +940,8 @@ jobs:
   # verify-m01-all and records no CS identity. scripts/pt_accept.py a1 runs the eight PT_PATHS
   # serially against this job's fresh postgres:17 service database, then with -n 2 and -n 4 on
   # invocation-owned clusters, and checks record validity, comparator equality, reporter status
-  # and identity; the complete evidence directory is uploaded.
+  # and identity; a3 then SIGKILLs one worker mid-run and must see the run fail (A3); the D1
+  # step regenerates the Linux locks on this runner; the complete evidence is uploaded.
   pt-equivalence:
     needs: resolve
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.pt_equivalence && needs.resolve.outputs.mode == 'FULL' }}
@@ -1006,6 +1007,25 @@ jobs:
           --venv "$VENV"
           --evidence "$RUNNER_TEMP/pt-evidence"
           --workers 2,4
+      # PT A3: real crash control at full scale against the verified A1 reference.
+      - name: PT A3 crash control (worker gw1 SIGKILLed mid-run)
+        run: >-
+          python3 -I scripts/pt_accept.py a3
+          --venv "$VENV"
+          --evidence "$RUNNER_TEMP/pt-evidence"
+          --reference "$RUNNER_TEMP/pt-evidence/a1/reference.json"
+          --reference-sha256 "$(cut -d ' ' -f 1 "$RUNNER_TEMP/pt-evidence/a1/reference.sha256")"
+          --workers 2
+          --kill-after 50
+      # PT D1: regenerate this target's locks from their pins on the target itself and require
+      # them byte-identical to the committed locks (runs even when A1 failed).
+      - name: PT D1 generated locks (linux-x86_64-cp312)
+        if: always()
+        run: >-
+          python3 -I scripts/generate_lock.py
+          --target linux-x86_64-cp312
+          --locks locks
+          --out "$RUNNER_TEMP/pt-generated-lock"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1013,6 +1033,7 @@ jobs:
           path: |
             ${{ runner.temp }}/pt-evidence
             ${{ runner.temp }}/pt-install-evidence
+            ${{ runner.temp }}/pt-generated-lock
 
   # CS aggregate (C2; CS CP0 v1r2 section 4): runs on every mode and succeeds only for a FULL
   # run whose every execution job succeeded and whose nine identity records match resolve.
