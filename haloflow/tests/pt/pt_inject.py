@@ -9,7 +9,9 @@ Seams (contract, pinned with the tests):
   ``ci_pytest_nodes``: ``_on_collection_finished(worker_id, ids)``,
   ``_on_testnodedown(worker_id, error)``, ``_on_logreport(report)``.
   ``pt_clusters``: ``_initdb(data_dir)``, ``_start_cluster(entry)``, ``_choose_port()``,
-  ``_publish_manifest(path, manifest)``, ``_bind_target(entry)``, ``bind_worker(config)``.
+  ``_publish_manifest(path, manifest)``, ``_bind_target(entry)``, ``bind_worker(config)``,
+  ``_select_entry(manifest, worker_id)`` (the entry a worker binds AND verifies against) and
+  ``_consume(entry)`` (marks ``w<i>/consumed``; raises if already consumed) (RED r2).
 
 Keys of ``PT_INJECT``:
   ``drop_nodedown``: worker id whose testnodedown is suppressed on the controller (C5).
@@ -25,6 +27,10 @@ Keys of ``PT_INJECT``:
   ``bind_target``: URL every worker binds to instead of its entry (B4, I3 with the w0 URL).
   ``shared_cluster``: true: every worker binds to entry w0 (I3).
   ``rebind``: true: a worker binds a second time (B5).
+  ``publish_fault``: ``worker_write`` | ``double`` | ``direct`` (C8, RED r2): a worker also
+    publishes the node record through ``write_atomic`` at its own session finish; the
+    controller publishes it twice; or the controller writes it directly (no temporary file
+    and no ``os.replace``).
 """
 
 from __future__ import annotations
@@ -71,6 +77,33 @@ def _patch_nodes() -> None:
                 original_l(report)
 
         nodes._on_logreport = duplicate
+
+    fault = SPEC.get("publish_fault")
+    if fault == "double":
+        original_w = nodes.write_atomic
+
+        def twice(path: Path, data: dict[str, Any]) -> None:
+            original_w(path, data)
+            original_w(path, data)
+
+        nodes.write_atomic = twice
+    elif fault == "direct":
+
+        def direct(path: Path, data: dict[str, Any]) -> None:
+            with open(path, "w") as handle:
+                handle.write(json.dumps(data, sort_keys=True) + "\n")
+
+        nodes.write_atomic = direct
+
+
+def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
+    """C8 ``worker_write``: a worker publishes the node record itself."""
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    target = os.environ.get("CI_PYTEST_NODES_FILE")
+    if SPEC.get("publish_fault") == "worker_write" and worker and target:
+        nodes: Any = importlib.import_module("ci_pytest_nodes")
+        nodes.write_atomic(Path(target), {"schema": "worker", "worker": worker})
 
 
 def _patch_clusters() -> None:
@@ -131,18 +164,27 @@ def _patch_clusters() -> None:
 
         pc._publish_manifest = publish
 
-    if "bind_target" in SPEC or SPEC.get("shared_cluster"):
-        original_b = pc._bind_target
+    if "bind_target" in SPEC:
 
         def bind_target(entry: dict[str, Any]) -> Any:
-            if SPEC.get("shared_cluster"):
-                manifest = json.loads(Path(os.environ["HALOFLOW_TEST_PT_MANIFEST"]).read_text())
-                return original_b(manifest["workers"][0])
-            if "bind_target" in SPEC:
-                return SPEC["bind_target"]
-            return original_b(entry)
+            return SPEC["bind_target"]
 
         pc._bind_target = bind_target
+
+    if SPEC.get("shared_cluster"):
+        # RED r2 (Codex 47c1903b F1): isolation deliberately removed. Every worker selects
+        # entry w0 (so it binds AND verifies against w0, passing the system_identifier/token
+        # checks) and consumed-marking is skipped, so the second worker is not refused as a
+        # rebind. The row then reaches its collision and lock checks on one real cluster.
+        def select_entry(manifest: dict[str, Any], worker_id: str) -> dict[str, Any]:
+            first: dict[str, Any] = manifest["workers"][0]
+            return first
+
+        def consume(entry: dict[str, Any]) -> None:
+            return None
+
+        pc._select_entry = select_entry
+        pc._consume = consume
 
     if "reinject_url" in SPEC and os.environ.get("PYTEST_XDIST_WORKER"):
         os.environ["HALOFLOW_TEST_DATABASE_URL"] = SPEC["reinject_url"]
@@ -161,5 +203,5 @@ def _patch_clusters() -> None:
 
 
 _patch_nodes()
-if SPEC.keys() - {"drop_nodedown", "drop_collection", "duplicate_call"}:
+if SPEC.keys() - {"drop_nodedown", "drop_collection", "duplicate_call", "publish_fault"}:
     _patch_clusters()

@@ -33,17 +33,24 @@ def test_role_and_lock():
     other = "gw1" if me == "gw0" else "gw0"
     url = os.environ["HALOFLOW_TEST_DATABASE_URL"]
     result = {"worker": me, "role_error": None, "lock_ok": None, "max_waiting": 0,
-              "blocking_seen": False}
+              "blocking_seen": False, "sysid": None, "role_created": False}
     open(os.path.join(base, f"ready.{me}"), "w").close()
     _wait(base, f"ready.{other}")
     with psycopg.connect(url, autocommit=True) as conn:
+        result["sysid"] = str(conn.execute(
+            "SELECT system_identifier FROM pg_control_system()").fetchone()[0])
+        # RED r2 (Codex 47c1903b F1): every worker signals that it ATTEMPTED the create,
+        # success or error, and both rendezvous on the attempts before any DROP; so the
+        # intended duplicate-role collision produces exactly one error and no timeout.
         try:
             conn.execute("CREATE ROLE pt_i1_same_name")
-            open(os.path.join(base, f"created.{me}"), "w").close()
-            _wait(base, f"created.{other}", timeout=10)
-            conn.execute("DROP ROLE pt_i1_same_name")
+            result["role_created"] = True
         except Exception as error:  # recorded, decided by the outer test
             result["role_error"] = type(error).__name__ + ": " + str(error)[:200]
+        open(os.path.join(base, f"attempted.{me}"), "w").close()
+        _wait(base, f"attempted.{other}")
+        if result["role_created"]:
+            conn.execute("DROP ROLE pt_i1_same_name")
         open(os.path.join(base, f"roledone.{me}"), "w").close()
         _wait(base, f"roledone.{other}")
         try:
@@ -97,7 +104,9 @@ def test_children():
             "print(c.execute('SELECT system_identifier FROM pg_control_system()').fetchone()[0])")
     child = subprocess.run([sys.executable, "-c", code], env=dict(os.environ),
                            capture_output=True, text=True, check=True)
-    alembic = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"],
+    # RED r2 (Codex 47c1903b F2): -P, so haloflow/alembic (a regular package) cannot shadow
+    # the installed alembic distribution when the child runs with cwd=haloflow.
+    alembic = subprocess.run([sys.executable, "-P", "-m", "alembic", "upgrade", "head"],
                              env=dict(os.environ), cwd=os.environ["PT_HALOFLOW"],
                              capture_output=True, text=True)
     with psycopg.connect(url) as conn:
@@ -120,8 +129,9 @@ def _need() -> None:
 def pt_root() -> Iterator[Path]:
     root = s.short_root("ptr-")
     yield root
+    reaped = s.reap_owned()  # RED r2 (F5): join children before the postmaster scan
     leftover = s.stop_all_under(root)
-    assert leftover == [], f"postmasters left running under {root}: {leftover}"
+    assert reaped == [] and leftover == [], (reaped, f"postmasters left under {root}: {leftover}")
 
 
 def _role_lock_run(
@@ -147,6 +157,8 @@ def _role_lock_run(
 def test_i1_i2_no_interference_on_owned_clusters(tmp_path: Path, pt_root: Path) -> None:
     _need()
     results = _role_lock_run(tmp_path, pt_root, None)
+    assert len({r["sysid"] for r in results}) == 2, results  # two different clusters
+    assert all(r["role_created"] for r in results), results
     assert all(r["role_error"] is None for r in results), results
     assert all(r["lock_ok"] is True for r in results), results
     assert all(r["max_waiting"] == 0 and not r["blocking_seen"] for r in results), results
@@ -155,8 +167,12 @@ def test_i1_i2_no_interference_on_owned_clusters(tmp_path: Path, pt_root: Path) 
 def test_i3_shared_cluster_negative_control_collides(tmp_path: Path, pt_root: Path) -> None:
     _need()
     results = _role_lock_run(tmp_path, pt_root, {"shared_cluster": True})
+    # The injection reached the scenario on ONE cluster (not a binding refusal).
+    assert len({r["sysid"] for r in results}) == 1 and results[0]["sysid"], results
+    assert sorted(r["role_created"] for r in results) == [False, True], results
     role_errors = [r["role_error"] for r in results if r["role_error"]]
-    assert len(role_errors) == 1 and "already exists" in role_errors[0], results
+    assert len(role_errors) == 1, results
+    assert role_errors[0].startswith("DuplicateObject") and "already exists" in role_errors[0]
     assert sorted(r["lock_ok"] for r in results) == [False, True], results
     holder = next(r for r in results if r["lock_ok"])
     assert holder["max_waiting"] >= 1 and holder["blocking_seen"], results
@@ -179,7 +195,9 @@ def role_logins(migrated_database: str) -> dict[str, str]:
 '''
 
 
-def _i4_run(tmp_path: Path, pt_root: Path, rescope: bool) -> list[dict[str, Any]]:
+def _i4_run(
+    tmp_path: Path, pt_root: Path, rescope: bool
+) -> tuple[list[dict[str, Any]], s.Nested]:
     work = tmp_path / "i4"
     work.mkdir()
     for name in (*CONSUMERS, "i4_observe.py"):
@@ -197,7 +215,28 @@ def _i4_run(tmp_path: Path, pt_root: Path, rescope: bool) -> list[dict[str, Any]
     observations = [json.loads(p.read_text()) for p in obs.glob("obs.*.json")]
     (tmp_path / "i4-output.txt").write_text(run.output)
     assert len(observations) == 12, (len(observations), run.output[-3000:])
-    return observations
+    return observations, run
+
+
+def _groups_and_clusters(observations: list[dict[str, Any]], run: s.Nested) -> None:
+    """Shared I4/I4f checks: two workers, each running exactly one group's two modules
+    (the in-test rendezvous proved the groups concurrent), each on one cluster, and the
+    observed cluster identity of every worker equals its manifest entry."""
+
+    by_worker = _assignment(observations)
+    assert len(by_worker) == 2, by_worker
+    assert sorted(len(m) for m in by_worker.values()) == [2, 2], by_worker
+    groups = sorted(
+        "".join(sorted({m.split("_")[-1][0] for m in mods})) for mods in by_worker.values()
+    )
+    assert groups == ["a", "b"], by_worker
+    sysids: dict[str, set[str]] = {}
+    for o in observations:
+        sysids.setdefault(o["worker"], set()).add(o["sysid"])
+    assert all(len(v) == 1 for v in sysids.values()), sysids
+    manifest = run.pt_evidence()["manifest"]["workers"]
+    expected = {f"gw{e['worker']}": str(e["system_identifier"]) for e in manifest}
+    assert {w: next(iter(v)) for w, v in sysids.items()} == expected, (sysids, expected)
 
 
 def _assignment(observations: list[dict[str, Any]]) -> dict[str, set[str]]:
@@ -209,33 +248,25 @@ def _assignment(observations: list[dict[str, Any]]) -> dict[str, set[str]]:
 
 def test_i4_session_fixtures_once_per_worker_across_modules(tmp_path: Path, pt_root: Path) -> None:
     _need()
-    observations = _i4_run(tmp_path, pt_root, rescope=False)
-    by_worker = _assignment(observations)
-    assert len(by_worker) == 2, by_worker
-    assert sorted(len(m) for m in by_worker.values()) == [2, 2], by_worker
-    groups = sorted(
-        "".join(sorted({m.split("_")[-1][0] for m in mods})) for mods in by_worker.values()
-    )
-    assert groups == ["a", "b"], by_worker
-    sysids: dict[str, set[str]] = {}
+    observations, run = _i4_run(tmp_path, pt_root, rescope=False)
+    _groups_and_clusters(observations, run)
     for o in observations:
-        sysids.setdefault(o["worker"], set()).add(o["sysid"])
         assert o["migrated_database"] == 1 and o["role_logins"] == 1, o
-    assert all(len(v) == 1 for v in sysids.values()), sysids
-    assert len({next(iter(v)) for v in sysids.values()}) == 2, sysids
 
 
 def test_i4f_module_rescope_detected_at_module_boundary(tmp_path: Path, pt_root: Path) -> None:
+    """Negative control: both shared fixtures re-scoped to module scope. At each worker's
+    genuine second module (consumer_<g>2) BOTH counters read 2; in its first module both
+    read 1. The I4 assertion (every observation 1/1) would therefore fail on this run."""
+
     _need()
-    observations = _i4_run(tmp_path, pt_root, rescope=True)
-    by_worker = _assignment(observations)
-    assert len(by_worker) == 2 and sorted(len(m) for m in by_worker.values()) == [2, 2]
-    second_module_counts = {}
-    for worker in by_worker:
-        mine = [o for o in observations if o["worker"] == worker]
-        assert max(o["migrated_database"] for o in mine) == 2, mine
-        second_module_counts[worker] = sorted({o["migrated_database"] for o in mine})
-    assert all(v == [1, 2] for v in second_module_counts.values()), second_module_counts
+    observations, run = _i4_run(tmp_path, pt_root, rescope=True)
+    _groups_and_clusters(observations, run)
+    for o in observations:
+        second = o["module"].endswith("2")
+        want = 2 if second else 1
+        assert (o["migrated_database"], o["role_logins"]) == (want, want), o
+    assert any(o["module"].endswith("2") for o in observations)
 
 
 def test_i5_failure_and_finalizer_failure_under_xdist(tmp_path: Path, pt_root: Path) -> None:
@@ -269,3 +300,37 @@ def test_i6_subprocesses_inherit_worker_binding(tmp_path: Path, pt_root: Path) -
     for o in seen:
         assert o["child"] == o["mine"] == expected[o["worker"]], o
         assert o["alembic_rc"] == 0 and o["migrated"], o
+
+
+def test_i6p_alembic_child_premise_on_a_real_cluster(tmp_path: Path) -> None:
+    """Premise control for I6 (RED r2, F2; expected to pass at RED and GREEN): the exact
+    child command I6 uses (``python -P -m alembic upgrade head``, cwd haloflow/, the nested
+    PYTHONPATH) migrates a real disposable PG17 database. Without ``-P`` the repository's
+    alembic package shadows the distribution (``No module named alembic.__main__``)."""
+
+    import subprocess
+    import sys
+
+    s.pg_bin()
+    sentinel = s.Sentinel()
+    try:
+        env = s.child_env(
+            PYTHONPATH=str(s.HALOFLOW / "src"),
+            HALOFLOW_MIGRATION_DATABASE_URL=sentinel.url,
+            HALOFLOW_TEST_DATABASE_URL=sentinel.url,
+        )
+        args = [sys.executable, "-P", "-m", "alembic", "upgrade", "head"]
+        proc = subprocess.run(args, cwd=s.HALOFLOW, env=env, capture_output=True, text=True,
+                              check=False, timeout=600)
+        s.record_child("alembic", args, str(s.HALOFLOW), env, proc.returncode,
+                       proc.stdout, proc.stderr, tag="with_P")
+        assert proc.returncode == 0, proc.stderr[-3000:]
+        assert sentinel.has_table("alembic_version")
+        bare = [sys.executable, "-m", "alembic", "--help"]
+        shadow = subprocess.run(bare, cwd=s.HALOFLOW, env=env, capture_output=True, text=True,
+                                check=False, timeout=120)
+        s.record_child("alembic", bare, str(s.HALOFLOW), env, shadow.returncode,
+                       shadow.stdout, shadow.stderr, tag="without_P")
+        assert shadow.returncode != 0 and "alembic.__main__" in shadow.stderr, shadow.stderr
+    finally:
+        sentinel.stop()

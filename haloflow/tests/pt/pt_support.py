@@ -34,7 +34,10 @@ Opt-in and binding (``tests/pt_clusters.py``, registered from ``tests/conftest.p
     marks the entry consumed (``w<i>/consumed``); a second bind is refused.
   * Test-only fault seams (used only by ``tests/pt/pt_inject.py`` via ``PT_INJECT``):
     module-level functions ``_initdb(data_dir)``, ``_start_cluster(entry)``,
-    ``_choose_port()``, ``_publish_manifest(path, manifest)``, ``_bind_target(entry)``.
+    ``_choose_port()``, ``_publish_manifest(path, manifest)``, ``_bind_target(entry)``,
+    ``_select_entry(manifest, worker_id)`` (the manifest entry a worker binds and verifies
+    against) and ``_consume(entry)`` (writes ``w<i>/consumed``, refusing an entry already
+    consumed). ``bind_worker`` calls them in that order (RED r2, I3).
 
 Node record under xdist (``ci/ci_pytest_nodes.py``): exactly the six keys; ``collected``
 from ``pytest_xdist_node_collection_finished``; completeness problems appended to
@@ -44,6 +47,7 @@ from ``pytest_xdist_node_collection_finished``; completeness problems appended t
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -260,52 +264,164 @@ def run_nested(
     nested = Nested(-1, "", "", workdir, nodes, session, junit, xd, evidence, basetemp)
     nested.extra["args"] = args
     nested.extra["env"] = child_env(**explicit)
+    nested.extra["cwd"] = str(cwd or workdir)
+    nested.extra["tag"] = tag
+    # RED r2 (F5): the child runs in its own session so its whole process group (controller
+    # and xdist workers) can be stopped and joined; it is registered before anything waits.
+    proc = subprocess.Popen(
+        args, cwd=cwd or workdir, env=nested.extra["env"],
+        stdout=(out / "stdout.txt").open("w"), stderr=(out / "stderr.txt").open("w"),
+        text=True, start_new_session=True,
+    )
+    nested.extra["popen"] = proc
+    _OWNED.append(nested)
     if spawn:
-        nested.extra["popen"] = subprocess.Popen(
-            args, cwd=cwd or workdir, env=nested.extra["env"],
-            stdout=(out / "stdout.txt").open("w"), stderr=(out / "stderr.txt").open("w"),
-            text=True,
-        )
         return nested
+    return finish_spawned(nested, timeout=timeout)
+
+
+# ---- process ownership and durable child evidence (RED r2, Codex 47c1903b F5/F6) --------
+
+_OWNED: list[Nested] = []
+
+
+def _stop_group(proc: subprocess.Popen[str], grace: float = 15) -> str:
+    """Stop and join a child and its process group. Returns how it ended."""
+
+    import signal
+
+    if proc.poll() is not None:
+        # The leader is gone, but its group (xdist workers) may not be: stop what is left.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return "exited"
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
     try:
-        proc = subprocess.run(
-            args,
-            cwd=cwd or workdir,
-            env=nested.extra["env"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    finally:
-        shutil.rmtree(basetemp, ignore_errors=True)
-    (out / "stdout.txt").write_text(proc.stdout)
-    (out / "stderr.txt").write_text(proc.stderr)
-    nested.rc, nested.stdout, nested.stderr = proc.returncode, proc.stdout, proc.stderr
-    return nested
+        proc.wait(timeout=grace)
+        return "terminated"
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=60)
+        return "killed"
+
+
+def _settle(nested: Nested, *, pt_root_too: bool) -> list[Path]:
+    """After the child is joined: stop and recheck every postmaster under its basetemp (and,
+    when ``pt_root_too``, under its ``HALOFLOW_TEST_PT_ROOT``); only then remove the basetemp.
+    Returns the data dirs that were still running."""
+
+    roots = [nested.basetemp]
+    pt_root = nested.extra["env"].get("HALOFLOW_TEST_PT_ROOT")
+    if pt_root_too and pt_root:
+        roots.append(Path(pt_root))
+    found: list[Path] = []
+    for root in roots:
+        if root.exists():
+            found += stop_all_under(root)
+    shutil.rmtree(nested.basetemp, ignore_errors=True)
+    return found
 
 
 def finish_spawned(nested: Nested, timeout: float = 600) -> Nested:
-    """Wait for a ``spawn=True`` run and fill in its exit code and output."""
+    """Wait for a run and fill in its exit code and output. On timeout the child's process
+    group is stopped and joined, postmasters it left under its basetemp or PT root are stopped
+    and rechecked, its outputs are retained, and the row fails naming them."""
 
     proc: subprocess.Popen[str] = nested.extra["popen"]
+    timed_out = False
     try:
         nested.rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        nested.extra["ended"] = _stop_group(proc)
+        nested.rc = proc.returncode if proc.returncode is not None else -1
     finally:
-        shutil.rmtree(nested.basetemp, ignore_errors=True)
+        if proc.poll() is None:  # an exception other than the timeout (KeyboardInterrupt)
+            nested.extra["ended"] = _stop_group(proc)
+        if nested in _OWNED:
+            _OWNED.remove(nested)
+    left = _settle(nested, pt_root_too=timed_out)
     out = nested.nodes.parent
     nested.stdout = (out / "stdout.txt").read_text()
     nested.stderr = (out / "stderr.txt").read_text()
+    where = record_child("pytest", nested.extra["args"], nested.extra["cwd"],
+                         nested.extra["env"], nested.rc, nested.stdout, nested.stderr,
+                         tag=nested.extra["tag"], note=nested.extra.get("ended", "exited"))
+    if timed_out:
+        raise AssertionError(
+            f"nested run timed out after {timeout}s; child {nested.extra['ended']} and joined; "
+            f"postmasters stopped: {left}; outputs retained at {out} and {where}"
+        )
     return nested
 
 
+def reap_owned() -> list[str]:
+    """Finalizer: stop and join every still-running owned child (a row that failed while
+    waiting on a barrier), then stop and recheck what it left under its basetemp and PT root.
+    Returns a description of each child that had to be stopped."""
+
+    reaped: list[str] = []
+    for nested in list(_OWNED):
+        proc: subprocess.Popen[str] = nested.extra["popen"]
+        how = _stop_group(proc)
+        _OWNED.remove(nested)
+        left = _settle(nested, pt_root_too=True)
+        out = nested.nodes.parent
+        record_child("pytest", nested.extra["args"], nested.extra["cwd"], nested.extra["env"],
+                     proc.returncode if proc.returncode is not None else -1,
+                     (out / "stdout.txt").read_text(), (out / "stderr.txt").read_text(),
+                     tag=nested.extra["tag"], note=f"reaped:{how}")
+        if how != "exited" or left:
+            reaped.append(f"{nested.extra['tag']}: {how}; postmasters stopped {left}")
+    return reaped
+
+
+_SEQ: dict[str, int] = {}
+
+
+def _redact(value: str) -> str:
+    import re
+
+    return re.sub(r"(://[^:/@\s]+):[^@\s]*@", r"\1:***@", value)
+
+
+def record_child(kind: str, args: list[str], cwd: str, env: dict[str, str], rc: int,
+                 stdout: str, stderr: str, *, tag: str = "", note: str = "") -> Path | None:
+    """F6: when ``PT_CHILD_LOG_DIR`` is set (evidence capture), keep each nested command's
+    full output and provenance under ``<dir>/<node>/<NN>-<kind>-<tag>/`` and append the
+    mapping to ``<dir>/index.jsonl``. ``<node>`` is the exact current node id, parameters
+    included, made path-safe."""
+
+    import re
+
+    base = os.environ.get("PT_CHILD_LOG_DIR")
+    current = os.environ.get("PYTEST_CURRENT_TEST", "")
+    if not base or not current:
+        return None
+    node = current.rsplit(" (", 1)[0]
+    safe = re.sub(r"[^A-Za-z0-9._\[\]=-]+", "__", node)
+    _SEQ[node] = _SEQ.get(node, 0) + 1
+    label = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)
+    where = Path(base) / safe / f"{_SEQ[node]:02d}-{kind}-{label}"
+    where.mkdir(parents=True, exist_ok=True)
+    (where / "command.json").write_text(json.dumps({
+        "node": node, "kind": kind, "args": [_redact(a) for a in args], "cwd": cwd,
+        "env": {k: _redact(v) for k, v in sorted(env.items())}, "exit": rc, "note": note,
+    }, indent=1))
+    (where / "stdout.txt").write_text(stdout)
+    (where / "stderr.txt").write_text(stderr)
+    with (Path(base) / "index.jsonl").open("a") as index:
+        index.write(json.dumps({"node": node, "dir": str(where.relative_to(base)), "kind": kind,
+                                "exit": rc, "note": note}) + "\n")
+    return where
+
+
 def compare_cli(a: Path, b: Path) -> tuple[int, str]:
-    proc = subprocess.run(
-        [sys.executable, "-I", str(SCRIPTS / "ci_compare_nodes.py"), str(a), str(b)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    args = [sys.executable, "-I", str(SCRIPTS / "ci_compare_nodes.py"), str(a), str(b)]
+    proc = subprocess.run(args, capture_output=True, text=True, check=False)
+    record_child("compare", args, os.getcwd(), {}, proc.returncode, proc.stdout, proc.stderr)
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -329,6 +445,8 @@ def reporter_cli(run: Nested, manifest: Path, outcome: str) -> tuple[int, dict[s
         text=True,
         check=False,
     )
+    record_child("reporter", [str(a) for a in proc.args], os.getcwd(), {}, proc.returncode,
+                 proc.stdout, proc.stderr)
     report: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
     return proc.returncode, report
 
@@ -440,6 +558,8 @@ def pt_clean(root: Path, *flags: str) -> tuple[int, list[dict[str, Any]]]:
         [sys.executable, "-I", str(SCRIPTS / "pt_clean.py"), "--root", str(root), *flags],
         capture_output=True, text=True, check=False,
     )
+    record_child("pt_clean", [str(a) for a in proc.args], os.getcwd(), {}, proc.returncode,
+                 proc.stdout, proc.stderr)
     try:
         parsed: list[dict[str, Any]] = json.loads(proc.stdout) if proc.stdout.strip() else []
     except ValueError as error:
@@ -480,12 +600,24 @@ def test_differs_between_modes():
 '''
 
 
-def build_scratch(where: Path, *, differ: bool = False, runner_source: str | None = None) -> Path:
+def build_scratch(
+    where: Path,
+    *,
+    differ: bool = False,
+    runner_source: str | None = None,
+    runner_loader: str | None = None,
+    sb_source: str | None = None,
+) -> Path:
     """A scratch git repository laid out like the project (``<where>/haloflow`` plus
     ``<where>/.github/workflows/m01.yml``) for real ``pt_accept.py`` runs (N5). It carries the
     committed alembic tree, CI plugins, comparator, reporter, conftest, PT plugin and runner
     (or ``runner_source``), a two-path ``PT_PATHS`` and a matching gate line. Returns the
-    scratch ``haloflow`` directory with a clean tree at one commit."""
+    scratch ``haloflow`` directory with a clean tree at one commit.
+
+    ``runner_loader`` (RED r2, N5h): the committed runner is copied as
+    ``scripts/pt_accept_real.py`` and this source becomes ``scripts/pt_accept.py``
+    (a test-only loader that patches the real module before calling ``main``).
+    ``sb_source`` replaces the ``tests/sb`` test (N5i)."""
 
     repo = where
     hf = repo / "haloflow"
@@ -502,11 +634,17 @@ def build_scratch(where: Path, *, differ: bool = False, runner_source: str | Non
     runner.parent.mkdir(parents=True, exist_ok=True)
     if runner_source is not None:
         runner.write_text(runner_source)
+    elif runner_loader is not None:
+        real = SCRIPTS / "pt_accept.py"
+        if real.exists():
+            shutil.copyfile(real, runner.parent / "pt_accept_real.py")
+        runner.write_text(runner_loader)
     elif (SCRIPTS / "pt_accept.py").exists():
         shutil.copyfile(SCRIPTS / "pt_accept.py", runner)
     write_files(hf, {
         "tests/sa/test_sa.py": SCRATCH_TEST_DB,
-        "tests/sb/test_sb.py": SCRATCH_DIFFERS if differ else SCRATCH_TEST_PLAIN,
+        "tests/sb/test_sb.py": sb_source if sb_source is not None
+        else (SCRATCH_DIFFERS if differ else SCRATCH_TEST_PLAIN),
         "Makefile": "PT_PATHS = tests/sa tests/sb\n\ntest-par:\n\t$(VENV)/bin/pytest $(PT_PATHS)\n",
         ".gitignore": "__pycache__/\n*.pyc\n",
     })
@@ -541,6 +679,8 @@ def run_accept(
          "--venv", str(venv), "--evidence", str(evidence), *args],
         cwd=hf, env=base, capture_output=True, text=True, check=False, timeout=1800,
     )
+    record_child("pt_accept", [str(a) for a in proc.args], str(hf), base, proc.returncode,
+                 proc.stdout, proc.stderr, tag=sub)
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -555,11 +695,17 @@ def postmaster_running(data_dir: Path) -> bool:
 
 
 def stop_all_under(root: Path) -> list[Path]:
-    """L-row finalizer: stop every still-running postmaster under ``root``."""
+    """Stop every postmaster still running under ``root`` and recheck (RED r2, F5).
+
+    Returns the data dirs whose postmaster was running (and was stopped). Raises if any is
+    still running after the stop, so no row's cleanup can report success over a live
+    postmaster."""
 
     stopped: list[Path] = []
-    for pid_file in root.rglob("postmaster.pid"):
+    for pid_file in sorted(root.rglob("postmaster.pid")):
         data_dir = pid_file.parent
+        if not postmaster_running(data_dir):
+            continue
         subprocess.run(
             [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "-m", "immediate", "-w", "stop"],
             capture_output=True,
@@ -567,4 +713,6 @@ def stop_all_under(root: Path) -> list[Path]:
             check=False,
         )
         stopped.append(data_dir)
+    alive = [d for d in stopped if postmaster_running(d)]
+    assert not alive, f"postmasters still running after stop: {alive}"
     return stopped

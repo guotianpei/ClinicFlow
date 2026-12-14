@@ -1,4 +1,4 @@
-"""PT rows N3-N5h: the acceptance runner ``scripts/pt_accept.py`` (PT CP0 v1r4 section 5.1).
+"""PT rows N3-N5j and N4i: the acceptance runner ``scripts/pt_accept.py`` (PT CP0 v1r4 5.1).
 
 Runner module contract used by N4 (pure functions, importable from ``scripts/``):
   ``project(serial: dict, module_file: str) -> dict``: the serial record restricted to that
@@ -22,6 +22,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import stat
 import sys
 from collections.abc import Iterator
@@ -70,6 +71,9 @@ def test_n4_projection_rule() -> None:
     assert proj["collected"] == ["tests/a/test_x.py::t1", "tests/a/test_x.py::t2"]
     assert proj["exitstatus"] == 1 and proj["collection_errors"] == []
     assert proj["options"] == serial["options"] and proj["schema"] == serial["schema"]
+    # RED r2 (Codex 47c1903b F4): the projected phases are the serial phases of exactly
+    # the projected nodes, unchanged.
+    assert proj["phases"] == {k: serial["phases"][k] for k in proj["collected"]}
     assert r.project(serial, "tests/b/test_y.py")["exitstatus"] == 0
 
 
@@ -152,7 +156,17 @@ def _assert_refused(rc: int, out: str, case: str) -> None:
     lines = [ln for ln in out.splitlines() if ln.startswith("PT-ACCEPT: refused: ")]
     assert lines, ("exit 2 without the runner's refusal line", out[-3000:])
     key = REFUSAL_KEYS[case]
-    assert any(ln[len("PT-ACCEPT: refused: "):].startswith(key) for ln in lines), (key, lines)
+    # RED r2 (D2 ruling): parse the key up to its own ": " boundary and compare exactly; only
+    # the documented CI_PYTEST_* family matches by prefix (the variable's full name).
+    keys = []
+    for ln in lines:
+        rest = ln[len("PT-ACCEPT: refused: "):]
+        assert ": " in rest, ("refusal line without '<key>: <detail>'", ln)
+        keys.append(rest.split(": ", 1)[0])
+    if key == "CI_PYTEST_":
+        assert any(k.startswith("CI_PYTEST_") and k.isupper() for k in keys), (key, lines)
+    else:
+        assert key in keys, (key, lines)
 
 
 @pytest.mark.parametrize(
@@ -312,6 +326,30 @@ def test_n5f_failed_a1_writes_no_reference(tmp_path: Path, sentinel: s.Sentinel)
 
 
 # ---- N5g / N5h: outer-state preservation, run in a disposable outer subprocess --------
+# RED r2 (Codex 47c1903b F3). Runner module contract used here: ``main(argv: list[str]) -> int``
+# is the CLI entry (``sys.exit(main(sys.argv[1:]))`` under ``__main__``), and ``main`` looks
+# ``allocate_root`` up as a module global at call time. The N5h fault is installed by a
+# test-only LOADER that imports the real runner, replaces ``allocate_root`` BEFORE calling
+# ``main`` and records that the injected root was used; nothing is appended after the entry.
+
+FAULT_LOADER = """
+import os, sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pt_accept_real as real  # noqa: E402
+
+
+def _fault_root(base):  # N5h INJECTED shared-root fault
+    root = Path(os.environ["PT_FAULT_ROOT"])
+    with open(os.environ["PT_FAULT_USED"], "a") as handle:
+        handle.write(str(root) + "\\n")
+    return root
+
+
+real.allocate_root = _fault_root
+sys.exit(real.main(sys.argv[1:]))
+"""
 
 SCENARIO = '''
 import hashlib, json, os, secrets, subprocess
@@ -328,73 +366,337 @@ def _tree_ok(hf, head):
     return porcelain == "" and now == head
 
 
+def _digests(d):
+    return {str(p.relative_to(d)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+def _root_checks(evidence, sub, outer, step):
+    root = Path(json.loads((evidence / sub / "summary.json").read_text())["tmp_root"])
+    r = root.resolve()
+    assert not r.is_relative_to(outer) and not outer.is_relative_to(r), (step, r, outer)
+    assert not root.exists(), f"{step}: runner root not removed after success: {root}"
+    return r
+
+
 def test_scenario(tmp_path, tmp_path_factory):
     marker = tmp_path / "outer-marker"
     secret = secrets.token_hex(16)
     marker.write_text(secret)
-    source = None
-    if os.environ.get("PT_N5_MUTATE") == "1":
-        source = (s.SCRIPTS / "pt_accept.py").read_text() + (
-            "\\n\\ndef allocate_root(base):  # N5h INJECTED shared-root fault\\n"
-            "    return Path(os.environ[\\"PT_FAULT_ROOT\\"])\\n")
-    hf = s.build_scratch(tmp_path / "scratch", runner_source=source)
+    outer = tmp_path_factory.getbasetemp().resolve()
+    mutate = os.environ.get("PT_N5_MUTATE") == "1"
+    hf = s.build_scratch(tmp_path / "scratch", runner_loader=FAULT_LOADER if mutate else None)
     head = subprocess.run(["git", "-C", str(hf), "rev-parse", "HEAD"],
                           capture_output=True, text=True, check=True).stdout
     evidence = tmp_path / "E"
     env = {"HALOFLOW_TEST_DISPOSABLE_CLUSTER": "1",
            "HALOFLOW_SYNTHETIC_PG_BIN": os.environ["HALOFLOW_SYNTHETIC_PG_BIN"],
            "HALOFLOW_TEST_DATABASE_URL": os.environ["PT_N5_URL"],
-           "PT_FAULT_ROOT": str(tmp_path_factory.getbasetemp())}
+           "PT_FAULT_ROOT": str(outer), "PT_FAULT_USED": os.environ["PT_FAULT_USED"]}
+    record = {"outer_basetemp": str(outer), "outer_tmp_path": str(tmp_path.resolve())}
+    # step a1: checked at its own step
     rc, out = s.run_accept(hf, "a1", evidence, "--workers", "2", env=env)
     assert marker.exists() and marker.read_text() == secret, "outer marker destroyed by a1"
     assert _tree_ok(hf, head), "scratch repo damaged by a1"
     assert rc == 0, out[-3000:]
+    record["a1_root"] = str(_root_checks(evidence, "a1", outer, "a1"))
+    a1_digests = _digests(evidence / "a1")
     ref = evidence / "a1" / "reference.json"
     digest = (evidence / "a1" / "reference.sha256").read_text().split()[0]
+    assert digest == hashlib.sha256(ref.read_bytes()).hexdigest()
+    # step a2: checked at its own step, and A1 preserved through it
     rc, out = s.run_accept(hf, "a2", evidence, "--reference", str(ref),
                            "--reference-sha256", digest, env=env)
     assert marker.exists() and marker.read_text() == secret, "outer marker destroyed by a2"
     assert _tree_ok(hf, head), "scratch repo damaged by a2"
     assert rc == 0, out[-3000:]
-    roots = []
-    for sub in ("a1", "a2"):
-        summary = json.loads((evidence / sub / "summary.json").read_text())
-        roots.append(Path(summary["tmp_root"]))
-    outer = tmp_path_factory.getbasetemp().resolve()
-    record = {"roots": [str(r) for r in roots], "outer_basetemp": str(outer),
-              "outer_tmp_path": str(tmp_path.resolve())}
+    record["a2_root"] = str(_root_checks(evidence, "a2", outer, "a2"))
+    assert _digests(evidence / "a1") == a1_digests, "A1 evidence changed by a2"
+    assert record["a1_root"] != record["a2_root"]
     Path(os.environ["PT_N5_RECORD"]).write_text(json.dumps(record))
-    assert roots[0] != roots[1]
-    for root in roots:
-        r = root.resolve()
-        assert not r.is_relative_to(outer) and not outer.is_relative_to(r), (r, outer)
-        assert not root.exists(), f"runner root not removed after success: {root}"
-'''
+'''.replace("FAULT_LOADER", repr(FAULT_LOADER))
 
 
-def _scenario(tmp_path: Path, sentinel: s.Sentinel, mutate: bool) -> tuple[s.Nested, Path]:
+def _scenario(tmp_path: Path, sentinel: s.Sentinel, mutate: bool) -> tuple[s.Nested, Path, Path]:
     record = tmp_path / "roots.json"
+    used = tmp_path / "fault-used.txt"  # outside the disposable outer basetemp
     run = s.run_nested(
         tmp_path / "outer", {"test_scenario.py": SCENARIO}, with_pt=False,
         env={"PT_N5_URL": sentinel.url, "PT_N5_RECORD": str(record),
-             "PT_N5_MUTATE": "1" if mutate else "0"},
+             "PT_N5_MUTATE": "1" if mutate else "0", "PT_FAULT_USED": str(used)},
         timeout=1800,
     )
-    return run, record
+    return run, record, used
 
 
 def test_n5g_outer_state_survives_inner_runs(tmp_path: Path, sentinel: s.Sentinel) -> None:
+    """Passing control: the unmodified runner keeps the outer marker, the scratch tree and
+    A1's evidence through both steps; each step's resolved root is disjoint from the outer
+    basetemp and removed."""
+
     _need_pg()
     assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
-    run, record = _scenario(tmp_path, sentinel, mutate=False)
+    run, record, used = _scenario(tmp_path, sentinel, mutate=False)
     assert run.rc == 0, run.output[-4000:]
     roots = json.loads(record.read_text())
-    assert len(set(roots["roots"])) == 2
+    assert roots["a1_root"] != roots["a2_root"]
+    assert not used.exists(), "fault loader active in the control"
 
 
 def test_n5h_shared_root_fault_destroys_outer_marker(tmp_path: Path, sentinel: s.Sentinel) -> None:
+    """Negative control in a disposable outer subprocess: with allocate_root replaced by the
+    loader to return the outer basetemp, the specific marker-preservation assertion fails,
+    and the loader's record proves the injected root was used."""
+
     _need_pg()
     assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
-    run, _ = _scenario(tmp_path, sentinel, mutate=True)
+    run, _, used = _scenario(tmp_path, sentinel, mutate=True)
+    assert used.exists(), ("the injected allocate_root was never called", run.output[-4000:])
+    assert used.read_text().splitlines()[0], used.read_text()
     assert run.rc == 1, run.output[-4000:]
     assert "outer marker destroyed by a1" in run.output, run.output[-4000:]
+
+
+# ---- N5i / N5j: runner root ownership (RED r2, Codex 47c1903b F3) ------------------------
+# The scratch's serial test tampers with the runner's own root (``<basetemp>/..``) during a
+# real a1: the owner file is deleted (missing) or rewritten (mismatch). The runner must then
+# refuse to remove that root: exit 1, a line ``PT-ACCEPT: root kept: owner token <missing|
+# mismatch>: <root>``, the root and its contents left in place, nothing outside it touched.
+
+TAMPER = '''
+from pathlib import Path
+
+
+def test_tamper(tmp_path_factory):
+    root = Path(tmp_path_factory.getbasetemp()).parent
+    owner = root / ".pt-accept-owner"
+    if {mode!r} == "missing":
+        owner.unlink(missing_ok=True)
+    else:
+        owner.write_text("0" * 32 + " 1\\n")
+'''
+
+
+@pytest.mark.parametrize("mode", ["missing", "mismatch"])
+def test_n5i_owner_token_cleanup_refused(
+    tmp_path: Path, sentinel: s.Sentinel, mode: str
+) -> None:
+    _need_pg()
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    keep = tmp_path / "outside-marker"
+    keep.write_text("x")
+    scratch = s.build_scratch(tmp_path / "scratch", sb_source=TAMPER.format(mode=mode))
+    evidence = tmp_path / "E"
+    rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
+                           env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url))
+    root: Path | None = None
+    try:
+        assert rc == 1, (rc, out[-3000:])
+        root = Path(json.loads((evidence / "a1" / "summary.json").read_text())["tmp_root"])
+        lines = [ln for ln in out.splitlines() if ln.startswith("PT-ACCEPT: root kept: ")]
+        assert lines and f"owner token {mode}" in lines[0] and str(root) in lines[0], out[-3000:]
+        assert root.exists(), "root removed despite the owner-token failure"
+        owner = root / ".pt-accept-owner"
+        assert (not owner.exists()) if mode == "missing" else owner.read_text().startswith("0" * 32)
+        assert keep.exists()
+    finally:
+        if root is not None and root.exists():
+            s.stop_all_under(root)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_n5j_failed_run_keeps_its_root_and_names_it(tmp_path: Path, sentinel: s.Sentinel) -> None:
+    """A failed a1 check keeps the runner's root for diagnosis and prints its path."""
+
+    _need_pg()
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    scratch = s.build_scratch(tmp_path / "scratch", differ=True)
+    evidence = tmp_path / "E"
+    rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
+                           env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url))
+    root: Path | None = None
+    try:
+        assert rc == 1, (rc, out[-3000:])
+        root = Path(json.loads((evidence / "a1" / "summary.json").read_text())["tmp_root"])
+        assert root.exists() and (root / ".pt-accept-owner").exists(), root
+        assert str(root) in out, out[-3000:]
+    finally:
+        if root is not None and root.exists():
+            s.stop_all_under(root)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+# ---- N4i: the checks enforced by real runner invocations (RED r2, Codex 47c1903b F4) ----
+# Runner contract added for these rows: every failed check prints one line
+# ``PT-ACCEPT: check failed: <check>: <detail>`` with <check> in
+# {``coverage``, ``status``, ``url_skips``, ``identity``}, and the step exits 1. ``main``
+# looks ``coverage_problems`` and ``status_problems`` up as module globals at call time.
+# URL skips and a changed end identity are produced for real by the scratch's own test;
+# coverage and classification faults are produced by a test-only CHECK_LOADER that hands
+# the REAL check a mutated copy of the runner's own input and logs the call and result.
+
+CHECK_LOADER = """
+import json, os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pt_accept_real as real  # noqa: E402
+
+FAULT = os.environ.get("PT_CHECK_FAULT", "")
+_coverage, _status = real.coverage_problems, real.status_problems
+
+
+def _log(check, args, result):
+    with open(os.environ["PT_CHECK_CALLS"], "a") as handle:
+        handle.write(json.dumps({"check": check, "fault": FAULT, "args": args,
+                                 "result": list(result)}) + "\\n")
+
+
+def coverage_problems(serial, per_module):
+    per = dict(per_module)
+    names = sorted(per)
+    if FAULT == "coverage_missing":
+        per.pop(names[-1])
+    elif FAULT == "coverage_duplicate":
+        node = per[names[0]]["collected"][0]
+        rec = dict(per[names[-1]])
+        rec["collected"] = [*rec["collected"], node]
+        rec["phases"] = {**rec["phases"], node: per[names[0]]["phases"][node]}
+        per[names[-1]] = rec
+    result = _coverage(serial, per)
+    _log("coverage", {"modules": names, "serial_collected": serial["collected"]}, result)
+    return result
+
+
+def status_problems(serial_status, parallel_status):
+    par = dict(parallel_status)
+    if FAULT == "status":
+        other = "NOT_CLEAN" if serial_status != "NOT_CLEAN" else "PASS"
+        par = {n: other for n in par}
+    result = _status(serial_status, par)
+    _log("status", {"serial": serial_status,
+                    "parallel": {str(k): v for k, v in parallel_status.items()}}, result)
+    return result
+
+
+real.coverage_problems = coverage_problems
+real.status_problems = status_problems
+sys.exit(real.main(sys.argv[1:]))
+"""
+
+URL_SKIP_SB = '''
+import pytest
+
+
+def test_needs_url():
+    pytest.skip("HALOFLOW_TEST_DATABASE_URL is not configured")
+'''
+
+IDENTITY_SB = '''
+import os
+from pathlib import Path
+
+
+def test_changes_identity():
+    if not os.environ.get("PYTEST_XDIST_WORKER"):
+        makefile = Path(__file__).resolve().parents[2] / "Makefile"
+        makefile.write_text(makefile.read_text() + "# touched during the run\\n")
+'''
+
+
+def _check_lines(out: str) -> dict[str, str]:
+    lines = [ln[len("PT-ACCEPT: check failed: "):] for ln in out.splitlines()
+             if ln.startswith("PT-ACCEPT: check failed: ")]
+    return {ln.split(": ", 1)[0]: ln for ln in lines}
+
+
+def _drop_root(evidence: Path, sub: str) -> None:
+    summary = evidence / sub / "summary.json"
+    if summary.exists():
+        root = Path(json.loads(summary.read_text()).get("tmp_root", "/nonexistent"))
+        if root.exists():
+            s.stop_all_under(root)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def _calls(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("case", ["url_skips", "identity"])
+def test_n4i_a1_real_check_failures(
+    tmp_path: Path, sentinel: s.Sentinel, case: str
+) -> None:
+    """A real database-URL skip, and a real end-identity change (the serial run edits the
+    tracked Makefile, so the clean-tree flag differs at the end), each fail a1 with exit 1
+    and the named check line; no reference is written."""
+
+    _need_pg()
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    sb = URL_SKIP_SB if case == "url_skips" else IDENTITY_SB
+    scratch = s.build_scratch(tmp_path / "scratch", sb_source=sb)
+    evidence = tmp_path / "E"
+    try:
+        rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
+                               env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url))
+        assert rc == 1, (rc, out[-3000:])
+        assert case in _check_lines(out), out[-3000:]
+        assert not (evidence / "a1" / "reference.json").exists()
+    finally:
+        _drop_root(evidence, "a1")
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "status", "coverage_missing", "coverage_duplicate"]
+)
+def test_n4i_checks_wired_into_the_runner(
+    tmp_path: Path, sentinel: s.Sentinel, fault: str
+) -> None:
+    """``none`` is the passing control (a1 and a2 exit 0; the real checks were called with
+    the runner's own data and returned no problem). ``status`` hands the real status check a
+    parallel classification that differs from the serial one: a1 exits 1 naming ``status``.
+    ``coverage_*`` hand the real coverage check a module set with one module missing, or a
+    node in two modules: a2 exits 1 naming ``coverage``."""
+
+    _need_pg()
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    scratch = s.build_scratch(tmp_path / "scratch", runner_loader=CHECK_LOADER)
+    evidence = tmp_path / "E"
+    calls = tmp_path / "calls.jsonl"
+    a1_fault = fault if fault == "status" else ""
+    try:
+        rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2", env=_env(
+            HALOFLOW_TEST_DATABASE_URL=sentinel.url, PT_CHECK_CALLS=str(calls),
+            PT_CHECK_FAULT=a1_fault))
+        status_calls = [c for c in _calls(calls) if c["check"] == "status"]
+        assert status_calls, ("status_problems never called by a1", out[-3000:])
+        serial_status = json.loads(
+            (evidence / "a1" / "serial" / "classification.json").read_text())["status"]
+        assert status_calls[-1]["args"]["serial"] == serial_status
+        assert set(status_calls[-1]["args"]["parallel"]) == {"2"}
+        if fault == "status":
+            assert rc == 1, (rc, out[-3000:])
+            assert status_calls[-1]["result"], status_calls
+            assert "status" in _check_lines(out), out[-3000:]
+            assert not (evidence / "a1" / "reference.json").exists()
+            return
+        assert rc == 0, out[-4000:]
+        assert status_calls[-1]["result"] == []
+        digest = (evidence / "a1" / "reference.sha256").read_text().split()[0]
+        rc2, out2 = s.run_accept(
+            scratch, "a2", evidence, "--reference", str(evidence / "a1" / "reference.json"),
+            "--reference-sha256", digest,
+            env=_env(PT_CHECK_CALLS=str(calls), PT_CHECK_FAULT=fault if fault != "none" else ""),
+        )
+        cov = [c for c in _calls(calls) if c["check"] == "coverage"]
+        assert len(cov) == 1, ("coverage_problems not called exactly once by a2", out2[-3000:])
+        assert cov[0]["args"]["modules"] == ["tests/sa/test_sa.py", "tests/sb/test_sb.py"]
+        if fault == "none":
+            assert rc2 == 0, out2[-4000:]
+            assert cov[0]["result"] == []
+            return
+        assert rc2 == 1, (rc2, out2[-3000:])
+        assert cov[0]["result"], cov
+        assert "coverage" in _check_lines(out2), out2[-3000:]
+    finally:
+        _drop_root(evidence, "a1")
+        _drop_root(evidence, "a2")

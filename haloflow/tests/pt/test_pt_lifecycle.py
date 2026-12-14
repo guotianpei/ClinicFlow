@@ -53,8 +53,14 @@ def _need() -> None:
 def pt_root() -> Iterator[Path]:
     root = s.short_root("ptr-")
     yield root
+    # RED r2 (F5): first stop and join any child still running (a row that failed at a
+    # barrier wait keeps its spawned run registered), so no live controller can start a
+    # cluster after the scan; then stop and recheck every postmaster under the root.
+    reaped = s.reap_owned()
     leftover = s.stop_all_under(root)
-    assert leftover == [], f"postmasters left running under {root}: {leftover}"
+    assert reaped == [] and leftover == [], (
+        f"children still running: {reaped}; postmasters left running under {root}: {leftover}"
+    )
 
 
 def _invocations(root: Path) -> list[Path]:

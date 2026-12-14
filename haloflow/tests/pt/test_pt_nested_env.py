@@ -97,3 +97,79 @@ def test_n2_one_path_list() -> None:
     assert "pt-equivalence:" in workflow and "scripts/pt_accept.py a1" in workflow
     assert json.dumps(list(s.PT_PATHS))  # the frozen list itself is eight paths
     assert len(s.PT_PATHS) == 8
+
+
+# ---- N6: support ownership of nested children (RED r2, Codex 47c1903b F5) ---------------
+# Support self-checks (expected to pass at RED and GREEN). A real nested pytest with two
+# xdist workers records its pids and sleeps; no PT plugin and no PostgreSQL are involved.
+
+# RED r2 probe finding: xdist workers exit by themselves once the controller's channel
+# closes, so "workers gone" alone did not tell a process-group stop from a leader-only kill.
+# Each sleeper also starts a grandchild in the same process group that outlives its parent;
+# only stopping the whole group removes it.
+SLEEPER = '''
+import os, subprocess, time
+
+def test_sleep_{n}():
+    grandchild = subprocess.Popen(["sleep", "300"])
+    open(os.path.join(os.environ["PT_PIDS"], "g" + str(grandchild.pid)), "w").write("x")
+    open(os.path.join(os.environ["PT_PIDS"], str(os.getpid())), "w").write("x")
+    time.sleep(300)
+'''
+
+
+def _alive(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _sleepers(tmp_path: Path) -> tuple[s.Nested, Path]:
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    run = s.run_nested(
+        tmp_path / "w", {"test_s1.py": SLEEPER.format(n=1), "test_s2.py": SLEEPER.format(n=2)},
+        n="2", with_pt=False, spawn=True, env={"PT_PIDS": str(pids)},
+    )
+    s.wait_for(lambda: len(list(pids.iterdir())) == 4, "both sleeper workers running", 120)
+    return run, pids
+
+
+def _members(pids: Path) -> tuple[list[int], list[int]]:
+    names = [p.name for p in pids.iterdir()]
+    return ([int(n) for n in names if not n.startswith("g")],
+            [int(n[1:]) for n in names if n.startswith("g")])
+
+
+def test_n6a_timeout_stops_and_joins_child_and_workers_then_removes_state(tmp_path: Path) -> None:
+    run, pids = _sleepers(tmp_path)
+    controller = run.extra["popen"]
+    workers, grandchildren = _members(pids)
+    assert all(_alive(w) for w in workers + grandchildren)
+    with pytest.raises(AssertionError, match="timed out after 2s") as info:
+        s.finish_spawned(run, timeout=2)
+    assert controller.poll() is not None, "controller still alive after a timeout"
+    s.wait_for(lambda: not any(_alive(w) for w in workers), "xdist workers gone", 30)
+    s.wait_for(lambda: not any(_alive(g) for g in grandchildren), "process group stopped", 10)
+    assert not run.basetemp.exists(), "basetemp kept after the child was joined"
+    assert (run.nodes.parent / "stdout.txt").exists(), "child output not retained"
+    assert str(run.nodes.parent) in str(info.value)
+    assert run not in s._OWNED
+
+
+def test_n6b_finalizer_reaps_a_child_left_at_a_failed_wait(tmp_path: Path) -> None:
+    run, pids = _sleepers(tmp_path)
+    workers, grandchildren = _members(pids)
+    assert run in s._OWNED  # registered at creation, before any wait
+    reaped = s.reap_owned()
+    assert len(reaped) == 1 and ("terminated" in reaped[0] or "killed" in reaped[0]), reaped
+    assert run.extra["popen"].poll() is not None
+    s.wait_for(lambda: not any(_alive(w) for w in workers), "xdist workers gone", 30)
+    s.wait_for(lambda: not any(_alive(g) for g in grandchildren), "process group stopped", 10)
+    assert not run.basetemp.exists()
+    assert s._OWNED == []
