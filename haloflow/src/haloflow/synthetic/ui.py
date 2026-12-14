@@ -54,7 +54,9 @@ UI_FORM_ROUTE: Final = re.compile(
     r"|/synthetic/simulator/ui/(?:load|tick|reply|ehr|clearinghouse)"
     # FX3b: the four fax screen form routes (served on a fax-profile app only)
     r"|/synthetic/ui/fax/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-    r"/(?:open|move|file|sort)")
+    r"/(?:open|move|file|sort)"
+    # VB1 CP7b: the voice simulator form route (served on a voice-profile app only)
+    r"|/synthetic/simulator/ui/voice")
 # E4: contact / close are served for eligibility items, and the clearinghouse simulator form,
 # only on an eligibility-profile app (elsewhere those paths are not routed: 404).
 UI_FORM_MEDIA: Final = "application/x-www-form-urlencoded"
@@ -652,7 +654,9 @@ def install_ui(app: FastAPI, lifecycle: Any) -> None:
             (UI_PREFIX + "/{item_id}/resolve", resolve, "POST"), (CSS_PATH, css, "GET")):
         app.add_api_route(path, handler, methods=[method], response_class=Response,
                           include_in_schema=False)
-    if getattr(lifecycle, "profile", "default") in ("eligibility", "fax"):  # E4 (D-E4-5)
+    from haloflow.synthetic.profiles import has_eligibility
+
+    if has_eligibility(getattr(lifecycle, "profile", "default")):  # E4 (D-E4-5); VB1 CP7b
         from haloflow.synthetic import el_ui
 
         async def contact(request: Request) -> Response:

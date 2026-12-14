@@ -64,6 +64,9 @@ NONDETERMINISTIC: Final = frozenset({
     ("{tenant}.m05_el_settings", "updated_at"),        # E4: eligibility profile only
     ("{tenant}.m05_fx_queues", "queue_id"),           # FX3a: fax profile only (t136's
     ("{tenant}.m05_fx_queues", "created_at"),         # seven default queues)
+    # VB1 CP7b (voice profile only): t216 loads the simulated EMR declaration with
+    # clock_timestamp() (measured: the only column differing between two voice installs).
+    ("{tenant}.m05_av_emr_declarations", "loaded_at"),
     ("{tenant}.m05_activation_records", "created_at"),
     ("{tenant}.m05_activation_records", "record_id"),
     ("{tenant}.m01_staff", "status_changed_at"),
