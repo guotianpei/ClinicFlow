@@ -177,6 +177,12 @@ class RetainedConn(Generic[T]):
         if self.on_poison is not None:
             self.on_poison()
 
+    def invalidate(self) -> None:
+        """A use that completed with a negative server observation (kv: the fence found the
+        lock not held): the same sticky, idempotent poison as an error or a missed deadline.
+        Nothing is closed here; a kv keeps its session until the lease step (3.4)."""
+        self._poison()
+
     async def _dispose_after_use(self) -> None:
         async with self._lock:                    # waits for the active use to end
             await self._close()

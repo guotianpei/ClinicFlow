@@ -301,7 +301,11 @@ def _key(slot: Slot) -> tuple[datetime, str, str]:
 
 class TaintedAdapter:
     """The per-lifespan adapter (4.2/4.3): the simulator with a fresh taint read before every
-    read and inside the book's slot guard, and the per-book kv fence (2.1)."""
+    read and, for a book, a fresh taint read and the per-book kv fence (2.1) after the committed
+    B1 and before the simulator's book, which then guards occupancy and insertion. This
+    placement relies on the simulator having no suspension from the returned positive fence
+    through insertion (BOOK_PAUSE, delay_gate and contention unset); a yielding simulator or
+    another writer taking the slot guard requires revisiting it (F3, Codex d989d6f4)."""
 
     def __init__(self, voice: VbRuntime, sim: Any) -> None:
         self._voice = voice
@@ -733,7 +737,10 @@ class VbRuntime:
 
     async def fence(self) -> bool:
         """2.1: the per-book fence (also the watcher's kv check). False, error or deadline ->
-        False and request_stop(RUNTIME_LEASE_LOST); a poisoned kv answers False at once."""
+        False and request_stop(RUNTIME_LEASE_LOST); every one of them poisons kv (sticky, so a
+        later check answers False at once without touching the session). An error or deadline
+        poisons in `RetainedConn.use`; a completed check that observed the lock not held poisons
+        here. kv is not closed early: the lease step closes it."""
         rc = self.kv
         ok = False
         if rc is not None:
@@ -743,6 +750,8 @@ class VbRuntime:
                 raise
             except Exception:  # noqa: BLE001 - fail closed
                 ok = False
+            if not ok:
+                rc.invalidate()
         if not ok:
             self._request_stop(LEASE_LOST)
         return ok
@@ -821,7 +830,10 @@ class VbRuntime:
             await rc.close_owned()
 
     async def close_kv(self) -> None:
-        """The lease step only (after quiesce): the session end releases K_V."""
+        """The lease step only (after quiesce): the session end releases K_V. A direct close,
+        not a supervised operation: kv is an unpooled `AsyncConnection.connect` connection, whose
+        close finishes libpq locally without an await (F6, Codex d989d6f4). Revisit this if
+        kv ever comes from a pool or a driver whose close can yield or wait on remote I/O."""
         rc = self.kv
         if rc is not None and not rc.closed:
             await rc.lease_close()
