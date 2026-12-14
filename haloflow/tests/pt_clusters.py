@@ -369,7 +369,8 @@ class Invocation:
             module = sys.modules[__name__]
             module._initdb(data_dir)
             entry: dict[str, Any] = {
-                "worker": index, "data_dir": str(data_dir), "socket_dir": str(self.socket_dir(index)),
+                "worker": index, "data_dir": str(data_dir),
+                "socket_dir": str(self.socket_dir(index)),
             }
             for attempt in range(1, START_ATTEMPTS + 1):
                 entry["port"] = module._choose_port()
@@ -530,7 +531,9 @@ def bind_worker(config: pytest.Config) -> dict[str, Any]:
         sysid = _query_one(url, "SELECT system_identifier FROM pg_control_system()")
         live_token = _query_one(admin, "SELECT token FROM public.pt_owner")
     except Exception as exc:  # noqa: BLE001 - any failure to verify is a refusal
-        raise PTError(f"worker {worker_id}: bind target {_redact(url)} not verifiable: {exc}")
+        raise PTError(
+            f"worker {worker_id}: bind target {_redact(url)} not verifiable: {exc}"
+        ) from exc
     if str(sysid) != str(entry["system_identifier"]):
         raise PTError(
             f"worker {worker_id}: bind target {_redact(url)} has system_identifier {sysid}, "
