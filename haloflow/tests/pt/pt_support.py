@@ -1,0 +1,482 @@
+"""Shared support for the PT (parallel tests) rows. Frozen with the tests at RED.
+
+Contract pinned by these tests (PT CP0 v1r4, Codex ALIGN 652328a3):
+
+Opt-in and binding (``tests/pt_clusters.py``, registered from ``tests/conftest.py``):
+  * ``HALOFLOW_TEST_WORKERS=N`` together with ``-n N`` opts in. Any other combination
+    (``-n`` without the variable, a different ``-n`` value, ``-n auto``, the variable without
+    ``-n``, the variable set to the empty string) is a configure-time usage error: pytest
+    exit 4 and a line starting ``PT:`` before any cluster is created or any connection made.
+  * The controller records an inherited ``HALOFLOW_TEST_DATABASE_URL`` (password redacted)
+    as ``serial_url_ignored`` and deletes ``HALOFLOW_TEST_DATABASE_URL`` and
+    ``HALOFLOW_MIGRATION_DATABASE_URL`` from ``os.environ`` before workers are spawned.
+  * Invocation directory ``<root>/haloflow-pt-XXXXXXXX`` (``root`` = ``HALOFLOW_TEST_PT_ROOT``,
+    else ``$RUNNER_TEMP``, else ``/tmp``) holding ``invocation.json`` (``token``,
+    ``controller_pid``, ``created_at``, ``data_dirs``, ``serial_url_ignored``),
+    ``controller.lock`` (exclusive flock held for the controller's lifetime),
+    ``manifest.json`` (published with ``os.replace`` only after every cluster is ready; one
+    entry per worker: ``worker``, ``port``, ``socket_dir``, ``data_dir``,
+    ``system_identifier``, ``pg_version``) and ``w<i>/`` per cluster.
+  * One invocation token shared by all clusters of an invocation, stored in
+    ``postgres.public.pt_owner(token)`` of each cluster; tokens differ across invocations.
+  * Ports: random in 20000-29999, bind-checked on 127.0.0.1, then ``pg_ctl start``; at most
+    3 attempts, then the run fails (never skips).
+  * When ``HALOFLOW_TEST_PT_EVIDENCE`` names a file, the controller writes there at
+    unconfigure a JSON copy of ``invocation.json`` plus ``manifest`` and ``teardown``
+    (``{"stopped": [...], "removed": bool}``), ``bind_log`` (one entry per worker bind:
+    ``worker``, ``system_identifier``, ``urls_absent_on_arrival``) and ``start_attempts``
+    (cluster index as string -> number of ``pg_ctl start`` attempts).
+  * ``scripts/pt_clean.py --root R [--older-than D] [--stop-orphans]`` prints a JSON list of
+    ``{"path", "class", "action"}``; an orphan stopped and then removed in one run appears
+    twice (``stopped`` then ``removed``). Liveness is the ``controller.lock`` flock only.
+  * Each worker, in ``pytest_configure``, requires both URL variables absent on arrival,
+    binds both from its manifest entry, verifies ``system_identifier`` and the token, and
+    marks the entry consumed (``w<i>/consumed``); a second bind is refused.
+  * Test-only fault seams (used only by ``tests/pt/pt_inject.py`` via ``PT_INJECT``):
+    module-level functions ``_initdb(data_dir)``, ``_start_cluster(entry)``,
+    ``_choose_port()``, ``_publish_manifest(path, manifest)``, ``_bind_target(entry)``.
+
+Node record under xdist (``ci/ci_pytest_nodes.py``): exactly the six keys; ``collected``
+from ``pytest_xdist_node_collection_finished``; completeness problems appended to
+``collection_errors`` as ``xdist: ...`` entries; metadata to ``CI_PYTEST_XDIST_FILE``
+(``haloflow.pytest-xdist/v1``: ``workers``, ``crash_items``, ``starts``, ``problems``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+HALOFLOW = Path(__file__).resolve().parents[2]
+TESTS = HALOFLOW / "tests"
+SCRIPTS = HALOFLOW / "scripts"
+PLUGIN_DIR = HALOFLOW / "ci"
+PT_DIR = Path(__file__).resolve().parent
+FIXTURES = PT_DIR / "fixtures"
+
+PT_PATHS = (
+    "tests/m01",
+    "tests/m02",
+    "tests/m05",
+    "tests/platform",
+    "tests/synthetic",
+    "tests/rf",
+    "tests/cs",
+    "tests/pt",
+)
+
+# D6: always removed from a nested child's environment.
+REMOVED_ENV_PREFIXES = ("PYTEST_XDIST_", "CI_PYTEST_")
+REMOVED_ENV = (
+    "PYTEST_ADDOPTS",
+    "PYTEST_CURRENT_TEST",
+    "HALOFLOW_TEST_WORKERS",
+    "HALOFLOW_TEST_PT_MANIFEST",
+    "HALOFLOW_TEST_PT_TOKEN",
+    "HALOFLOW_TEST_DATABASE_URL",
+    "HALOFLOW_MIGRATION_DATABASE_URL",
+    "HALOFLOW_TEST_SERIAL_URL_IGNORED",
+    "HALOFLOW_TEST_PT_EVIDENCE",
+    "HALOFLOW_TEST_PT_ROOT",
+    "PT_INJECT",
+)
+CARRIED_ENV = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "HALOFLOW_SYNTHETIC_PG_BIN",
+    "HALOFLOW_TEST_DISPOSABLE_CLUSTER",
+)
+
+
+def child_env(**explicit: str) -> dict[str, str]:
+    """D6 nested-run environment: carried keys only, every outer PT/xdist/CI variable
+    removed, then exactly the row's explicit settings."""
+
+    env = {k: os.environ[k] for k in CARRIED_ENV if k in os.environ}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    for key in list(env):
+        if key in REMOVED_ENV or key.startswith(REMOVED_ENV_PREFIXES):
+            del env[key]
+    env.update(explicit)
+    return env
+
+
+def short_root(prefix: str) -> Path:
+    """A new short temporary root (macOS socket limit), never a fixed path (D6)."""
+
+    base = os.environ.get("PT_TMP_BASE", "/tmp")
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+
+
+def pg_bin() -> Path:
+    raw = os.environ.get("HALOFLOW_SYNTHETIC_PG_BIN", "")
+    assert raw, "HALOFLOW_SYNTHETIC_PG_BIN is required for PT pg rows (never skipped)"
+    path = Path(raw)
+    for tool in ("initdb", "pg_ctl", "postgres"):
+        assert (path / tool).exists(), f"{tool} missing under {path}"
+    return path
+
+
+def xdist_available() -> bool:
+    try:
+        import xdist  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@dataclass
+class Nested:
+    rc: int
+    stdout: str
+    stderr: str
+    workdir: Path
+    nodes: Path
+    session: Path
+    junit: Path
+    xdist: Path
+    evidence: Path
+    basetemp: Path
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def output(self) -> str:
+        return self.stdout + self.stderr
+
+    def record(self) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads(self.nodes.read_text())
+        return loaded
+
+    def metadata(self) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads(self.xdist.read_text())
+        return loaded
+
+    def pt_evidence(self) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads(self.evidence.read_text())
+        return loaded
+
+
+def write_files(workdir: Path, files: dict[str, str]) -> None:
+    for name, body in files.items():
+        path = workdir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+
+
+# A synthetic conftest that loads the real PT plugin the way tests/conftest.py does
+# (one tryfirst registration), so nested runs exercise the committed lifecycle code.
+PT_CONFTEST = '''
+import sys
+sys.path.insert(0, {tests!r})
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    import pt_clusters
+    if not config.pluginmanager.has_plugin("pt-clusters"):
+        config.pluginmanager.register(pt_clusters, "pt-clusters")
+'''
+
+
+def pt_conftest() -> str:
+    return PT_CONFTEST.format(tests=str(TESTS))
+
+
+def run_nested(
+    workdir: Path,
+    files: dict[str, str],
+    *,
+    workers: int | None = None,
+    n: str | None = None,
+    dist: str = "loadfile",
+    restart_zero: bool = True,
+    env: dict[str, str] | None = None,
+    plugins: tuple[str, ...] = ("ci_pytest_session", "ci_pytest_nodes"),
+    extra_args: list[str] | None = None,
+    targets: list[str] | None = None,
+    tag: str = "run",
+    with_pt: bool = True,
+    ini: str | None = None,
+    timeout: float = 600,
+    spawn: bool = False,
+) -> Nested:
+    """Run a real nested pytest on synthetic files with the D6 child environment.
+
+    ``workers`` sets ``HALOFLOW_TEST_WORKERS``; ``n`` adds ``-n <n>`` (with ``--dist`` and,
+    by default, ``--max-worker-restart=0``). Artifacts go under ``workdir``; the basetemp
+    is a new short root, removed afterwards."""
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    body = dict(files)
+    if with_pt and "conftest.py" not in body:
+        body["conftest.py"] = pt_conftest()
+    write_files(workdir, body)
+    if ini is not None:
+        (workdir / "pytest.ini").write_text("[pytest]\n" + ini + "\n")
+    out = workdir / tag
+    out.mkdir(parents=True, exist_ok=True)
+    nodes, session = out / "nodes.json", out / "session.json"
+    junit, xd, evidence = out / "junit.xml", out / "xdist.json", out / "pt-evidence.json"
+    basetemp = short_root("ptn-")
+    explicit = {
+        "PYTHONPATH": os.pathsep.join(
+            [str(PLUGIN_DIR), str(TESTS), str(PT_DIR), str(workdir), str(HALOFLOW / "src")]
+        ),
+        "CI_PYTEST_SESSION_FILE": str(session),
+        "CI_PYTEST_NODES_FILE": str(nodes),
+        "CI_PYTEST_XDIST_FILE": str(xd),
+        "HALOFLOW_TEST_PT_EVIDENCE": str(evidence),
+    }
+    if workers is not None:
+        explicit["HALOFLOW_TEST_WORKERS"] = str(workers)
+    explicit.update(env or {})
+    args = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
+    if n is not None or workers is not None:
+        args += ["-p", "xdist"]
+    for plugin in plugins:
+        args += ["-p", plugin]
+    args += ["-o", "junit_family=xunit1", f"--junitxml={junit}", f"--basetemp={basetemp}"]
+    if n is not None:
+        args += ["-n", n, "--dist", dist]
+        if restart_zero:
+            args += ["--max-worker-restart=0"]
+    args += extra_args or []
+    args += (
+        targets
+        if targets is not None
+        else sorted(k for k in files if Path(k).name.startswith("test_"))
+    )
+    nested = Nested(-1, "", "", workdir, nodes, session, junit, xd, evidence, basetemp)
+    nested.extra["args"] = args
+    nested.extra["env"] = child_env(**explicit)
+    if spawn:
+        nested.extra["popen"] = subprocess.Popen(
+            args, cwd=workdir, env=nested.extra["env"],
+            stdout=(out / "stdout.txt").open("w"), stderr=(out / "stderr.txt").open("w"),
+            text=True,
+        )
+        return nested
+    try:
+        proc = subprocess.run(
+            args,
+            cwd=workdir,
+            env=nested.extra["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
+    (out / "stdout.txt").write_text(proc.stdout)
+    (out / "stderr.txt").write_text(proc.stderr)
+    nested.rc, nested.stdout, nested.stderr = proc.returncode, proc.stdout, proc.stderr
+    return nested
+
+
+def finish_spawned(nested: Nested, timeout: float = 600) -> Nested:
+    """Wait for a ``spawn=True`` run and fill in its exit code and output."""
+
+    proc: subprocess.Popen[str] = nested.extra["popen"]
+    try:
+        nested.rc = proc.wait(timeout=timeout)
+    finally:
+        shutil.rmtree(nested.basetemp, ignore_errors=True)
+    out = nested.nodes.parent
+    nested.stdout = (out / "stdout.txt").read_text()
+    nested.stderr = (out / "stderr.txt").read_text()
+    return nested
+
+
+def compare_cli(a: Path, b: Path) -> tuple[int, str]:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "ci_compare_nodes.py"), str(a), str(b)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def reporter_cli(run: Nested, manifest: Path, outcome: str) -> tuple[int, dict[str, Any]]:
+    out = run.workdir / "classification.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPTS / "ci_test_report.py"),
+            "--junit", str(run.junit),
+            "--session", str(run.session),
+            "--manifest", str(manifest),
+            "--out", str(out),
+            "--pytest-outcome", outcome,
+            "--source-sha", "0" * 40,
+            "--nodes", str(run.nodes),
+            "--require-nodes",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
+    return proc.returncode, report
+
+
+def empty_manifest(workdir: Path) -> Path:
+    path = workdir / "expected-red.json"
+    path.write_text(json.dumps({"source_ref": "0" * 40, "scope": "synthetic", "entries": []}))
+    return path
+
+
+def xdist_entries(record: dict[str, Any]) -> list[str]:
+    return [e for e in record["collection_errors"] if str(e).startswith("xdist:")]
+
+
+class Sentinel:
+    """A new disposable PG17 cluster standing in for the CI service, with
+    ``log_connections=on`` so every connection attempt is a log line (B1, B4, N5)."""
+
+    def __init__(self) -> None:
+        import random
+        import socket as _socket
+
+        self.root = short_root("pts-")
+        self.data = self.root / "d"
+        self.sock = self.root / "s"
+        self.log = self.root / "log"
+        self.sock.mkdir()
+        tools = pg_bin()
+        subprocess.run(
+            [str(tools / "initdb"), "-D", str(self.data), "-A", "trust", "-U", "postgres"],
+            capture_output=True, check=True,
+        )
+        for _ in range(10):
+            port = random.randint(30000, 31999)
+            with _socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            opts = (
+                f"-c listen_addresses=127.0.0.1 -c port={port} "
+                f"-c unix_socket_directories={self.sock} -c log_connections=on"
+            )
+            started = subprocess.run(
+                [str(tools / "pg_ctl"), "-D", str(self.data), "-l", str(self.log), "-w",
+                 "-o", opts, "start"],
+                capture_output=True, check=False,
+            )
+            if started.returncode == 0:
+                self.port = port
+                break
+        else:
+            raise AssertionError("sentinel cluster did not start")
+        self.dbname = "haloflow_test_sentinel"
+        self.admin(f"CREATE DATABASE {self.dbname}")
+        self.mark()
+
+    @property
+    def url(self) -> str:
+        return f"postgresql://postgres@127.0.0.1:{self.port}/{self.dbname}"
+
+    def admin(self, statement: str, dbname: str = "postgres") -> list[tuple[Any, ...]]:
+        import psycopg
+
+        with psycopg.connect(host=str(self.sock), port=self.port, user="postgres",
+                             dbname=dbname, autocommit=True) as conn:
+            cur = conn.execute(statement)
+            return list(cur.fetchall()) if cur.description else []
+
+    def mark(self) -> None:
+        """Remember the log length; ``connections_since_mark`` counts only later lines."""
+        self._offset = self.log.stat().st_size if self.log.exists() else 0
+
+    def connections_since_mark(self) -> list[str]:
+        with self.log.open("rb") as handle:
+            handle.seek(self._offset)
+            tail = handle.read().decode(errors="replace")
+        return [line for line in tail.splitlines() if "connection received" in line]
+
+    def has_table(self, name: str) -> bool:
+        """Admin query over the socket (it logs its own connection: count first)."""
+        rows = self.admin(f"SELECT to_regclass('public.{name}') IS NOT NULL", self.dbname)
+        return bool(rows[0][0])
+
+    def stop(self) -> None:
+        subprocess.run(
+            [str(pg_bin() / "pg_ctl"), "-D", str(self.data), "-m", "immediate", "-w", "stop"],
+            capture_output=True, check=False,
+        )
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def wait_for(predicate: Any, what: str, timeout: float = 120) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def pt_clean(root: Path, *flags: str) -> tuple[int, list[dict[str, Any]]]:
+    """Run ``scripts/pt_clean.py --root <root> <flags>``; stdout is a JSON list of
+    ``{"path", "class", "action"}`` (class: live | orphan-running | stale-stopped | unknown;
+    action: untouched | refused | stopped | removed | kept)."""
+
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "pt_clean.py"), "--root", str(root), *flags],
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        parsed: list[dict[str, Any]] = json.loads(proc.stdout) if proc.stdout.strip() else []
+    except ValueError as error:
+        raise AssertionError(f"pt_clean output is not JSON: {proc.stdout!r} {proc.stderr!r}") from error
+    return proc.returncode, parsed
+
+
+def lock_is_held(lock: Path) -> bool:
+    import fcntl
+
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+
+
+def postmaster_running(data_dir: Path) -> bool:
+    proc = subprocess.run(
+        [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "status"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def stop_all_under(root: Path) -> list[Path]:
+    """L-row finalizer: stop every still-running postmaster under ``root``."""
+
+    stopped: list[Path] = []
+    for pid_file in root.rglob("postmaster.pid"):
+        data_dir = pid_file.parent
+        subprocess.run(
+            [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "-m", "immediate", "-w", "stop"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        stopped.append(data_dir)
+    return stopped
