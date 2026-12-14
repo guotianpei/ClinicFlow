@@ -32,6 +32,7 @@ EXEC_JOBS = FULL_JOBS + [ADVISORY_JOB]
 T, HD, BS, W = "d" * 40, "c" * 40, "b" * 40, "a" * 40
 RUN_ID, ATTEMPT = "31337", "3"
 OK_RESULTS = {j: "success" for j in ["resolve", *FULL_JOBS]}
+PT_JOB, PT_INPUT = "pt-equivalence", "pt_equivalence"  # PT GREEN, advisory (Codex 19765cc5)
 
 
 def steps(job: str) -> list[dict[str, Any]]:
@@ -230,9 +231,12 @@ def test_cs_wf01_triggers() -> None:
 
 def test_cs_wf02_dispatch_inputs() -> None:
     inputs = workflow()["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"pr", "head"}
+    # PT GREEN (Codex 19765cc5 R1): the one addition is the optional PT equivalence switch.
+    assert set(inputs) == {"pr", "head", PT_INPUT}
     for k in ("pr", "head"):
         assert inputs[k]["required"] == "true" and inputs[k]["type"] == "string"
+    pt = inputs[PT_INPUT]
+    assert (pt["required"], pt["type"], pt["default"]) == ("false", "boolean", "false")
 
 
 def test_cs_wf03_resolve_job_and_needs() -> None:
@@ -242,7 +246,38 @@ def test_cs_wf03_resolve_job_and_needs() -> None:
     assert "ci/ci_resolve.py" in text and "pytest" not in text
     for j in EXEC_JOBS:
         assert "resolve" in needs(j), j
-    assert set(jobs()) == set(EXEC_JOBS) | {"resolve", "verify-m01-all"}
+    assert set(jobs()) == set(EXEC_JOBS) | {"resolve", "verify-m01-all", PT_JOB}
+    # PT GREEN (Codex 19765cc5 R1): the advisory PT job needs resolve only, is outside the
+    # aggregate, and records no CS identity.
+    assert needs(PT_JOB) == ["resolve"]
+    assert PT_JOB not in needs("verify-m01-all")
+    pt_text = json.dumps(jobs()[PT_JOB])
+    for marker in ("cs-identity", "cs-full-identity", "ci_identity.py"):
+        assert marker not in pt_text, marker
+
+
+PT_GUARD_EVENTS = ["workflow_dispatch", "pull_request", "push"]
+PT_GUARD_INPUTS: list[bool | None] = [True, False, None]  # None: the input is absent
+PT_GUARD_MODES = ["FULL", "SCOPED", "NONE", "STALE", ""]
+
+
+def pt_guard(event: str, pt_input: bool | None, mode: str) -> bool:
+    c = ctx(mode=mode, event=event)
+    inputs: dict[str, Any] = dict(c["inputs"])
+    if pt_input is not None:
+        # also set on pull_request/push, so the event predicate is exercised on its own
+        inputs[PT_INPUT] = pt_input
+    c["inputs"] = inputs
+    return gh_expr.truthy(gh_expr.evaluate(jobs()[PT_JOB]["if"], c))
+
+
+@pytest.mark.parametrize("mode", PT_GUARD_MODES)
+@pytest.mark.parametrize("pt_input", PT_GUARD_INPUTS)
+@pytest.mark.parametrize("event", PT_GUARD_EVENTS)
+def test_cs_wf03d_pt_equivalence_guard(event: str, pt_input: bool | None, mode: str) -> None:
+    """45 contexts: the PT job runs only for a dispatch with the input true on a FULL resolve."""
+    want = event == "workflow_dispatch" and pt_input is True and mode == "FULL"
+    assert pt_guard(event, pt_input, mode) is want
 
 
 def test_cs_wf03b_resolve_outputs_map_to_the_resolver_step() -> None:
@@ -483,13 +518,36 @@ def _markers(text: str) -> dict[str, str]:
     return out
 
 
+def _add(line: str, *edits: tuple[str, str]) -> str:
+    for anchor, replacement in edits:
+        assert line.count(anchor) == 1, (anchor, line)
+        line = line.replace(anchor, replacement)
+    return line
+
+
+PT_SCRIPTS = " scripts/pt_clean.py scripts/pt_accept.py"
+
+
 def test_cs_wf09_gate_commands_only_gain_tests_cs() -> None:
+    """CS added tests/cs; PT GREEN (Codex 19765cc5 R1) adds exactly tests/pt, tests/pt_clusters.py
+    and the two PT scripts. Every baseline token stays, in order."""
     old = _markers(BASELINE.read_text(encoding="utf-8"))
     new = _markers(WORKFLOW.read_text(encoding="utf-8"))
     assert set(new) == set(old) == {"lint", "type", "test"}
-    assert new["lint"] == old["lint"].replace(" tests/rf ", " tests/rf tests/cs ")
-    assert new["type"] == old["type"].replace(" tests/rf", " tests/rf tests/cs")
-    assert new["test"] == old["test"].replace(" tests/rf ", " tests/rf tests/cs ")
+    assert new["lint"] == _add(
+        old["lint"],
+        (" tests/rf ", " tests/rf tests/cs tests/pt tests/pt_clusters.py "),
+        (" scripts/ci_compare_nodes.py ", f" scripts/ci_compare_nodes.py{PT_SCRIPTS} "),
+    )
+    assert new["type"] == _add(
+        old["type"],
+        (
+            " scripts/ci_compare_nodes.py tests/rf",
+            f" scripts/ci_compare_nodes.py{PT_SCRIPTS}"
+            " tests/pt_clusters.py tests/rf tests/cs tests/pt",
+        ),
+    )
+    assert new["test"] == _add(old["test"], (" tests/rf ", " tests/rf tests/cs tests/pt "))
     for k in ("lint", "type", "test"):
         assert new[k] != old[k]
 
