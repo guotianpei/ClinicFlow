@@ -12,6 +12,7 @@ import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pt_support as s
 import pytest
@@ -123,7 +124,9 @@ def pt_root() -> Iterator[Path]:
     assert leftover == [], f"postmasters left running under {root}: {leftover}"
 
 
-def _role_lock_run(tmp_path: Path, pt_root: Path, inject: dict[str, object] | None) -> list[dict]:
+def _role_lock_run(
+    tmp_path: Path, pt_root: Path, inject: dict[str, object] | None
+) -> list[dict[str, Any]]:
     idir = tmp_path / "i"
     idir.mkdir()
     plugins = ("ci_pytest_session", "ci_pytest_nodes") + (("pt_inject",) if inject else ())
@@ -176,7 +179,7 @@ def role_logins(migrated_database: str) -> dict[str, str]:
 '''
 
 
-def _i4_run(tmp_path: Path, pt_root: Path, rescope: bool) -> list[dict]:
+def _i4_run(tmp_path: Path, pt_root: Path, rescope: bool) -> list[dict[str, Any]]:
     work = tmp_path / "i4"
     work.mkdir()
     for name in (*CONSUMERS, "i4_observe.py"):
@@ -197,7 +200,7 @@ def _i4_run(tmp_path: Path, pt_root: Path, rescope: bool) -> list[dict]:
     return observations
 
 
-def _assignment(observations: list[dict]) -> dict[str, set[str]]:
+def _assignment(observations: list[dict[str, Any]]) -> dict[str, set[str]]:
     by_worker: dict[str, set[str]] = {}
     for o in observations:
         by_worker.setdefault(o["worker"], set()).add(o["module"])

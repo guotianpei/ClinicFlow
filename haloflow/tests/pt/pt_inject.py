@@ -29,6 +29,7 @@ Keys of ``PT_INJECT``:
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import socket
@@ -41,42 +42,42 @@ _HELD: list[socket.socket] = []
 
 
 def _patch_nodes() -> None:
-    import ci_pytest_nodes as nodes
+    nodes: Any = importlib.import_module("ci_pytest_nodes")
 
     if "drop_nodedown" in SPEC:
-        original = nodes._on_testnodedown  # type: ignore[attr-defined]
+        original = nodes._on_testnodedown
 
         def drop_nodedown(worker_id: str, error: object) -> None:
             if worker_id != SPEC["drop_nodedown"]:
                 original(worker_id, error)
 
-        nodes._on_testnodedown = drop_nodedown  # type: ignore[attr-defined]
+        nodes._on_testnodedown = drop_nodedown
 
     if "drop_collection" in SPEC:
-        original_c = nodes._on_collection_finished  # type: ignore[attr-defined]
+        original_c = nodes._on_collection_finished
 
         def drop_collection(worker_id: str, ids: list[str]) -> None:
             if worker_id != SPEC["drop_collection"]:
                 original_c(worker_id, ids)
 
-        nodes._on_collection_finished = drop_collection  # type: ignore[attr-defined]
+        nodes._on_collection_finished = drop_collection
 
     if "duplicate_call" in SPEC:
-        original_l = nodes._on_logreport  # type: ignore[attr-defined]
+        original_l = nodes._on_logreport
 
         def duplicate(report: Any) -> None:
             original_l(report)
             if report.nodeid == SPEC["duplicate_call"] and report.when == "call":
                 original_l(report)
 
-        nodes._on_logreport = duplicate  # type: ignore[attr-defined]
+        nodes._on_logreport = duplicate
 
 
 def _patch_clusters() -> None:
-    import pt_clusters as pc
+    pc: Any = importlib.import_module("pt_clusters")
 
     if "initdb_fail" in SPEC or "initdb_barrier" in SPEC:
-        original_i = pc._initdb  # type: ignore[attr-defined]
+        original_i = pc._initdb
         calls = {"n": 0}
 
         def initdb(data_dir: Path) -> None:
@@ -94,10 +95,10 @@ def _patch_clusters() -> None:
                     time.sleep(0.05)
             original_i(data_dir)
 
-        pc._initdb = initdb  # type: ignore[attr-defined]
+        pc._initdb = initdb
 
     if "port_collisions" in SPEC:
-        original_s = pc._start_cluster  # type: ignore[attr-defined]
+        original_s = pc._start_cluster
         left = {"n": int(SPEC["port_collisions"])}
 
         def start(entry: dict[str, Any]) -> Any:
@@ -110,10 +111,10 @@ def _patch_clusters() -> None:
                 _HELD.append(taker)
             return original_s(entry)
 
-        pc._start_cluster = start  # type: ignore[attr-defined]
+        pc._start_cluster = start
 
     if "manifest_edit" in SPEC:
-        original_p = pc._publish_manifest  # type: ignore[attr-defined]
+        original_p = pc._publish_manifest
 
         def publish(path: Path, manifest: dict[str, Any]) -> None:
             entries = manifest["workers"]
@@ -128,10 +129,10 @@ def _patch_clusters() -> None:
                 entries[0]["pg_version"] = 160000
             original_p(path, manifest)
 
-        pc._publish_manifest = publish  # type: ignore[attr-defined]
+        pc._publish_manifest = publish
 
     if "bind_target" in SPEC or SPEC.get("shared_cluster"):
-        original_b = pc._bind_target  # type: ignore[attr-defined]
+        original_b = pc._bind_target
 
         def bind_target(entry: dict[str, Any]) -> Any:
             if SPEC.get("shared_cluster"):
@@ -141,13 +142,13 @@ def _patch_clusters() -> None:
                 return SPEC["bind_target"]
             return original_b(entry)
 
-        pc._bind_target = bind_target  # type: ignore[attr-defined]
+        pc._bind_target = bind_target
 
     if "reinject_url" in SPEC and os.environ.get("PYTEST_XDIST_WORKER"):
         os.environ["HALOFLOW_TEST_DATABASE_URL"] = SPEC["reinject_url"]
 
     if SPEC.get("rebind"):
-        original_w = pc.bind_worker  # type: ignore[attr-defined]
+        original_w = pc.bind_worker
 
         def bind_twice(config: Any) -> Any:
             result = original_w(config)
@@ -156,7 +157,7 @@ def _patch_clusters() -> None:
             original_w(config)
             return result
 
-        pc.bind_worker = bind_twice  # type: ignore[attr-defined]
+        pc.bind_worker = bind_twice
 
 
 _patch_nodes()
