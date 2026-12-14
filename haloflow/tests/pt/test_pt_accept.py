@@ -11,6 +11,9 @@ Runner module contract used by N4 (pure functions, importable from ``scripts/``)
   ``identity_diff(a: dict, b: dict) -> list[str]``;
   ``allocate_root(base: Path) -> Path`` (``mkdtemp(prefix="pta-")``; the only allocation).
 Exit codes: 0 all checks passed; 1 a check failed; 2 a prerequisite refused, nothing run.
+Refusal line (RED r1): on exit 2 the runner prints one line ``PT-ACCEPT: refused: <key>: <detail>``
+naming the failed prerequisite (keys in ``REFUSAL_KEYS``). Exit 2 alone is not evidence of a
+refusal: Python's own "can't open file" exit is 2 too, which let N3 pass vacuously at fb97a4a.
 """
 
 from __future__ import annotations
@@ -132,6 +135,26 @@ def _nothing_run(evidence: Path) -> bool:
     return not (evidence / "a1" / "serial").exists() and not list(evidence.glob("a2/0*"))
 
 
+REFUSAL_KEYS = {
+    "url_absent": "database_url", "bad_name": "database_name", "not_fresh": "database_not_fresh",
+    "workers_set": "HALOFLOW_TEST_WORKERS", "workers_empty": "HALOFLOW_TEST_WORKERS",
+    "xdist_var": "PYTEST_XDIST_WORKER", "ci_var": "CI_PYTEST_", "dirty_tree": "dirty_tree",
+    "reference_exists": "reference_exists", "pg_bin_missing": "pg_bin",
+    "new_commit": "identity", "lock_changed": "identity", "replaced_record": "artifact_digest",
+    "edited_artifact_digest": "artifact_digest", "wrong_digest": "reference_sha256",
+    "reference_missing": "reference_missing",
+}
+
+
+def _assert_refused(rc: int, out: str, case: str) -> None:
+    """Exit 2 AND the runner's own refusal line for this prerequisite."""
+    assert rc == 2, (rc, out[-3000:])
+    lines = [ln for ln in out.splitlines() if ln.startswith("PT-ACCEPT: refused: ")]
+    assert lines, ("exit 2 without the runner's refusal line", out[-3000:])
+    key = REFUSAL_KEYS[case]
+    assert any(ln[len("PT-ACCEPT: refused: "):].startswith(key) for ln in lines), (key, lines)
+
+
 @pytest.mark.parametrize(
     "case",
     ["url_absent", "bad_name", "not_fresh", "workers_set", "workers_empty", "xdist_var",
@@ -164,7 +187,7 @@ def test_n3a_a1_prerequisite_refusals(
         (evidence / "a1").mkdir(parents=True)
         (evidence / "a1" / "reference.json").write_text("{}")
     rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2", env=env)
-    assert rc == 2, (rc, out[-3000:])
+    _assert_refused(rc, out, case)
     assert _nothing_run(evidence)
 
 
@@ -188,7 +211,7 @@ def test_n3b_a2_prerequisite_refusals(tmp_path: Path, scratch: Path, case: str) 
     rc, out = s.run_accept(scratch, "a2", evidence, "--reference",
                            str(evidence / "a1" / "reference.json"),
                            "--reference-sha256", "0" * 64, env=env)
-    assert rc == 2, (rc, out[-3000:])
+    _assert_refused(rc, out, case)
     assert _nothing_run(evidence)
 
 
@@ -269,7 +292,7 @@ def test_n5b_to_e_bad_reference_refused(
         digest = "f" * 64
     rc, out = s.run_accept(scratch, "a2", evidence, "--reference", str(ref),
                            "--reference-sha256", digest, env=_env())
-    assert rc == 2, (rc, out[-3000:])
+    _assert_refused(rc, out, case)
     assert not list((evidence / "a2").glob("0*")) if (evidence / "a2").exists() else True
 
 
@@ -285,7 +308,7 @@ def test_n5f_failed_a1_writes_no_reference(tmp_path: Path, sentinel: s.Sentinel)
     rc2, out2 = s.run_accept(scratch, "a2", evidence, "--reference",
                              str(evidence / "a1" / "reference.json"),
                              "--reference-sha256", "0" * 64, env=_env())
-    assert rc2 == 2, (rc2, out2[-3000:])
+    _assert_refused(rc2, out2, "reference_missing")
 
 
 # ---- N5g / N5h: outer-state preservation, run in a disposable outer subprocess --------

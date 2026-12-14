@@ -239,7 +239,9 @@ def run_nested(
     if workers is not None:
         explicit["HALOFLOW_TEST_WORKERS"] = str(workers)
     explicit.update(env or {})
-    args = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
+    # -P (RED r1): never prepend the child's cwd to sys.path. With cwd=haloflow/ the repo's
+    # alembic/ package (it has __init__.py) shadowed the installed alembic in P3 at fb97a4a.
+    args = [sys.executable, "-P", "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
     if n is not None or workers is not None:
         args += ["-p", "xdist"]
     for plugin in plugins:
