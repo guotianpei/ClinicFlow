@@ -431,6 +431,7 @@ class Invocation:
                     "teardown": self.teardown,
                     "bind_log": bind_log,
                     "start_attempts": self.start_attempts,
+                    "manifest_path": str(self.dir / "manifest.json"),
                 }
                 Path(target).parent.mkdir(parents=True, exist_ok=True)
                 _write_json_atomic(Path(target), evidence)
