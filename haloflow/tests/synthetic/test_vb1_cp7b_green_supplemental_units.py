@@ -11,6 +11,9 @@ names, and passes once that defect is fixed:
   `/taint` backend that quiescence counts.
 - S3 (design 2.2(3)): a rotate whose COMMIT fails with a connection error (not a deadline)
   refuses with VOICE_CREDENTIAL_UNCERTAIN, not with the driver's exception.
+- S4 (design 2.1/3.4, Codex d989d6f4 R1; fails on 7d67801): a completed fence check that
+  observes the lock not held poisons kv (sticky): a later check answers False without touching
+  the session, and kv stays open until the lease step.
 """
 
 from __future__ import annotations
@@ -247,3 +250,83 @@ def test_cp7b_green_s3_control_pre_commit_refusal_keeps_its_code(
     with pytest.raises(SyntheticRefused) as info:
         asyncio.run(rt._rotate())
     assert info.value.code == "VOICE_LINE_INVALID"
+
+
+# ------------------------------------------------------------------------------------- S4
+
+class _FenceCursor:
+    def __init__(self, row: tuple[Any, ...]) -> None:
+        self._row = row
+
+    async def fetchone(self) -> tuple[Any, ...]:
+        return self._row
+
+
+class _FenceConn:
+    """A healthy kv session (labelled fake I/O) whose fence query answers `held`. It counts
+    every statement, so a check that touches the session is visible."""
+
+    def __init__(self, held: bool) -> None:
+        self.held = held
+        self.executes = 0
+        self.closed = False
+
+    async def execute(self, _query: Any, _params: Any = None) -> _FenceCursor:
+        self.executes += 1
+        return _FenceCursor((self.held,))
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _fence_runtime(held: bool) -> tuple[VbRuntime, _FenceConn, list[str]]:
+    rt = VbRuntime.for_test()
+    stops: list[str] = []
+    rt._request_stop = stops.append
+    rt.target_oid = 1
+    conn = _FenceConn(held)
+    rt.kv = RetainedConn(rt.ops, "kv", conn, "kv",
+                         on_poison=lambda: stops.append("on_poison"))
+    return rt, conn, stops
+
+
+def test_cp7b_green_s4_negative_fence_poisons_kv_sticky_without_closing() -> None:
+    """Design 2.1/3.4 (Codex d989d6f4 R1): a completed check that observes the lock not held
+    poisons kv like an error or deadline. Each step is asserted where it happens."""
+
+    async def scenario() -> None:
+        rt, conn, stops = _fence_runtime(held=False)
+        kv = rt.kv
+        assert kv is not None
+        # step 1: the negative observation
+        assert await asyncio.wait_for(rt.fence(), BOUND_S) is False
+        assert conn.executes == 1
+        assert kv.poisoned is True, "a negative fence result left kv unpoisoned"
+        assert vb_runtime.LEASE_LOST in stops
+        assert kv.closed is False and conn.closed is False, "kv was closed early"
+        # step 2: a later check answers False without executing its body
+        assert await asyncio.wait_for(rt.fence(), BOUND_S) is False
+        assert conn.executes == 1, "a later fence touched the poisoned session"
+        assert kv.closed is False and conn.closed is False
+        # step 3: only the lease step closes it
+        await asyncio.wait_for(rt.ops.join(BOUND_S), BOUND_S)
+        await rt.close_kv()
+        assert kv.closed is True and conn.closed is True
+
+    asyncio.run(scenario())
+
+
+def test_cp7b_green_s4_control_positive_fence_stays_usable() -> None:
+    """Control: a check that observes the lock held passes, poisons nothing, requests no stop,
+    and the next check runs its body again."""
+
+    async def scenario() -> None:
+        rt, conn, stops = _fence_runtime(held=True)
+        kv = rt.kv
+        assert kv is not None
+        assert await asyncio.wait_for(rt.fence(), BOUND_S) is True
+        assert (conn.executes, kv.poisoned, stops) == (1, False, [])
+        assert await asyncio.wait_for(rt.fence(), BOUND_S) is True
+        assert (conn.executes, kv.poisoned, stops, kv.closed) == (2, False, [], False)
+
+    asyncio.run(scenario())
