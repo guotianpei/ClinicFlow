@@ -457,6 +457,89 @@ def lock_is_held(lock: Path) -> bool:
         return False
 
 
+SCRATCH_TEST_DB = '''
+def test_db_one(migrated_database):
+    assert migrated_database
+
+def test_db_two(migrated_database):
+    assert migrated_database
+'''
+SCRATCH_TEST_PLAIN = '''
+def test_plain_one():
+    assert True
+'''
+SCRATCH_DIFFERS = '''
+import os
+
+def test_differs_between_modes():
+    assert "PYTEST_XDIST_WORKER" not in os.environ
+'''
+
+
+def build_scratch(where: Path, *, differ: bool = False, runner_source: str | None = None) -> Path:
+    """A scratch git repository laid out like the project (``<where>/haloflow`` plus
+    ``<where>/.github/workflows/m01.yml``) for real ``pt_accept.py`` runs (N5). It carries the
+    committed alembic tree, CI plugins, comparator, reporter, conftest, PT plugin and runner
+    (or ``runner_source``), a two-path ``PT_PATHS`` and a matching gate line. Returns the
+    scratch ``haloflow`` directory with a clean tree at one commit."""
+
+    repo = where
+    hf = repo / "haloflow"
+    for rel in ("alembic.ini", "alembic", "ci", "tests/conftest.py", "tests/pt_clusters.py",
+                "scripts/ci_compare_nodes.py", "scripts/ci_test_report.py", "locks"):
+        src = HALOFLOW / rel
+        dst = hf / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        elif src.exists():
+            shutil.copyfile(src, dst)
+    runner = hf / "scripts" / "pt_accept.py"
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    if runner_source is not None:
+        runner.write_text(runner_source)
+    elif (SCRIPTS / "pt_accept.py").exists():
+        shutil.copyfile(SCRIPTS / "pt_accept.py", runner)
+    write_files(hf, {
+        "tests/sa/test_sa.py": SCRATCH_TEST_DB,
+        "tests/sb/test_sb.py": SCRATCH_DIFFERS if differ else SCRATCH_TEST_PLAIN,
+        "Makefile": "PT_PATHS = tests/sa tests/sb\n\ntest-par:\n\t$(VENV)/bin/pytest $(PT_PATHS)\n",
+        ".gitignore": "__pycache__/\n*.pyc\n",
+    })
+    write_files(repo, {".github/workflows/m01.yml": (
+        "jobs:\n  verify-m01:\n    steps:\n      # gate-reachability: test\n"
+        "      - run: $VENV/bin/pytest tests/sa tests/sb -q -rA\n"
+    )})
+    git = ["git", "-C", str(repo), "-c", "user.name=pt", "-c", "user.email=pt@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "scratch"], check=True)
+    return hf
+
+
+def scratch_commit(hf: Path, message: str) -> None:
+    repo = hf.parent
+    git = ["git", "-C", str(repo), "-c", "user.name=pt", "-c", "user.email=pt@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True)
+
+
+def run_accept(
+    hf: Path, sub: str, evidence: Path, *args: str, env: dict[str, str] | None = None
+) -> tuple[int, str]:
+    """Run ``scripts/pt_accept.py <sub>`` from the scratch ``haloflow`` directory."""
+
+    venv = Path(sys.executable).parent.parent
+    base = child_env(**(env or {}))
+    base.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+    proc = subprocess.run(
+        [sys.executable, "-I", str(hf / "scripts" / "pt_accept.py"), sub,
+         "--venv", str(venv), "--evidence", str(evidence), *args],
+        cwd=hf, env=base, capture_output=True, text=True, check=False, timeout=1800,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
 def postmaster_running(data_dir: Path) -> bool:
     proc = subprocess.run(
         [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "status"],
