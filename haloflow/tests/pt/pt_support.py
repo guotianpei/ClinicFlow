@@ -441,7 +441,9 @@ def pt_clean(root: Path, *flags: str) -> tuple[int, list[dict[str, Any]]]:
     try:
         parsed: list[dict[str, Any]] = json.loads(proc.stdout) if proc.stdout.strip() else []
     except ValueError as error:
-        raise AssertionError(f"pt_clean output is not JSON: {proc.stdout!r} {proc.stderr!r}") from error
+        raise AssertionError(
+            f"pt_clean output is not JSON: {proc.stdout!r} {proc.stderr!r}"
+        ) from error
     return proc.returncode, parsed
 
 

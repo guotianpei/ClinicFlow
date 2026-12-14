@@ -14,9 +14,8 @@ import socket
 from collections.abc import Iterator
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 
 def _b2() -> object:
@@ -67,7 +66,9 @@ def test_p1_tcp_case_retries_occupied_port(short: Path, monkeypatch: pytest.Monk
         holder.close()
 
 
-def test_p1_tcp_case_exhausted_fails_not_skips(short: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p1_tcp_case_exhausted_fails_not_skips(
+    short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     s.pg_bin()
     b2 = _b2()
     ip = b2.non_loopback_ipv4()  # type: ignore[attr-defined]

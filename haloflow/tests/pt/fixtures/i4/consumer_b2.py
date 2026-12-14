@@ -2,7 +2,6 @@
 (``-o python_files=consumer_*.py``), never by the gate. Frozen with the PT tests."""
 
 import pytest
-
 from i4_observe import observe
 
 pytestmark = pytest.mark.xdist_group("wB")

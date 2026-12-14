@@ -20,16 +20,14 @@ import importlib
 import json
 import os
 import stat
-import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-import pytest
-
 import pt_support as s
+import pytest
 
 
 def runner() -> ModuleType:

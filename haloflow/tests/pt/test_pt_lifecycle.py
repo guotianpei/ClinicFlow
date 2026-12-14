@@ -16,9 +16,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 PAUSE = '''
 import json, os, time
@@ -29,7 +28,8 @@ def test_pause():
     worker = os.environ.get("PYTEST_XDIST_WORKER", "serial")
     with psycopg.connect(os.environ["HALOFLOW_TEST_DATABASE_URL"]) as conn:
         sysid = str(conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0])
-    with psycopg.connect(os.environ["HALOFLOW_TEST_DATABASE_URL"].rsplit("/", 1)[0] + "/postgres") as conn:
+    admin = os.environ["HALOFLOW_TEST_DATABASE_URL"].rsplit("/", 1)[0] + "/postgres"
+    with psycopg.connect(admin) as conn:
         token = conn.execute("SELECT token FROM pt_owner").fetchone()[0]
     with open(os.path.join(gate, f"started.{worker}"), "w") as handle:
         json.dump({"worker": worker, "sysid": sysid, "token": token}, handle)

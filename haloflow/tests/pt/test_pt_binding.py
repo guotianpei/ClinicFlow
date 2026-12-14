@@ -11,9 +11,8 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 PLAIN = '''
 def test_one():

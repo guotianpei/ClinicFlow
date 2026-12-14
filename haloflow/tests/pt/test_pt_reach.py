@@ -17,9 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 D7_LINE = "$VENV/bin/pytest tests/m01 tests/m02 -n 2 --dist loadfile --max-worker-restart=0 -q -rA"
 WORKFLOW = f"""jobs:

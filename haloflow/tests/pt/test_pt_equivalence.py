@@ -11,9 +11,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 MIXED = '''
 import pytest

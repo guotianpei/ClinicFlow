@@ -10,9 +10,8 @@ import json
 import re
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 OUTER = {
     "PYTEST_XDIST_WORKER": "gw7",
@@ -73,7 +72,8 @@ def test_n1b_child_run_owns_its_invocation_and_records(
 
 def _gate_paths(workflow: str) -> list[str]:
     lines = workflow.splitlines()
-    marks = [i for i, line in enumerate(lines) if re.match(r"^\s*# gate-reachability: test\s*$", line)]
+    marker = re.compile(r"^\s*# gate-reachability: test\s*$")
+    marks = [i for i, line in enumerate(lines) if marker.match(line)]
     assert len(marks) == 1
     command = lines[marks[0] + 1].split("- run:", 1)[1].strip()
     words = command.split()

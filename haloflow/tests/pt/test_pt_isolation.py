@@ -13,9 +13,8 @@ import shutil
 from collections.abc import Iterator
 from pathlib import Path
 
-import pytest
-
 import pt_support as s
+import pytest
 
 ROLE_AND_LOCK = '''
 import json, os, time
@@ -101,7 +100,8 @@ def test_children():
                              env=dict(os.environ), cwd=os.environ["PT_HALOFLOW"],
                              capture_output=True, text=True)
     with psycopg.connect(url) as conn:
-        migrated = conn.execute("SELECT to_regclass('public.alembic_version') IS NOT NULL").fetchone()[0]
+        migrated = conn.execute(
+            "SELECT to_regclass('public.alembic_version') IS NOT NULL").fetchone()[0]
     worker = os.environ["PYTEST_XDIST_WORKER"]
     with open(os.path.join(os.environ["PT_I_DIR"], f"children.{worker}.json"), "w") as handle:
         json.dump({"worker": worker, "mine": mine, "child": child.stdout.strip(),
@@ -210,7 +210,9 @@ def test_i4_session_fixtures_once_per_worker_across_modules(tmp_path: Path, pt_r
     by_worker = _assignment(observations)
     assert len(by_worker) == 2, by_worker
     assert sorted(len(m) for m in by_worker.values()) == [2, 2], by_worker
-    groups = sorted("".join(sorted({m.split("_")[-1][0] for m in mods})) for mods in by_worker.values())
+    groups = sorted(
+        "".join(sorted({m.split("_")[-1][0] for m in mods})) for mods in by_worker.values()
+    )
     assert groups == ["a", "b"], by_worker
     sysids: dict[str, set[str]] = {}
     for o in observations:
