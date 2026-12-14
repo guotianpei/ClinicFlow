@@ -462,6 +462,69 @@ def test_n5h_shared_root_fault_destroys_outer_marker(tmp_path: Path, sentinel: s
     assert "outer marker destroyed by a1" in run.output, run.output[-4000:]
 
 
+# ---- N5k: destructive-root boundary of run_accept, no PostgreSQL (RED r4, Codex f7054c82
+# ---- R2) ------------------------------------------------------------------------------
+# N5h's fault makes the runner remove the outer basetemp, which holds the outer test's
+# tmp_path and run_accept's output spool. This control reproduces exactly that boundary
+# with a TEST-ONLY fake runner (no PostgreSQL, real runner not needed): it prints a large,
+# identifiable output, deletes the root it is given (the outer basetemp) and exits 0. The
+# helper must still return the child's exit and FULL output, capture it under the ORIGINAL
+# outer node, and let the outer test reach its specific marker assertion.
+
+DESTROYER = """
+import os, shutil, sys
+for i in range(4000):
+    print(f"FAKE-RUNNER-OUT {i:05d} " + "x" * 40)
+print("FAKE-RUNNER-ERR end", file=sys.stderr)
+sys.stdout.flush()
+shutil.rmtree(os.environ["PT_DESTROY"], ignore_errors=True)
+sys.exit(0)
+"""
+
+DESTRUCTIVE = """
+import os, sys
+from pathlib import Path
+
+import pt_support as s
+
+
+def test_destructive(tmp_path, tmp_path_factory):
+    marker = tmp_path / "outer-marker"
+    marker.write_text("keep")
+    hf = tmp_path / "hf"
+    (hf / "scripts").mkdir(parents=True)
+    (hf / "scripts" / "pt_accept.py").write_text(DESTROYER)
+    outer = str(tmp_path_factory.getbasetemp().resolve())
+    rc, out = s.run_accept(hf, "a1", tmp_path / "E", env={"PT_DESTROY": outer}, timeout=120)
+    Path(os.environ["PT_N5K_RESULT"]).write_text(
+        f"{rc} {out.count('FAKE-RUNNER-OUT')} {'FAKE-RUNNER-ERR end' in out}")
+    assert marker.exists(), "outer marker destroyed by a1"
+"""
+
+
+def test_n5k_destructive_root_output_survives_and_marker_assertion_runs(tmp_path: Path) -> None:
+    result = tmp_path / "result.txt"
+    logs = Path(os.environ.get("PT_CHILD_LOG_DIR") or tmp_path / "childlog")
+    run = s.run_nested(
+        tmp_path / "outer",
+        {"test_destructive.py": "DESTROYER = " + repr(DESTROYER) + "\n" + DESTRUCTIVE},
+        with_pt=False, plugins=("ci_pytest_session", "ci_pytest_nodes", "pt_owned"),
+        env={"PT_N5K_RESULT": str(result), "PT_CHILD_LOG_DIR": str(logs),
+             "PT_PARENT_NODE": s.CURRENT_NODE},
+    )
+    assert run.rc == 1, run.output[-3000:]
+    assert "outer marker destroyed by a1" in run.output, run.output[-3000:]
+    assert "FileNotFoundError" not in run.output, run.output[-3000:]
+    assert result.read_text() == "0 4000 True", result.read_text()
+    rows = [json.loads(ln) for ln in (logs / "index.jsonl").read_text().splitlines()]
+    mine = [r for r in rows if r["node"] == s.CURRENT_NODE and r["kind"] == "pt_accept"]
+    assert len(mine) == 1 and mine[0]["inner"].endswith("test_destructive"), rows
+    record = logs / mine[0]["dir"]
+    assert (record / "stdout.txt").read_text().count("FAKE-RUNNER-OUT") == 4000
+    assert "FAKE-RUNNER-ERR end" in (record / "stderr.txt").read_text()
+    assert json.loads((record / "command.json").read_text())["exit"] == 0
+
+
 # ---- N5i / N5j: runner root ownership and retention (RED r2/r3, Codex 47c1903b F3,
 # ---- fdb8be92 R2) ---------------------------------------------------------------------
 # The scratch's own test runs inside the runner's root during a real a1 (serial and each

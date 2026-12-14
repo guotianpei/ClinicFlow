@@ -57,7 +57,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 HALOFLOW = Path(__file__).resolve().parents[2]
 TESTS = HALOFLOW / "tests"
@@ -306,7 +306,32 @@ class Owned:
     proc: subprocess.Popen[str]
     settle: Callable[[bool], list[Path]]
     artifacts: Callable[[], list[Path]]
-    how: str = "exited"
+    handles: tuple[IO[str], IO[str]]
+    how: str = ""
+
+
+# RED r4 (Codex f7054c82 R1): after a normal leader exit, members still in the group get
+# this long to leave by themselves (xdist workers do, once their controller's channel
+# closes) before they are treated as a leak. No signal is sent within this window.
+NORMAL_EXIT_DRAIN = 10.0
+
+
+def _read_output(owned: Owned) -> tuple[str, str]:
+    """Full stdout/stderr through the handles opened at spawn (RED r4, Codex f7054c82 R2):
+    they stay readable even if a destructive child or fault removed the spool files."""
+
+    texts = []
+    for handle in owned.handles:
+        handle.flush()
+        handle.seek(0)
+        texts.append(handle.read())
+    return texts[0], texts[1]
+
+
+def _close(owned: Owned) -> None:
+    for handle in owned.handles:
+        with contextlib.suppress(OSError):
+            handle.close()
 
 
 _OWNED: list[Owned] = []
@@ -322,12 +347,14 @@ def spawn_owned(
     artifacts: Callable[[], list[Path]] | None = None,
 ) -> Owned:
     out.mkdir(parents=True, exist_ok=True)
-    with (out / "stdout.txt").open("w") as so, (out / "stderr.txt").open("w") as se:
-        proc = subprocess.Popen(
-            args, cwd=cwd, env=env, stdout=so, stderr=se, text=True, start_new_session=True,
-        )
+    # Kept open (read/write) for the child's whole life: output survives an unlinked spool.
+    so = (out / "stdout.txt").open("w+")
+    se = (out / "stderr.txt").open("w+")
+    proc = subprocess.Popen(
+        args, cwd=cwd, env=env, stdout=so, stderr=se, text=True, start_new_session=True,
+    )
     owned = Owned(kind, [str(a) for a in args], str(cwd), env, tag, out, proc,
-                  settle or (lambda failed: []), artifacts or (lambda: []))
+                  settle or (lambda failed: []), artifacts or (lambda: []), (so, se))
     _OWNED.append(owned)
     return owned
 
@@ -377,11 +404,20 @@ def _stop_group(proc: subprocess.Popen[str], grace: float = 15) -> str:
 
 
 def finish_owned(owned: Owned, timeout: float) -> tuple[int, str, str, Path | None]:
-    """Wait for an owned child. On timeout (or any interruption) its whole group is stopped
-    and verified empty BEFORE its roots are settled; ownership is released only after that.
-    Full output and provenance are recorded either way; a timeout then fails the row."""
+    """Wait for an owned child; release ownership only once its whole group is empty.
+
+    - Timeout or interruption: the group is stopped (SIGTERM, then SIGKILL) and verified
+      empty; the row fails naming it.
+    - Normal leader exit (RED r4, Codex f7054c82 R1): no signal is sent while remaining
+      members leave by themselves within ``NORMAL_EXIT_DRAIN``. Members still present after
+      that are a LEAK: they are stopped and verified gone, and the row fails naming it.
+      A pg_ctl postmaster is in its own session, not in this group, so the L6 orphan
+      observations are untouched.
+    - In every case the full output (read through the spawn-time handles), command and exit
+      are recorded BEFORE roots are settled, state is removed or the entry is released."""
 
     timed_out = False
+    leak = ""
     try:
         owned.proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -390,18 +426,32 @@ def finish_owned(owned: Owned, timeout: float) -> tuple[int, str, str, Path | No
     finally:
         if owned.proc.poll() is None:  # an exception other than the timeout
             owned.how = _stop_group(owned.proc)
-    left = owned.settle(timed_out)
-    _OWNED.remove(owned)
+    if not owned.how:  # normal leader exit
+        if not _group_alive(owned.proc.pid):
+            owned.how = "exited; group empty"
+        elif _group_gone(owned.proc, NORMAL_EXIT_DRAIN):
+            owned.how = "exited; group drained"
+        else:
+            leak = _stop_group(owned.proc)  # raises (entry kept) if a member survives
+            owned.how = f"exited; LEAK: group members alive {NORMAL_EXIT_DRAIN}s after exit, {leak}"
     rc = owned.proc.returncode if owned.proc.returncode is not None else -1
-    stdout = (owned.out / "stdout.txt").read_text()
-    stderr = (owned.out / "stderr.txt").read_text()
+    stdout, stderr = _read_output(owned)
+    note = ("timeout; " if timed_out else "") + owned.how
     where = record_child(owned.kind, owned.args, owned.cwd, owned.env, rc, stdout, stderr,
-                         tag=owned.tag, note=("timeout; " if timed_out else "") + owned.how,
-                         artifacts=owned.artifacts())
+                         tag=owned.tag, note=note, artifacts=owned.artifacts())
+    left = owned.settle(timed_out or bool(leak))
+    _OWNED.remove(owned)
+    _close(owned)
     if timed_out:
         raise AssertionError(
             f"{owned.kind} run timed out after {timeout}s; child {owned.how} and joined; "
             f"postmasters stopped: {left}; outputs retained at {owned.out} and {where}"
+        )
+    if leak:
+        raise AssertionError(
+            f"{owned.kind} run exited but left live members in its process group: "
+            f"{owned.how}; postmasters stopped: {left}; outputs retained at {owned.out} "
+            f"and {where}"
         )
     return rc, stdout, stderr, where
 
@@ -452,13 +502,14 @@ def reap_owned() -> list[str]:
         except AssertionError as error:
             errors.append(f"{owned.tag}: {error}")
             continue
-        left = owned.settle(True)
-        _OWNED.remove(owned)
+        stdout, stderr = _read_output(owned)
         record_child(owned.kind, owned.args, owned.cwd, owned.env,
                      owned.proc.returncode if owned.proc.returncode is not None else -1,
-                     (owned.out / "stdout.txt").read_text(),
-                     (owned.out / "stderr.txt").read_text(),
-                     tag=owned.tag, note=f"reaped: {how}", artifacts=owned.artifacts())
+                     stdout, stderr, tag=owned.tag, note=f"reaped: {how}",
+                     artifacts=owned.artifacts())
+        left = owned.settle(True)
+        _OWNED.remove(owned)
+        _close(owned)
         if how != "exited; group empty" or left:
             reaped.append(f"{owned.tag}: {how}; postmasters stopped {left}")
     assert not errors, f"owned children could not be stopped: {errors}"

@@ -314,3 +314,66 @@ def test_n6d_runner_and_reach_timeouts_stop_their_group(tmp_path: Path, which: s
     out = Path(str(info.value).split("outputs retained at ", 1)[1].split(" and ", 1)[0])
     assert (out / "stdout.txt").exists() and (out / "stderr.txt").exists()
     assert s._OWNED == []
+
+
+# ---- N6e: normal leader exit (RED r4, Codex f7054c82 R1) ---------------------------------
+# A nested pytest that PASSES and exits 0. ``clean``: nothing else in its group; no signal.
+# ``drain``: a descendant that accepts SIGTERM but finishes by itself 3 s after it starts;
+# it must be allowed to finish (no signal) and ownership released only after it left.
+# ``leak``: a SIGTERM-ignoring keeper left running; the helper must stop it, verify the
+# group empty, retain output and fail the row naming the leak; state goes only after that.
+
+EXITING = """
+import os, subprocess, sys, time
+
+DRAINER = (
+    "import sys, time\\n"
+    "time.sleep(float(sys.argv[2]))\\n"
+    "open(sys.argv[1], 'w').write('finished-naturally')\\n"
+)
+
+
+def test_exits_normally():
+    pids = os.environ["PT_PIDS"]
+    case = os.environ["PT_CASE"]
+    if case == "drain":
+        subprocess.Popen([sys.executable, "-c", DRAINER, os.path.join(pids, "drained"), "3"])
+    elif case == "leak":
+        subprocess.Popen([sys.executable, "-c", {keeper!r}, os.path.join(pids, "hb-1"),
+                          os.path.join(pids, "k1")])
+        while not os.path.exists(os.path.join(pids, "hb-1")):
+            time.sleep(0.05)
+"""
+
+
+@pytest.mark.parametrize("case", ["clean", "drain", "leak"])
+def test_n6e_normal_exit_keeps_ownership_until_the_group_is_empty(
+    tmp_path: Path, case: str
+) -> None:
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    run = s.run_nested(
+        tmp_path / "w", {"test_exit.py": EXITING.format(keeper=KEEPER)}, with_pt=False,
+        spawn=True, env={"PT_PIDS": str(pids), "PT_CASE": case},
+    )
+    owned = run.extra["owned"]
+    if case == "leak":
+        with pytest.raises(AssertionError, match="left live members in its process group") as info:
+            s.finish_spawned(run, timeout=120)
+        assert run.rc == 0, "premise: the controller passed and exited 0"
+        assert "LEAK" in owned.how and "group killed" in owned.how, owned.how
+        _assert_group_gone(pids)
+        assert (run.nodes.parent / "stdout.txt").exists(), "child output not retained"
+        assert str(run.nodes.parent) in str(info.value)
+        assert "1 passed" in (run.nodes.parent / "stdout.txt").read_text()
+    else:
+        s.finish_spawned(run, timeout=120)
+        assert run.rc == 0, run.output[-3000:]
+        assert "1 passed" in run.output, run.output[-3000:]
+        if case == "clean":
+            assert owned.how == "exited; group empty", owned.how
+        else:
+            assert owned.how == "exited; group drained", owned.how
+            assert (pids / "drained").read_text() == "finished-naturally", "drainer was signalled"
+    assert not run.basetemp.exists()
+    assert not s.is_owned(run)
