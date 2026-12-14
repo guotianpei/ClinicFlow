@@ -54,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -268,43 +269,141 @@ def run_nested(
     nested.extra["tag"] = tag
     # RED r2 (F5): the child runs in its own session so its whole process group (controller
     # and xdist workers) can be stopped and joined; it is registered before anything waits.
-    proc = subprocess.Popen(
-        args, cwd=cwd or workdir, env=nested.extra["env"],
-        stdout=(out / "stdout.txt").open("w"), stderr=(out / "stderr.txt").open("w"),
-        text=True, start_new_session=True,
+    owned = spawn_owned(
+        "pytest", args, cwd=cwd or workdir, env=nested.extra["env"], out=out, tag=tag,
+        settle=lambda failed: _settle(nested, pt_root_too=failed),
     )
-    nested.extra["popen"] = proc
-    _OWNED.append(nested)
+    nested.extra["popen"] = owned.proc
+    nested.extra["owned"] = owned
     if spawn:
         return nested
     return finish_spawned(nested, timeout=timeout)
 
 
-# ---- process ownership and durable child evidence (RED r2, Codex 47c1903b F5/F6) --------
+# ---- process ownership and durable child evidence (RED r2/r3, Codex 47c1903b F5/F6,
+# ---- fdb8be92 R1/R3) ---------------------------------------------------------------------
+#
+# Every nested command (pytest, the runner, the reach harness) is an ``Owned`` process: it
+# starts in its own session (so its process group is exactly the child and its descendants
+# that did not detach), is registered before anything waits on it, and stays registered
+# until its whole group is verified empty. On a timeout or at a finalizer the group gets
+# SIGTERM, then SIGKILL for whatever is left (also when the leader already exited), and the
+# row fails if any member survives. Only then are postmasters under its roots stopped and
+# rechecked and its basetemp removed. On a normal exit the group is not signalled: the L6
+# rows deliberately observe what a killed controller leaves behind.
 
-_OWNED: list[Nested] = []
+CURRENT_NODE = ""  # the running item's real node id, set by the ``pt_owned`` fixture (R3)
+
+
+@dataclass(eq=False)
+class Owned:
+    kind: str
+    args: list[str]
+    cwd: str
+    env: dict[str, str]
+    tag: str
+    out: Path
+    proc: subprocess.Popen[str]
+    settle: Callable[[bool], list[Path]]
+    artifacts: Callable[[], list[Path]]
+    how: str = "exited"
+
+
+_OWNED: list[Owned] = []
+
+
+def is_owned(run: Nested) -> bool:
+    return any(o is run.extra.get("owned") for o in _OWNED)
+
+
+def spawn_owned(
+    kind: str, args: list[str], *, cwd: Path | str, env: dict[str, str], out: Path,
+    tag: str = "", settle: Callable[[bool], list[Path]] | None = None,
+    artifacts: Callable[[], list[Path]] | None = None,
+) -> Owned:
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "stdout.txt").open("w") as so, (out / "stderr.txt").open("w") as se:
+        proc = subprocess.Popen(
+            args, cwd=cwd, env=env, stdout=so, stderr=se, text=True, start_new_session=True,
+        )
+    owned = Owned(kind, [str(a) for a in args], str(cwd), env, tag, out, proc,
+                  settle or (lambda failed: []), artifacts or (lambda: []))
+    _OWNED.append(owned)
+    return owned
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # a member exists (owned by someone else is impossible here)
+        return True
+    return True
+
+
+def _group_gone(proc: subprocess.Popen[str], timeout: float) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        proc.poll()  # reap the leader so it cannot keep the group alive as a zombie
+        if proc.returncode is not None and not _group_alive(proc.pid):
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
 
 
 def _stop_group(proc: subprocess.Popen[str], grace: float = 15) -> str:
-    """Stop and join a child and its process group. Returns how it ended."""
+    """Stop the child's whole process group and verify it is empty. SIGTERM first, then
+    SIGKILL for every member still present (whether or not the leader has exited). Raises if
+    a member survives SIGKILL. Returns how the leader and the group ended."""
 
     import signal
 
-    if proc.poll() is not None:
-        # The leader is gone, but its group (xdist workers) may not be: stop what is left.
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        return "exited"
+    leader = "exited" if proc.poll() is not None else "running"
+    if leader == "exited" and not _group_alive(proc.pid):
+        return "exited; group empty"
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
+    if _group_gone(proc, grace):
+        return f"{leader}; group terminated"
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    if _group_gone(proc, 30):
+        return f"{leader}; group killed"
+    raise AssertionError(f"process group {proc.pid} still has members after SIGKILL")
+
+
+def finish_owned(owned: Owned, timeout: float) -> tuple[int, str, str, Path | None]:
+    """Wait for an owned child. On timeout (or any interruption) its whole group is stopped
+    and verified empty BEFORE its roots are settled; ownership is released only after that.
+    Full output and provenance are recorded either way; a timeout then fails the row."""
+
+    timed_out = False
     try:
-        proc.wait(timeout=grace)
-        return "terminated"
+        owned.proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=60)
-        return "killed"
+        timed_out = True
+        owned.how = _stop_group(owned.proc)
+    finally:
+        if owned.proc.poll() is None:  # an exception other than the timeout
+            owned.how = _stop_group(owned.proc)
+    left = owned.settle(timed_out)
+    _OWNED.remove(owned)
+    rc = owned.proc.returncode if owned.proc.returncode is not None else -1
+    stdout = (owned.out / "stdout.txt").read_text()
+    stderr = (owned.out / "stderr.txt").read_text()
+    where = record_child(owned.kind, owned.args, owned.cwd, owned.env, rc, stdout, stderr,
+                         tag=owned.tag, note=("timeout; " if timed_out else "") + owned.how,
+                         artifacts=owned.artifacts())
+    if timed_out:
+        raise AssertionError(
+            f"{owned.kind} run timed out after {timeout}s; child {owned.how} and joined; "
+            f"postmasters stopped: {left}; outputs retained at {owned.out} and {where}"
+        )
+    return rc, stdout, stderr, where
 
 
 def _settle(nested: Nested, *, pt_root_too: bool) -> list[Path]:
@@ -329,52 +428,40 @@ def finish_spawned(nested: Nested, timeout: float = 600) -> Nested:
     group is stopped and joined, postmasters it left under its basetemp or PT root are stopped
     and rechecked, its outputs are retained, and the row fails naming them."""
 
-    proc: subprocess.Popen[str] = nested.extra["popen"]
-    timed_out = False
+    owned: Owned = nested.extra["owned"]
     try:
-        nested.rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        nested.extra["ended"] = _stop_group(proc)
-        nested.rc = proc.returncode if proc.returncode is not None else -1
-    finally:
-        if proc.poll() is None:  # an exception other than the timeout (KeyboardInterrupt)
-            nested.extra["ended"] = _stop_group(proc)
-        if nested in _OWNED:
-            _OWNED.remove(nested)
-    left = _settle(nested, pt_root_too=timed_out)
-    out = nested.nodes.parent
-    nested.stdout = (out / "stdout.txt").read_text()
-    nested.stderr = (out / "stderr.txt").read_text()
-    where = record_child("pytest", nested.extra["args"], nested.extra["cwd"],
-                         nested.extra["env"], nested.rc, nested.stdout, nested.stderr,
-                         tag=nested.extra["tag"], note=nested.extra.get("ended", "exited"))
-    if timed_out:
-        raise AssertionError(
-            f"nested run timed out after {timeout}s; child {nested.extra['ended']} and joined; "
-            f"postmasters stopped: {left}; outputs retained at {out} and {where}"
-        )
+        nested.rc, nested.stdout, nested.stderr, _ = finish_owned(owned, timeout)
+    except AssertionError:
+        nested.rc = owned.proc.returncode if owned.proc.returncode is not None else -1
+        raise
+    nested.extra["ended"] = owned.how
     return nested
 
 
 def reap_owned() -> list[str]:
-    """Finalizer: stop and join every still-running owned child (a row that failed while
-    waiting on a barrier), then stop and recheck what it left under its basetemp and PT root.
-    Returns a description of each child that had to be stopped."""
+    """Finalizer: stop every still-registered child's whole group and verify it empty (a row
+    that failed while waiting on a barrier or a startup wait), then stop and recheck what it
+    left under its roots. A child stays registered if its group cannot be verified empty.
+    Returns a description of each child whose group had to be stopped."""
 
     reaped: list[str] = []
-    for nested in list(_OWNED):
-        proc: subprocess.Popen[str] = nested.extra["popen"]
-        how = _stop_group(proc)
-        _OWNED.remove(nested)
-        left = _settle(nested, pt_root_too=True)
-        out = nested.nodes.parent
-        record_child("pytest", nested.extra["args"], nested.extra["cwd"], nested.extra["env"],
-                     proc.returncode if proc.returncode is not None else -1,
-                     (out / "stdout.txt").read_text(), (out / "stderr.txt").read_text(),
-                     tag=nested.extra["tag"], note=f"reaped:{how}")
-        if how != "exited" or left:
-            reaped.append(f"{nested.extra['tag']}: {how}; postmasters stopped {left}")
+    errors: list[str] = []
+    for owned in list(_OWNED):
+        try:
+            how = _stop_group(owned.proc)
+        except AssertionError as error:
+            errors.append(f"{owned.tag}: {error}")
+            continue
+        left = owned.settle(True)
+        _OWNED.remove(owned)
+        record_child(owned.kind, owned.args, owned.cwd, owned.env,
+                     owned.proc.returncode if owned.proc.returncode is not None else -1,
+                     (owned.out / "stdout.txt").read_text(),
+                     (owned.out / "stderr.txt").read_text(),
+                     tag=owned.tag, note=f"reaped: {how}", artifacts=owned.artifacts())
+        if how != "exited; group empty" or left:
+            reaped.append(f"{owned.tag}: {how}; postmasters stopped {left}")
+    assert not errors, f"owned children could not be stopped: {errors}"
     return reaped
 
 
@@ -388,33 +475,56 @@ def _redact(value: str) -> str:
 
 
 def record_child(kind: str, args: list[str], cwd: str, env: dict[str, str], rc: int,
-                 stdout: str, stderr: str, *, tag: str = "", note: str = "") -> Path | None:
+                 stdout: str, stderr: str, *, tag: str = "", note: str = "",
+                 artifacts: list[Path] | None = None) -> Path | None:
     """F6: when ``PT_CHILD_LOG_DIR`` is set (evidence capture), keep each nested command's
     full output and provenance under ``<dir>/<node>/<NN>-<kind>-<tag>/`` and append the
-    mapping to ``<dir>/index.jsonl``. ``<node>`` is the exact current node id, parameters
-    included, made path-safe."""
+    mapping to ``<dir>/index.jsonl``.
+
+    ``<node>`` (R3) is the running item's real node id from ``CURRENT_NODE`` (set from
+    ``request.node.nodeid``, so a row that rewrites ``PYTEST_CURRENT_TEST`` as part of its
+    fault cannot relabel its evidence); ``PYTEST_CURRENT_TEST`` is only a fallback. Inside a
+    disposable outer run (N5g/h) ``PT_PARENT_NODE`` names the outer node: the record is
+    filed under it, with the inner node kept as ``inner``. ``artifacts`` (files or
+    directories, e.g. the reach harness evidence) are copied in under ``artifacts/``."""
 
     import re
 
     base = os.environ.get("PT_CHILD_LOG_DIR")
-    current = os.environ.get("PYTEST_CURRENT_TEST", "")
-    if not base or not current:
+    current = CURRENT_NODE or os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
+    parent = os.environ.get("PT_PARENT_NODE", "")
+    if not base or not (current or parent):
         return None
-    node = current.rsplit(" (", 1)[0]
+    node, inner = (parent, current) if parent else (current, "")
     safe = re.sub(r"[^A-Za-z0-9._\[\]=-]+", "__", node)
     _SEQ[node] = _SEQ.get(node, 0) + 1
     label = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)
-    where = Path(base) / safe / f"{_SEQ[node]:02d}-{kind}-{label}"
+    prefix = f"inner{os.getpid()}-" if inner else ""
+    where = Path(base) / safe / f"{prefix}{_SEQ[node]:02d}-{kind}-{label}"
     where.mkdir(parents=True, exist_ok=True)
     (where / "command.json").write_text(json.dumps({
-        "node": node, "kind": kind, "args": [_redact(a) for a in args], "cwd": cwd,
-        "env": {k: _redact(v) for k, v in sorted(env.items())}, "exit": rc, "note": note,
+        "node": node, "inner": inner, "kind": kind, "args": [_redact(a) for a in args],
+        "cwd": cwd, "env": {k: _redact(v) for k, v in sorted(env.items())}, "exit": rc,
+        "note": note,
     }, indent=1))
     (where / "stdout.txt").write_text(stdout)
     (where / "stderr.txt").write_text(stderr)
+    copied = []
+    for item in artifacts or []:
+        if not item.exists():
+            continue
+        dest = where / "artifacts" / item.name
+        if item.is_dir():
+            shutil.copytree(item, dest, symlinks=True, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("*.sock", ".s.PGSQL.*", "ptroot"))
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(item, dest)
+        copied.append(item.name)
     with (Path(base) / "index.jsonl").open("a") as index:
-        index.write(json.dumps({"node": node, "dir": str(where.relative_to(base)), "kind": kind,
-                                "exit": rc, "note": note}) + "\n")
+        index.write(json.dumps({"node": node, "inner": inner,
+                                "dir": str(where.relative_to(base)), "kind": kind, "exit": rc,
+                                "note": note, "artifacts": copied}) + "\n")
     return where
 
 
@@ -666,22 +776,73 @@ def scratch_commit(hf: Path, message: str) -> None:
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True)
 
 
+def _summary_root(evidence: Path, sub: str) -> Path | None:
+    try:
+        return Path(json.loads((evidence / sub / "summary.json").read_text())["tmp_root"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def run_accept(
-    hf: Path, sub: str, evidence: Path, *args: str, env: dict[str, str] | None = None
+    hf: Path, sub: str, evidence: Path, *args: str, env: dict[str, str] | None = None,
+    timeout: float = 1800,
 ) -> tuple[int, str]:
-    """Run ``scripts/pt_accept.py <sub>`` from the scratch ``haloflow`` directory."""
+    """Run ``scripts/pt_accept.py <sub>`` from the scratch ``haloflow`` directory as an owned
+    child (R1): on timeout its group is stopped and verified empty, then postmasters under the
+    runner's recorded root are stopped and rechecked; its outputs are retained."""
 
     venv = Path(sys.executable).parent.parent
     base = child_env(**(env or {}))
     base.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
-    proc = subprocess.run(
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"accept-out-{sub}-", dir=evidence.parent))
+
+    def settle(failed: bool) -> list[Path]:
+        root = _summary_root(evidence, sub) if failed else None
+        return stop_all_under(root) if root is not None and root.exists() else []
+
+    owned = spawn_owned(
+        "pt_accept",
         [sys.executable, "-I", str(hf / "scripts" / "pt_accept.py"), sub,
          "--venv", str(venv), "--evidence", str(evidence), *args],
-        cwd=hf, env=base, capture_output=True, text=True, check=False, timeout=1800,
+        cwd=hf, env=base, out=out, tag=sub, settle=settle,
+        artifacts=lambda: [evidence / sub / "summary.json"],
     )
-    record_child("pt_accept", [str(a) for a in proc.args], str(hf), base, proc.returncode,
-                 proc.stdout, proc.stderr, tag=sub)
-    return proc.returncode, proc.stdout + proc.stderr
+    rc, stdout, stderr, _ = finish_owned(owned, timeout)
+    return rc, stdout + stderr
+
+
+def run_reach(
+    hf: Path, workflow: Path, evidence: Path, *args: str, workers: str | None,
+    timeout: float = 1800,
+) -> tuple[int, str]:
+    """Run the scratch ``scripts/gate-reachability.sh`` as an owned child (R1/R3). Its full
+    stdout/stderr, command, exit and every harness evidence file (except the cluster root)
+    are recorded for the exact node; on timeout the group is stopped and verified empty and
+    postmasters under ``<evidence>/ptroot`` are stopped and rechecked."""
+
+    venv = Path(sys.executable).parent.parent
+    env = {k: os.environ[k] for k in CARRIED_ENV if k in os.environ}
+    env["PYTHONPATH"] = os.pathsep.join([str(PLUGIN_DIR), str(TESTS)])
+    env["HALOFLOW_TEST_PT_ROOT"] = str(evidence / "ptroot")
+    (evidence / "ptroot").mkdir(parents=True, exist_ok=True)
+    if workers is not None:
+        env["HALOFLOW_TEST_WORKERS"] = workers
+    out = Path(tempfile.mkdtemp(prefix="reach-out-", dir=evidence.parent))
+
+    def settle(failed: bool) -> list[Path]:
+        return stop_all_under(evidence / "ptroot") if failed else []
+
+    owned = spawn_owned(
+        "reach",
+        ["bash", str(hf / "scripts" / "gate-reachability.sh"), *args, "--venv", str(venv),
+         "--workflow", str(workflow), "--evidence", str(evidence)],
+        cwd=hf, env=env, out=out, tag="gate-reachability", settle=settle,
+        artifacts=lambda: [evidence],
+    )
+    rc, stdout, stderr, _ = finish_owned(owned, timeout)
+    log = evidence / "gate-reachability.log"
+    return rc, (log.read_text() if log.exists() else "") + stdout + stderr
 
 
 def postmaster_running(data_dir: Path) -> bool:

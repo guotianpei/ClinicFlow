@@ -420,11 +420,16 @@ def test_scenario(tmp_path, tmp_path_factory):
 def _scenario(tmp_path: Path, sentinel: s.Sentinel, mutate: bool) -> tuple[s.Nested, Path, Path]:
     record = tmp_path / "roots.json"
     used = tmp_path / "fault-used.txt"  # outside the disposable outer basetemp
+    env = {"PT_N5_URL": sentinel.url, "PT_N5_RECORD": str(record),
+           "PT_N5_MUTATE": "1" if mutate else "0", "PT_FAULT_USED": str(used)}
+    # RED r3 (Codex fdb8be92 R3): the inner runner invocations are recorded in full under
+    # THIS node (explicit evidence context, outside the disposable outer basetemp).
+    if os.environ.get("PT_CHILD_LOG_DIR"):
+        env.update(PT_CHILD_LOG_DIR=os.environ["PT_CHILD_LOG_DIR"],
+                   PT_PARENT_NODE=s.CURRENT_NODE)
     run = s.run_nested(
         tmp_path / "outer", {"test_scenario.py": SCENARIO}, with_pt=False,
-        env={"PT_N5_URL": sentinel.url, "PT_N5_RECORD": str(record),
-             "PT_N5_MUTATE": "1" if mutate else "0", "PT_FAULT_USED": str(used)},
-        timeout=1800,
+        plugins=("ci_pytest_session", "ci_pytest_nodes", "pt_owned"), env=env, timeout=1800,
     )
     return run, record, used
 
@@ -457,38 +462,142 @@ def test_n5h_shared_root_fault_destroys_outer_marker(tmp_path: Path, sentinel: s
     assert "outer marker destroyed by a1" in run.output, run.output[-4000:]
 
 
-# ---- N5i / N5j: runner root ownership (RED r2, Codex 47c1903b F3) ------------------------
-# The scratch's serial test tampers with the runner's own root (``<basetemp>/..``) during a
-# real a1: the owner file is deleted (missing) or rewritten (mismatch). The runner must then
-# refuse to remove that root: exit 1, a line ``PT-ACCEPT: root kept: owner token <missing|
-# mismatch>: <root>``, the root and its contents left in place, nothing outside it touched.
+# ---- N5i / N5j: runner root ownership and retention (RED r2/r3, Codex 47c1903b F3,
+# ---- fdb8be92 R2) ---------------------------------------------------------------------
+# The scratch's own test runs inside the runner's root during a real a1 (serial and each
+# worker). It writes an identifiable diagnostic file (random bytes) into its own basetemp
+# under the root and records path and sha256 OUTSIDE the root and outside the scratch repo
+# (``<tmp_path>/retain-record.jsonl``). N5i: it also deletes (missing) or rewrites (mismatch)
+# ``<root>/.pt-accept-owner``; the runner must then refuse to remove that root: exit 1, a
+# line ``PT-ACCEPT: root kept: owner token <missing|mismatch>: <root>``, the root AND every
+# recorded diagnostic file kept byte-identical, nothing outside it touched. N5j: a failed
+# a1 check keeps the root and its contents and prints its path.
+# Fault ``wipe``: a test-only loader lets the real runner finish, then deletes everything
+# under each root it allocated except the owner file (a cleanup that keeps only the root
+# shell). The retention check must then report the deleted diagnostics.
 
-TAMPER = '''
+RETAIN = """
+import hashlib, json, os, secrets
 from pathlib import Path
 
 
+def _root(base):
+    return next(p for p in [base, *base.parents] if p.name.startswith("pta-"))
+
+
+def _retain(tmp_path_factory):
+    base = Path(tmp_path_factory.getbasetemp())
+    data = secrets.token_hex(32)
+    diag = base / f"retained-diag-{os.getpid()}.txt"
+    diag.write_text(data)
+    record = Path(__file__).resolve().parents[4] / "retain-record.jsonl"
+    with record.open("a") as handle:
+        handle.write(json.dumps({"root": str(_root(base)), "path": str(diag),
+                                 "sha256": hashlib.sha256(data.encode()).hexdigest()}) + "\\n")
+    return _root(base)
+"""
+
+TAMPER = RETAIN + """
+
 def test_tamper(tmp_path_factory):
-    root = Path(tmp_path_factory.getbasetemp()).parent
+    root = _retain(tmp_path_factory)
     owner = root / ".pt-accept-owner"
-    if {mode!r} == "missing":
+    if MODE == "missing":
         owner.unlink(missing_ok=True)
     else:
         owner.write_text("0" * 32 + " 1\\n")
-'''
+"""
+
+DIFFERS_RETAIN = RETAIN + """
+
+def test_differs_between_modes(tmp_path_factory):
+    _retain(tmp_path_factory)
+    assert "PYTEST_XDIST_WORKER" not in os.environ
+"""
+
+WIPE_LOADER = """
+import os, shutil, sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pt_accept_real as real  # noqa: E402
+
+_allocate = real.allocate_root
+_roots = []
 
 
+def allocate_root(base):
+    root = _allocate(base)
+    _roots.append(Path(root))
+    return root
+
+
+real.allocate_root = allocate_root
+rc = real.main(sys.argv[1:])
+if os.environ.get("PT_WIPE_USED"):
+    for root in _roots:  # INJECTED bad cleanup: contents deleted, root shell kept
+        for child in list(Path(root).iterdir()) if Path(root).exists() else []:
+            if child.name == ".pt-accept-owner":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+    with open(os.environ["PT_WIPE_USED"], "a") as handle:
+        handle.write(" ".join(str(r) for r in _roots) + "\\n")
+sys.exit(rc)
+"""
+
+
+def _retention_problems(record: Path, root: Path) -> list[str]:
+    rows = [json.loads(ln) for ln in record.read_text().splitlines()] if record.exists() else []
+    problems = []
+    if len(rows) < 2:  # premise: serial and at least one worker wrote a diagnostic
+        problems.append(f"premise: {len(rows)} diagnostic files recorded")
+    for row in rows:
+        path = Path(row["path"])
+        if Path(row["root"]).resolve() != root.resolve():
+            problems.append(f"diagnostic written outside the runner root: {path}")
+        if not path.exists():
+            problems.append(f"retained file deleted: {path}")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
+            problems.append(f"retained file changed: {path}")
+    return problems
+
+
+def _accept_with_retention(
+    tmp_path: Path, sentinel: s.Sentinel, sb: str, fault: str
+) -> tuple[int, str, Path, Path, Path]:
+    scratch = s.build_scratch(tmp_path / "scratch", sb_source=sb, runner_loader=WIPE_LOADER)
+    evidence = tmp_path / "E"
+    used = tmp_path / "wipe-used.txt"
+    extra = {"PT_WIPE_USED": str(used)} if fault == "wipe" else {}
+    rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
+                           env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url, **extra))
+    return rc, out, evidence, tmp_path / "retain-record.jsonl", used
+
+
+def _check_retention(fault: str, record: Path, root: Path, used: Path) -> None:
+    problems = _retention_problems(record, root)
+    if fault == "none":
+        assert not used.exists(), "wipe fault active in the control"
+        assert problems == [], problems
+    else:
+        assert used.exists(), "the injected wipe never ran"
+        assert any(p.startswith("retained file deleted") for p in problems), problems
+
+
+@pytest.mark.parametrize("fault", ["none", "wipe"])
 @pytest.mark.parametrize("mode", ["missing", "mismatch"])
 def test_n5i_owner_token_cleanup_refused(
-    tmp_path: Path, sentinel: s.Sentinel, mode: str
+    tmp_path: Path, sentinel: s.Sentinel, mode: str, fault: str
 ) -> None:
     _need_pg()
     assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
     keep = tmp_path / "outside-marker"
     keep.write_text("x")
-    scratch = s.build_scratch(tmp_path / "scratch", sb_source=TAMPER.format(mode=mode))
-    evidence = tmp_path / "E"
-    rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
-                           env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url))
+    sb = TAMPER.replace("MODE ==", f"{mode!r} ==")
+    rc, out, evidence, record, used = _accept_with_retention(tmp_path, sentinel, sb, fault)
     root: Path | None = None
     try:
         assert rc == 1, (rc, out[-3000:])
@@ -499,27 +608,31 @@ def test_n5i_owner_token_cleanup_refused(
         owner = root / ".pt-accept-owner"
         assert (not owner.exists()) if mode == "missing" else owner.read_text().startswith("0" * 32)
         assert keep.exists()
+        _check_retention(fault, record, root, used)
     finally:
         if root is not None and root.exists():
             s.stop_all_under(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
-def test_n5j_failed_run_keeps_its_root_and_names_it(tmp_path: Path, sentinel: s.Sentinel) -> None:
-    """A failed a1 check keeps the runner's root for diagnosis and prints its path."""
+@pytest.mark.parametrize("fault", ["none", "wipe"])
+def test_n5j_failed_run_keeps_its_root_and_names_it(
+    tmp_path: Path, sentinel: s.Sentinel, fault: str
+) -> None:
+    """A failed a1 check keeps the runner's root AND its contents for diagnosis and prints
+    its path."""
 
     _need_pg()
     assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
-    scratch = s.build_scratch(tmp_path / "scratch", differ=True)
-    evidence = tmp_path / "E"
-    rc, out = s.run_accept(scratch, "a1", evidence, "--workers", "2",
-                           env=_env(HALOFLOW_TEST_DATABASE_URL=sentinel.url))
+    rc, out, evidence, record, used = _accept_with_retention(
+        tmp_path, sentinel, DIFFERS_RETAIN, fault)
     root: Path | None = None
     try:
         assert rc == 1, (rc, out[-3000:])
         root = Path(json.loads((evidence / "a1" / "summary.json").read_text())["tmp_root"])
         assert root.exists() and (root / ".pt-accept-owner").exists(), root
         assert str(root) in out, out[-3000:]
+        _check_retention(fault, record, root, used)
     finally:
         if root is not None and root.exists():
             s.stop_all_under(root)

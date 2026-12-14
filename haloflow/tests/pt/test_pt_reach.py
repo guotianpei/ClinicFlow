@@ -11,10 +11,8 @@ row; a mismatch is logged as ``C12: ...`` and exits nonzero before any gate comm
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pt_support as s
@@ -44,7 +42,6 @@ type:
 """
 PLAIN = "def test_ok():\n    assert True\n"
 BROKEN_DURING_SPECIMEN = '''
-import os
 if os.path.exists(os.path.join(os.path.dirname(__file__), "test_c09_specimen.py")):
     raise ImportError("collection error injected while the specimen exists")
 
@@ -80,20 +77,8 @@ def _scratch(where: Path, *, broken: bool = False) -> tuple[Path, Path]:
 
 def _harness(hf: Path, workflow: Path, evidence: Path, *args: str,
              workers: str | None) -> tuple[int, str]:
-    venv = Path(sys.executable).parent.parent
-    env = {k: os.environ[k] for k in s.CARRIED_ENV if k in os.environ}
-    env["PYTHONPATH"] = os.pathsep.join([str(s.PLUGIN_DIR), str(s.TESTS)])
-    env["HALOFLOW_TEST_PT_ROOT"] = str(evidence / "ptroot")
-    (evidence / "ptroot").mkdir(parents=True, exist_ok=True)
-    if workers is not None:
-        env["HALOFLOW_TEST_WORKERS"] = workers
-    proc = subprocess.run(
-        ["bash", str(hf / "scripts" / "gate-reachability.sh"), *args, "--venv", str(venv),
-         "--workflow", str(workflow), "--evidence", str(evidence)],
-        cwd=hf, env=env, capture_output=True, text=True, check=False, timeout=1800,
-    )
-    log = evidence / "gate-reachability.log"
-    return proc.returncode, (log.read_text() if log.exists() else "") + proc.stdout + proc.stderr
+    # RED r3 (Codex fdb8be92 R1/R3): an owned child with full recorded output and artifacts.
+    return s.run_reach(hf, workflow, evidence, *args, workers=workers)
 
 
 def _need() -> None:

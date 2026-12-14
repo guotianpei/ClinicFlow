@@ -99,23 +99,37 @@ def test_n2_one_path_list() -> None:
     assert len(s.PT_PATHS) == 8
 
 
-# ---- N6: support ownership of nested children (RED r2, Codex 47c1903b F5) ---------------
-# Support self-checks (expected to pass at RED and GREEN). A real nested pytest with two
-# xdist workers records its pids and sleeps; no PT plugin and no PostgreSQL are involved.
+# ---- N6: support ownership of nested children (RED r2/r3, Codex 47c1903b F5, fdb8be92 R1) --
+# Support self-checks (expected to pass at RED and GREEN). No PT plugin and no PostgreSQL.
+# Every owned child here leaves a KEEPER descendant in its process group that IGNORES SIGTERM
+# and writes a heartbeat. xdist workers exit by themselves once their controller's channel
+# closes, and a SIGTERM-accepting grandchild dies with a group SIGTERM, so only a keeper
+# tells "the whole group was stopped and verified empty" from "the leader was joined"
+# (Codex fdb8be92 R1 reproduced exactly that gap at 994f59d).
 
-# RED r2 probe finding: xdist workers exit by themselves once the controller's channel
-# closes, so "workers gone" alone did not tell a process-group stop from a leader-only kill.
-# Each sleeper also starts a grandchild in the same process group that outlives its parent;
-# only stopping the whole group removes it.
-SLEEPER = '''
-import os, subprocess, time
+KEEPER = (
+    "import os, signal, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "open(sys.argv[2], 'w').write(str(os.getpid()))\n"
+    "while True:\n"
+    "    open(sys.argv[1], 'w').write(repr(time.time()))\n"
+    "    time.sleep(0.1)\n"
+)
+
+SLEEPER = """
+import os, subprocess, sys, time
 
 def test_sleep_{n}():
-    grandchild = subprocess.Popen(["sleep", "300"])
-    open(os.path.join(os.environ["PT_PIDS"], "g" + str(grandchild.pid)), "w").write("x")
-    open(os.path.join(os.environ["PT_PIDS"], str(os.getpid())), "w").write("x")
+    pids = os.environ["PT_PIDS"]
+    subprocess.Popen([sys.executable, "-c", {keeper!r}, os.path.join(pids, "hb-{n}"),
+                      os.path.join(pids, "k{n}")])
+    open(os.path.join(pids, "w" + str(os.getpid())), "w").write("x")
     time.sleep(300)
-'''
+"""
+
+
+def _sleeper(n: int) -> str:
+    return SLEEPER.format(n=n, keeper=KEEPER)
 
 
 def _alive(pid: int) -> bool:
@@ -128,48 +142,175 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _members(pids: Path) -> tuple[list[int], list[int]]:
+    workers = [int(p.name[1:]) for p in pids.glob("w*")]
+    keepers = [int(p.read_text()) for p in pids.glob("k*") if p.read_text()]
+    return workers, keepers
+
+
+def _heartbeats_stopped(pids: Path) -> bool:
+    import time
+
+    before = {p.name: p.read_text() for p in pids.glob("hb-*")}
+    time.sleep(0.5)
+    return before == {p.name: p.read_text() for p in pids.glob("hb-*")}
+
+
+def _assert_group_gone(pids: Path) -> None:
+    workers, keepers = _members(pids)
+    assert keepers, "premise: no keeper started"
+    s.wait_for(lambda: not any(_alive(w) for w in workers), "xdist workers gone", 30)
+    s.wait_for(lambda: not any(_alive(k) for k in keepers), "SIGTERM-ignoring keeper gone", 10)
+    assert _heartbeats_stopped(pids), "a keeper is still writing its heartbeat"
+
+
 def _sleepers(tmp_path: Path) -> tuple[s.Nested, Path]:
     assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
     pids = tmp_path / "pids"
     pids.mkdir()
     run = s.run_nested(
-        tmp_path / "w", {"test_s1.py": SLEEPER.format(n=1), "test_s2.py": SLEEPER.format(n=2)},
+        tmp_path / "w", {"test_s1.py": _sleeper(1), "test_s2.py": _sleeper(2)},
         n="2", with_pt=False, spawn=True, env={"PT_PIDS": str(pids)},
     )
-    s.wait_for(lambda: len(list(pids.iterdir())) == 4, "both sleeper workers running", 120)
+    # If this wait fails, the pt_owned finalizer reaps the registered run (N6c proves it).
+    s.wait_for(lambda: len(list(pids.glob("w*"))) == 2 and len(list(pids.glob("hb-*"))) == 2,
+               "both sleeper workers and their keepers running", 120)
     return run, pids
-
-
-def _members(pids: Path) -> tuple[list[int], list[int]]:
-    names = [p.name for p in pids.iterdir()]
-    return ([int(n) for n in names if not n.startswith("g")],
-            [int(n[1:]) for n in names if n.startswith("g")])
 
 
 def test_n6a_timeout_stops_and_joins_child_and_workers_then_removes_state(tmp_path: Path) -> None:
     run, pids = _sleepers(tmp_path)
     controller = run.extra["popen"]
-    workers, grandchildren = _members(pids)
-    assert all(_alive(w) for w in workers + grandchildren)
+    workers, keepers = _members(pids)
+    assert all(_alive(w) for w in workers + keepers)
     with pytest.raises(AssertionError, match="timed out after 2s") as info:
         s.finish_spawned(run, timeout=2)
     assert controller.poll() is not None, "controller still alive after a timeout"
-    s.wait_for(lambda: not any(_alive(w) for w in workers), "xdist workers gone", 30)
-    s.wait_for(lambda: not any(_alive(g) for g in grandchildren), "process group stopped", 10)
+    _assert_group_gone(pids)
+    assert "group killed" in str(info.value), info.value  # SIGTERM was not enough
     assert not run.basetemp.exists(), "basetemp kept after the child was joined"
     assert (run.nodes.parent / "stdout.txt").exists(), "child output not retained"
     assert str(run.nodes.parent) in str(info.value)
-    assert run not in s._OWNED
+    assert not s.is_owned(run)
 
 
 def test_n6b_finalizer_reaps_a_child_left_at_a_failed_wait(tmp_path: Path) -> None:
     run, pids = _sleepers(tmp_path)
-    workers, grandchildren = _members(pids)
-    assert run in s._OWNED  # registered at creation, before any wait
+    assert s.is_owned(run)  # registered at creation, before any wait
     reaped = s.reap_owned()
-    assert len(reaped) == 1 and ("terminated" in reaped[0] or "killed" in reaped[0]), reaped
+    assert len(reaped) == 1 and "group killed" in reaped[0], reaped
     assert run.extra["popen"].poll() is not None
-    s.wait_for(lambda: not any(_alive(w) for w in workers), "xdist workers gone", 30)
-    s.wait_for(lambda: not any(_alive(g) for g in grandchildren), "process group stopped", 10)
+    _assert_group_gone(pids)
     assert not run.basetemp.exists()
+    assert s._OWNED == []
+
+
+FAILED_SETUP = """
+import os
+from pathlib import Path
+
+import pt_support as s
+import pytest
+
+SLEEPER = {sleeper!r}
+
+
+@pytest.fixture
+def started(tmp_path):
+    pids = Path(os.environ["PT_PIDS"])
+    s.run_nested(tmp_path / "w", {{"test_s1.py": SLEEPER}}, n="2", with_pt=False,
+                 spawn=True, env={{"PT_PIDS": str(pids)}})
+    s.wait_for(lambda: len(list(pids.glob("hb-*"))) == 1, "keeper running", 120)
+    # INJECTED: a startup condition that never holds; the handle is lost with this frame.
+    s.wait_for(lambda: (pids / "never").exists(), "a startup condition that never holds", 2)
+    yield
+
+
+def test_uses_started(started):
+    pass
+"""
+
+
+def _child_log(tmp_path: Path) -> Path:
+    import os
+
+    return Path(os.environ.get("PT_CHILD_LOG_DIR") or tmp_path / "childlog")
+
+
+def test_n6c_failed_setup_wait_reaches_the_finalizer(tmp_path: Path) -> None:
+    """A real outer pytest (``-p pt_owned``) whose fixture spawns an owned child and then
+    fails a startup wait, losing the handle. The pt_owned finalizer must stop the whole
+    group (keeper included), fail the teardown naming it, and record the child's output
+    under this node."""
+
+    import json
+
+    assert s.xdist_available(), "pytest-xdist is not installed in this environment (PT dependency)"
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    logs = _child_log(tmp_path)
+    outer = s.run_nested(
+        tmp_path / "outer", {"test_failed_setup.py": FAILED_SETUP.format(sleeper=_sleeper(1))},
+        with_pt=False, plugins=("pt_owned",),
+        env={"PT_PIDS": str(pids), "PT_CHILD_LOG_DIR": str(logs),
+             "PT_PARENT_NODE": s.CURRENT_NODE},
+    )
+    assert outer.rc != 0
+    assert "timed out waiting for a startup condition that never holds" in outer.output
+    assert "children still running at teardown (stopped now)" in outer.output, outer.output[-3000:]
+    _assert_group_gone(pids)
+    rows = [json.loads(ln) for ln in (logs / "index.jsonl").read_text().splitlines()]
+    mine = [r for r in rows if r["node"] == s.CURRENT_NODE and r["inner"]
+            and r["note"].startswith("reaped:")]
+    assert len(mine) == 1, rows
+    record = logs / mine[0]["dir"]
+    assert (record / "stdout.txt").exists() and (record / "command.json").exists()
+    basetemp = next(a for a in json.loads((record / "command.json").read_text())["args"]
+                    if a.startswith("--basetemp="))
+    assert not Path(basetemp.split("=", 1)[1]).exists(), "inner basetemp kept after the reap"
+
+
+FAKE_ACCEPT = """
+import os, subprocess, sys, time
+pids = os.environ["PT_PIDS"]
+subprocess.Popen([sys.executable, "-c", {keeper!r}, os.path.join(pids, "hb-1"),
+                  os.path.join(pids, "k1")])
+time.sleep(300)
+"""
+
+FAKE_REACH = """#!/bin/bash
+{python} -c {keeper} {pids}/hb-1 {pids}/k1 &
+sleep 300
+"""
+
+
+@pytest.mark.parametrize("which", ["accept", "reach"])
+def test_n6d_runner_and_reach_timeouts_stop_their_group(tmp_path: Path, which: str) -> None:
+    """run_accept and run_reach are owned children too: a timeout stops the whole group
+    (a SIGTERM-ignoring keeper included), verifies it empty, keeps the outputs and fails
+    naming them. The scripts here are test fakes; the real runner/harness are not needed."""
+
+    import shlex
+    import sys
+
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    hf = tmp_path / "hf"
+    (hf / "scripts").mkdir(parents=True)
+    evidence = tmp_path / "E"
+    evidence.mkdir()
+    (hf / "scripts" / "pt_accept.py").write_text(FAKE_ACCEPT.format(keeper=KEEPER))
+    (hf / "scripts" / "gate-reachability.sh").write_text(FAKE_REACH.format(
+        python=shlex.quote(sys.executable), keeper=shlex.quote(KEEPER),
+        pids=shlex.quote(str(pids))))
+    with pytest.raises(AssertionError, match="timed out after 3s") as info:
+        if which == "accept":
+            s.run_accept(hf, "a1", evidence, env={"PT_PIDS": str(pids)}, timeout=3)
+        else:
+            s.run_reach(hf, tmp_path / "m01.yml", evidence, workers=None, timeout=3)
+    assert (pids / "k1").exists(), ("premise: keeper never started", str(info.value))
+    _assert_group_gone(pids)
+    assert "group killed" in str(info.value), info.value
+    out = Path(str(info.value).split("outputs retained at ", 1)[1].split(" and ", 1)[0])
+    assert (out / "stdout.txt").exists() and (out / "stderr.txt").exists()
     assert s._OWNED == []
