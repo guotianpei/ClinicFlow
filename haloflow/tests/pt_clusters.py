@@ -565,6 +565,14 @@ def bind_worker(config: pytest.Config) -> dict[str, Any]:
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     if os.environ.get(WORKER_ENV):
+        if not hasattr(config, "workerinput"):
+            # A pytest process started by a test running inside an xdist worker inherits that
+            # worker's environment (PYTEST_XDIST_WORKER, the manifest and the bound URLs) but
+            # is not itself a worker: xdist gives every real worker a ``workerinput``. It runs
+            # serially against its parent worker's cluster; PT neither binds nor opts in.
+            return
+        global _real_worker
+        _real_worker = True
         if MANIFEST_ENV not in os.environ and WORKERS_ENV not in os.environ:
             return
         try:
@@ -582,6 +590,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 _crash_finished = 0
+_real_worker = False  # set in pytest_configure for a genuine xdist worker (has workerinput)
 
 
 def _crash_spec() -> tuple[str, int] | None:
@@ -601,7 +610,8 @@ def _crash_spec() -> tuple[str, int] | None:
 def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
     global _crash_finished
     worker = os.environ.get(WORKER_ENV)
-    if not worker or CRASH_ENV not in os.environ or WORKERS_ENV not in os.environ:
+    if not _real_worker or not worker or CRASH_ENV not in os.environ \
+            or WORKERS_ENV not in os.environ:
         return
     spec = _crash_spec()
     if spec is None or spec[0] != worker:
