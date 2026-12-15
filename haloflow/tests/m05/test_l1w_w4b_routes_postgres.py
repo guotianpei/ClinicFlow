@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import re
 import sys
 import time
@@ -64,6 +65,27 @@ from psycopg import sql
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "platform"))
 import l1w_db_support as db  # noqa: E402
 import l1w_support as s  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _haloflow_loggers_enabled() -> Iterator[None]:
+    """The B3b 5a57ced fixture (as tests/synthetic/test_b4_postgres.py): re-enable
+    `haloflow.*` loggers that an earlier in-process alembic `fileConfig` disabled
+    (disable_existing_loggers=True), so these log rows do not depend on which module first
+    imported the logger. Added with eligibility E2 (CI 44581863208): the E2 unit rows import
+    the S-E scheduler state earlier in the run. Restored on exit."""
+    manager = logging.Logger.manager
+    names = [n for n, lg in list(manager.loggerDict.items())
+             if (n == "haloflow" or n.startswith("haloflow."))
+             and isinstance(lg, logging.Logger) and lg.disabled]
+    for n in names:
+        logging.getLogger(n).disabled = False
+    try:
+        yield
+    finally:
+        for n in names:
+            logging.getLogger(n).disabled = True
+
 
 pytestmark = pytest.mark.postgres
 
