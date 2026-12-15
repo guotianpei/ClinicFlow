@@ -1403,8 +1403,13 @@ def test_b3b_d1b_held_body_stream_is_counted(inst: b3.Install) -> None:
     """A (Codex v1r1; mutant 14c): a request whose response body is held by the client
     (send parked) keeps the in-flight count at 1; the http step waits for it; released within
     t_http, the stop drains normally."""
+    calls: list[tuple[Any, ...]] = []
+
     async def body() -> tuple[int, int, Any]:
-        async with bb.running(inst) as (lc, app):
+        # F4 (PT GREEN, Codex 599b40ff): a row-local HTTP drain budget (bound [1, 10]) and a
+        # recording fatal_exit, so a missed budget fails this row instead of ending the process.
+        async with bb.running(inst, config=b3.mod("lifecycle").LifecycleConfig(t_http=10),
+                              fatal_exit=lambda *a: calls.append(a)) as (lc, app):
             hold = asyncio.Event()
             req = asyncio.create_task(bb.asgi(app, "GET", "/synthetic/session",
                                               headers=bb.get_headers(), hold_body=hold))
@@ -1418,6 +1423,7 @@ def test_b3b_d1b_held_body_stream_is_counted(inst: b3.Install) -> None:
             return during, r.status, result
 
     during, status, result = run(body())
+    assert calls == [], calls
     assert during == 1 and status == 200 and result.disposition == "drained"
 
 
