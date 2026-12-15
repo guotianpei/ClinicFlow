@@ -172,7 +172,20 @@ def test_i3_shared_cluster_negative_control_collides(tmp_path: Path, pt_root: Pa
     assert sorted(r["role_created"] for r in results) == [False, True], results
     role_errors = [r["role_error"] for r in results if r["role_error"]]
     assert len(role_errors) == 1, results
-    assert role_errors[0].startswith("DuplicateObject") and "already exists" in role_errors[0]
+    # F3 (GREEN amendment, Codex 9aec45b9): two backends racing CREATE ROLE on one cluster
+    # collide in one of two forms, both real: DuplicateObject if the winner committed before the
+    # loser's name check, UniqueViolation on pg_authid_rolname_index if the loser waited on the
+    # winner's uncommitted row. The recorded exception class name and text decide.
+    error = role_errors[0]
+    collided = (
+        error.startswith("DuplicateObject: ")
+        and 'role "pt_i1_same_name" already exists' in error
+    ) or (
+        error.startswith("UniqueViolation: ")
+        and '"pg_authid_rolname_index"' in error
+        and "Key (rolname)=(pt_i1_same_name) already exists" in error
+    )
+    assert collided, results
     assert sorted(r["lock_ok"] for r in results) == [False, True], results
     holder = next(r for r in results if r["lock_ok"])
     assert holder["max_waiting"] >= 1 and holder["blocking_seen"], results
