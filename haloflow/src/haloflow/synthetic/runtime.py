@@ -193,11 +193,17 @@ class SyntheticRuntime:
         from haloflow.synthetic.provision import check_state
 
         assert self._state_dir is not None
-        with StateDir(self._state_dir).locked() as st:
+        voice = self.profile == "voice"
+        with StateDir(self._state_dir).locked(wait_s=1.0 if voice else 0.0) as st:
             current = st.read()
             if current is None:
                 raise SyntheticRefused("STATE_MISSING")
             check_state(current)
+            if voice and current == {**self.state, "runtime": {"first_epoch": self.epoch}}:
+                # VB1 CP7b F1: a concurrent voice start of the same install at the same epoch
+                # wrote this exact marker first; adopt it (K_V decides which lifespan runs).
+                self.state = current
+                return
             if current != self.state:
                 raise SyntheticRefused("STATE_DIVERGED", ("state_changed",))
             marked = dict(current)

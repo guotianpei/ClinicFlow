@@ -38,7 +38,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -173,6 +173,16 @@ def pg_bin() -> Path:
     return path
 
 
+def pg_ctl_start_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """Child environment for `pg_ctl start` only (a copy; the parent environment is untouched).
+
+    Homebrew PostgreSQL 17 on macOS refuses to start ("postmaster became multithreaded during
+    startup") when LC_ALL is unset, which is the case under the environment-isolated pin rows.
+    A nonempty LC_ALL is kept as is; an absent or empty one becomes "C". initdb is not affected.
+    """
+    return {**environ, "LC_ALL": environ.get("LC_ALL") or "C"}
+
+
 @dataclass
 class PgCluster:
     """A per-case cluster. Socket only. Superuser `postgres`, `trust` locally unless `scram`."""
@@ -216,7 +226,8 @@ class PgCluster:
                  str(self.root / "log"), "-o",
                  f"-c listen_addresses='{self.listen}'"
                  f" -c unix_socket_directories={self.sock}"
-                 f" -p {self.port}", "start"], capture_output=True)
+                 f" -p {self.port}", "start"], capture_output=True,
+                env=pg_ctl_start_env(os.environ))
             if started.returncode == 0:
                 break
             errors.append(f"port {self.port}: exit {started.returncode}")

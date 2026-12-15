@@ -17,6 +17,7 @@ than ERROR in setup (the class-B red rule from part A, Codex packet-v1 review P1
 
 from __future__ import annotations
 
+import logging
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -32,6 +33,31 @@ import sa_support  # noqa: E402
 import sb_support  # noqa: E402
 from m05_harness import M05Install  # noqa: E402
 from staff_support import StaffInstall  # noqa: E402
+
+#: VB1 loggers (CP7a R13 emitters). Only these are re-enabled by the fixture below.
+_VB1_LOGGERS = ("haloflow.m05.vb_booking", "haloflow.synthetic.vb_wiring")
+
+
+@pytest.fixture(autouse=True)
+def _vb1_loggers_enabled() -> Iterator[None]:
+    """Re-enable the two VB1 loggers if an earlier in-process alembic run disabled them.
+
+    alembic/env.py calls `fileConfig(alembic.ini)`, whose default disable_existing_loggers=True
+    disables every logger that already exists when a migration runs. Since CP7a the VB1
+    modules create their loggers at import, so every install after that import silences them,
+    and a positive log row (CP7a LG/SIM rows, the T26 capture control) fails while a negative
+    one would pass vacuously. This is the established precedent (test_sj_postgres J12,
+    tests/synthetic test_b3b/test_b4/test_el4 `_haloflow_loggers_enabled`), narrowed to the
+    two VB1 loggers. The previous state is restored on exit. It changes no production code."""
+    loggers = [logging.getLogger(n) for n in _VB1_LOGGERS]
+    before = [lg.disabled for lg in loggers]
+    for lg in loggers:
+        lg.disabled = False
+    try:
+        yield
+    finally:
+        for lg, was in zip(loggers, before, strict=True):
+            lg.disabled = was
 
 
 @pytest.fixture
