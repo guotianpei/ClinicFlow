@@ -17,6 +17,12 @@ list of ``{"path", "class", "action"}``:
   stale-stopped   lock free, nothing running, older than D: removed (rechecked first).
   stopped         lock free, nothing running, younger than D: kept.
   unknown         prefixed but no readable ``invocation.json``: refused.
+  unknown-status  some data dir's ``pg_ctl status`` is neither running (0) nor stopped (3):
+                  refused, nothing deleted (an undeterminable state is not a shutdown).
+
+A recorded short socket root (``socket_root``) is deleted only together with its invocation
+and only if its ``pt-owner.json`` names this invocation's token and directory and it is a
+real directory directly in /tmp; otherwise the invocation is refused and kept whole.
 
 Liveness is the lock only (no pid or age inference). No pid is ever signalled directly.
 Exit 0 after classifying; 2 on a usage error.
@@ -38,6 +44,7 @@ from typing import Any
 
 PREFIX = "haloflow-pt-"
 SOCKET_PREFIX = "haloflow-pts-"
+SOCKET_OWNER_FILE = "pt-owner.json"  # written by tests/pt_clusters.py next to the sockets
 
 
 def parse_duration(text: str) -> float:
@@ -67,14 +74,61 @@ def lock_held(lock: Path) -> bool:
         return False
 
 
-def running(data_dir: Path) -> bool:
+def status(data_dir: Path) -> str:
+    """``stopped`` (no postmaster.pid, or pg_ctl status exit 3), ``running`` (exit 0) or
+    ``unknown`` (anything else). R1 (Codex 3f8b0974): unknown is never treated as stopped."""
+
     if not (data_dir / "postmaster.pid").exists():
-        return False
+        return "stopped"
     proc = subprocess.run(
         [str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "status"],
         capture_output=True, text=True, check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode == 0:
+        return "running"
+    if proc.returncode == 3:
+        return "stopped"
+    return "unknown"
+
+
+def running(data_dir: Path) -> bool:
+    return status(data_dir) == "running"
+
+
+def not_stopped(dirs: list[Path]) -> dict[str, str]:
+    return {str(d): st for d in dirs if (st := status(d)) != "stopped"}
+
+
+def socket_problem(inv: Path, info: dict[str, Any], token: str) -> str | None:
+    """None when the recorded short socket root (if any) may be deleted with ``inv``.
+
+    R2 (Codex 3f8b0974): ownership, not a name prefix. The path must be an absolute, real
+    (non-symlink) directory directly in /tmp named ``haloflow-pts-*`` whose ``pt-owner.json``
+    names this invocation's token and directory. An already absent root is accepted."""
+
+    sock = info.get("socket_root")
+    if sock is None:
+        return None
+    if not isinstance(sock, str) or not os.path.isabs(sock):
+        return f"socket_root {sock!r} is not an absolute path"
+    path = Path(sock)
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_dir():
+        return f"socket_root {sock} is not a real directory"
+    if not path.name.startswith(SOCKET_PREFIX):
+        return f"socket_root {sock} is not named {SOCKET_PREFIX}*"
+    if path.resolve().parent != Path("/tmp").resolve():
+        return f"socket_root {sock} is not directly in /tmp"
+    try:
+        owner = json.loads((path / SOCKET_OWNER_FILE).read_text())
+    except (OSError, ValueError) as exc:
+        return f"socket_root {sock}: no readable {SOCKET_OWNER_FILE}: {exc}"
+    if not isinstance(owner, dict) or owner.get("token") != token:
+        return f"socket_root {sock} belongs to another invocation (token differs)"
+    if owner.get("invocation") != str(inv.resolve()):
+        return f"socket_root {sock} names invocation {owner.get('invocation')!r}"
+    return None
 
 
 def data_dirs(inv: Path, info: dict[str, Any]) -> list[Path]:
@@ -114,12 +168,16 @@ def owner_check(inv: Path, data_dir: Path, token: str) -> str | None:
 
 
 def remove(inv: Path, info: dict[str, Any]) -> None:
-    """Remove the invocation directory and its recorded short socket directory, if any."""
+    """Remove the invocation directory and its recorded short socket directory. Callers have
+    checked ``socket_problem`` first; it is checked again here, before anything is deleted."""
 
-    shutil.rmtree(inv)
+    problem = socket_problem(inv, info, str(info.get("token")))
+    if problem is not None:
+        raise RuntimeError(problem)
     sock = info.get("socket_root")
-    if isinstance(sock, str) and Path(sock).name.startswith(SOCKET_PREFIX):
-        shutil.rmtree(sock, ignore_errors=True)
+    if isinstance(sock, str) and Path(sock).is_dir():
+        shutil.rmtree(sock)
+    shutil.rmtree(inv)
 
 
 def stop(data_dir: Path) -> None:
@@ -141,19 +199,27 @@ def classify(inv: Path, older_than: float, stop_orphans: bool) -> list[dict[str,
     if lock_held(inv / "controller.lock"):
         return [out("live", "untouched")]
     dirs = data_dirs(inv, info)
-    live = [d for d in dirs if running(d)]
+    states = {d: status(d) for d in dirs}
+    unknown = [str(d) for d, st in states.items() if st == "unknown"]
+    if unknown:
+        # R1: an undeterminable postmaster state is not proof of shutdown.
+        return [out("unknown-status", "refused", unknown=unknown)]
+    live = [d for d, st in states.items() if st == "running"]
     if live:
         if not stop_orphans:
             return [out("orphan-running", "refused", running=[str(d) for d in live])]
         reasons = {str(d): r for d in live if (r := owner_check(inv, d, token)) is not None}
         if reasons:
             return [out("orphan-running", "refused", reasons=reasons)]
+        problem = socket_problem(inv, info, token)
+        if problem is not None:
+            return [out("orphan-running", "refused", reason=problem)]
         for d in live:
             stop(d)
         result = [out("orphan-running", "stopped", stopped=[str(d) for d in live])]
-        still = [d for d in dirs if running(d)]
-        if still or lock_held(inv / "controller.lock"):
-            result.append(out("orphan-running", "refused", running=[str(d) for d in still]))
+        left = not_stopped(dirs)
+        if left or lock_held(inv / "controller.lock"):
+            result.append(out("orphan-running", "refused", not_stopped=left))
             return result
         remove(inv, info)
         result.append(out("orphan-running", "removed"))
@@ -161,9 +227,14 @@ def classify(inv: Path, older_than: float, stop_orphans: bool) -> list[dict[str,
     age = time.time() - float(info.get("created_at", 0))
     if age < older_than:
         return [out("stopped", "kept", age_seconds=round(age, 1))]
-    # Recheck immediately before deletion: nothing running, lock still free.
-    if any(running(d) for d in dirs) or lock_held(inv / "controller.lock"):
-        return [out("stale-stopped", "refused", reason="changed during check")]
+    problem = socket_problem(inv, info, token)
+    if problem is not None:
+        # R2: validated before anything (including the diagnosis metadata) is deleted.
+        return [out("stale-stopped", "refused", reason=problem)]
+    # Recheck immediately before deletion: everything affirmatively stopped, lock still free.
+    left = not_stopped(dirs)
+    if left or lock_held(inv / "controller.lock"):
+        return [out("stale-stopped", "refused", reason="changed during check", not_stopped=left)]
     remove(inv, info)
     return [out("stale-stopped", "removed", age_seconds=round(age, 1))]
 

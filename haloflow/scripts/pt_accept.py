@@ -406,6 +406,44 @@ def report(hf: Path, out: Path, head: str, rc: int) -> tuple[int, dict[str, Any]
     return proc.returncode, data, (proc.stdout + proc.stderr).strip()
 
 
+def teardown_problems(evidence_path: Path, label: str) -> list[str]:
+    """R1 (Codex 3f8b0974): a parallel child passes only if its controller recorded a
+    complete teardown: ``ok`` true, removed, nothing still running, no unknown status."""
+
+    try:
+        evidence = json.loads(evidence_path.read_text())
+    except (OSError, ValueError) as exc:
+        return [f"{label}: PT evidence unreadable: {exc}"]
+    teardown = evidence.get("teardown") if isinstance(evidence, dict) else None
+    if not isinstance(teardown, dict):
+        return [f"{label}: no teardown record in the PT evidence"]
+    problems: list[str] = []
+    if teardown.get("ok") is not True or teardown.get("removed") is not True:
+        problems.append(f"{label}: teardown not complete: ok={teardown.get('ok')!r}, "
+                        f"removed={teardown.get('removed')!r}")
+    for key in ("still_running", "unknown"):
+        value = teardown.get(key)
+        if value != []:
+            problems.append(f"{label}: teardown {key}={value!r}")
+    return problems
+
+
+def root_cluster_problems(root: Root) -> list[str]:
+    """Every data dir under the runner root that still has a postmaster.pid, with its
+    ``pg_ctl status`` class. Under ``pg/`` (PT invocations) any PID file is a problem; a
+    test-owned cluster elsewhere in the root is one unless affirmatively stopped (exit 3)."""
+
+    problems: list[str] = []
+    for pid_file in sorted(root.path.rglob("postmaster.pid")):
+        data_dir = pid_file.parent
+        proc = run([str(pg_bin() / "pg_ctl"), "-D", str(data_dir), "status"])
+        state = {0: "running", 3: "stopped"}.get(proc.returncode, "unknown")
+        under_pg = (root.path / "pg") in data_dir.parents
+        if under_pg or state != "stopped":
+            problems.append(f"{data_dir}: postmaster.pid present, status {state}")
+    return problems
+
+
 def run_checks(hf: Path, out: Path, head: str, result: dict[str, Any], label: str,
                workers: int | None, expect_ignored_url: bool) -> tuple[list[tuple[str, str]], str]:
     """Per-run checks; returns (failures, reporter status)."""
@@ -441,6 +479,7 @@ def run_checks(hf: Path, out: Path, head: str, result: dict[str, Any], label: st
                 failures.append(("xdist", f"{label}: workers {sorted(meta.get('workers', {}))}, "
                                  f"{len(digests)} collection digests, "
                                  f"problems {meta.get('problems')}"))
+        failures += [("teardown", p) for p in teardown_problems(out / "pt-evidence.json", label)]
         if expect_ignored_url:
             try:
                 evidence = json.loads((out / "pt-evidence.json").read_text())
@@ -480,9 +519,35 @@ def finish(root: Root, failures: list[tuple[str, str]], summary: dict[str, Any],
     return not failures
 
 
-def remove_root(root: Root) -> None:
-    if root.owner_problem() is None:
-        shutil.rmtree(root.path)
+def remove_root(root: Root) -> bool:
+    """Delete the runner root only if it is ours AND no cluster under it is running, unknown
+    or (under pg/) left with a PID file. R1 (Codex 3f8b0974): the owner token proves
+    ownership, not that processes stopped. Returns True when the root was removed."""
+
+    if root.owner_problem() is not None:
+        say(f"PT-ACCEPT: root kept: owner token {root.owner_problem()}: {root.path}")
+        return False
+    problems = root_cluster_problems(root)
+    if problems:
+        for problem in problems:
+            say(f"PT-ACCEPT: root kept: cluster left: {problem}")
+        return False
+    shutil.rmtree(root.path)
+    return True
+
+
+def release_root(root: Root, summary: dict[str, Any], summary_path: Path) -> bool:
+    """The last step of a passing subcommand: remove the root (rechecked there); if it must
+    be kept, the subcommand fails and its summary says so. Runs before an A1 reference is
+    published, so a kept root never comes with a successful reference."""
+
+    if remove_root(root):
+        return True
+    summary["failures"] = [*summary.get("failures", []),
+                           {"check": "root_release", "detail": f"root kept: {root.path}"}]
+    summary["result"] = "failed"
+    write_json(summary_path, summary)
+    return False
 
 
 def cmd_a1(hf: Path, venv: Path, evidence: Path, workers: list[int]) -> int:
@@ -541,8 +606,11 @@ def cmd_a1(hf: Path, venv: Path, evidence: Path, workers: list[int]) -> int:
         for d in identity_diff(start_identity, end_identity)
     ]
     summary["identity"] = start_identity
+    failures += [("clusters_left", p) for p in root_cluster_problems(root)]
     ok = finish(root, failures, summary, a1 / "summary.json")
     if not ok:
+        return 1
+    if not release_root(root, summary, a1 / "summary.json"):
         return 1
     reference = {
         "schema": REFERENCE_SCHEMA,
@@ -561,7 +629,6 @@ def cmd_a1(hf: Path, venv: Path, evidence: Path, workers: list[int]) -> int:
     for path in a1.rglob("*"):
         if path.is_file():
             path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-    remove_root(root)
     say(f"PT-ACCEPT: a1 passed; reference sha256 {digest}")
     return 0
 
@@ -655,10 +722,12 @@ def cmd_a2(hf: Path, venv: Path, evidence: Path, ref_path: Path, digest: str) ->
     if diff:
         summary["identity_match"] = False
         failures += [("identity", f"changed during a2: {d}") for d in diff]
+    failures += [("clusters_left", p) for p in root_cluster_problems(root)]
     ok = finish(root, failures, summary, a2 / "summary.json")
     if not ok:
         return 1
-    remove_root(root)
+    if not release_root(root, summary, a2 / "summary.json"):
+        return 1
     say(f"PT-ACCEPT: a2 passed; {len(modules)} modules")
     return 0
 
@@ -726,10 +795,13 @@ def cmd_a3(hf: Path, venv: Path, evidence: Path, ref_path: Path, digest: str,
         failures.append(("clusters_left", f"postmaster.pid still present: {left}"))
     diff = identity_diff(reference.get("identity", {}), identity(hf, venv))
     failures += [("identity", f"changed during a3: {d}") for d in diff]
+    failures += [("teardown", p) for p in teardown_problems(a3 / "pt-evidence.json", "a3")]
+    failures += [("clusters_left", p) for p in root_cluster_problems(root)]
     ok = finish(root, failures, summary, a3 / "summary.json")
     if not ok:
         return 1
-    remove_root(root)
+    if not release_root(root, summary, a3 / "summary.json"):
+        return 1
     say(f"PT-ACCEPT: a3 passed; crash detected ({len(named)} entries), comparator exit 2")
     return 0
 

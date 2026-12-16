@@ -71,6 +71,7 @@ PORT_RANGE = (20000, 29999)
 START_ATTEMPTS = 3
 MIN_SERVER_VERSION = 170000
 SOCKET_PREFIX = "haloflow-pts-"
+SOCKET_OWNER_FILE = "pt-owner.json"  # R2: binds a short socket root to its invocation
 # sun_path size (including the terminating NUL): 104 on macOS/BSD, 108 on Linux.
 SOCKET_PATH_LIMIT = 104 if sys.platform == "darwin" else 108
 
@@ -206,7 +207,7 @@ def _stop_cluster(data_dir: str, mode: str = "fast") -> bool:
         [str(_pg_bin() / "pg_ctl"), "-D", data_dir, "-m", mode, "-w", "-t", "60", "stop"],
         capture_output=True, text=True, check=False,
     )
-    if _running(data_dir):
+    if _status(data_dir) != "stopped":
         subprocess.run(
             [str(_pg_bin() / "pg_ctl"), "-D", data_dir, "-m", "immediate", "-w", "stop"],
             capture_output=True, text=True, check=False,
@@ -214,12 +215,24 @@ def _stop_cluster(data_dir: str, mode: str = "fast") -> bool:
     return True
 
 
-def _running(data_dir: str) -> bool:
+def _status(data_dir: str) -> str:
+    """``running`` (pg_ctl status exit 0), ``stopped`` (exit 3, the documented "no server
+    running") or ``unknown`` (any other result, e.g. an unreadable PID file). R1 (Codex
+    3f8b0974): an inability to determine the state is never treated as stopped."""
+
     proc = subprocess.run(
         [str(_pg_bin() / "pg_ctl"), "-D", data_dir, "status"],
         capture_output=True, text=True, check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode == 0:
+        return "running"
+    if proc.returncode == 3:
+        return "stopped"
+    return "unknown"
+
+
+def _running(data_dir: str) -> bool:
+    return _status(data_dir) == "running"
 
 
 def _admin_url(entry: dict[str, Any], dbname: str = "postgres") -> str:
@@ -328,6 +341,11 @@ class Invocation:
         probe = self.dir / "w0" / f".s.PGSQL.{PORT_RANGE[1]}"
         if len(os.fsencode(str(probe))) + 1 > SOCKET_PATH_LIMIT:
             self.socket_root: Path | None = Path(tempfile.mkdtemp(prefix=SOCKET_PREFIX, dir="/tmp"))
+            # R2: the short root names its owner; pt_clean deletes it only on a token match.
+            _write_json_atomic(
+                self.socket_root / SOCKET_OWNER_FILE,
+                {"token": self.token, "invocation": str(self.dir.resolve())},
+            )
         else:
             self.socket_root = None
 
@@ -415,15 +433,24 @@ class Invocation:
             for data_dir in self.data_dirs:
                 if Path(data_dir).exists() and _stop_cluster(data_dir):
                     stopped.append(data_dir)
-            still = [d for d in self.data_dirs if Path(d).exists() and _running(d)]
+            # R1 (Codex 3f8b0974): only affirmatively stopped clusters allow removal; a
+            # running or undeterminable one keeps the whole invocation (and its socket root)
+            # for diagnosis and explicit recovery, and the teardown is recorded as failed.
+            status = {d: _status(d) for d in self.data_dirs if Path(d).exists()}
+            still = [d for d, st in status.items() if st == "running"]
+            unknown = [d for d, st in status.items() if st == "unknown"]
             bind_log = self.bind_log()
             removed = False
-            if not still:
+            if not still and not unknown:
                 shutil.rmtree(self.dir, ignore_errors=True)
                 removed = not self.dir.exists()
-                if self.socket_root is not None:
+                if removed and self.socket_root is not None:
                     shutil.rmtree(self.socket_root, ignore_errors=True)
-            self.teardown = {"stopped": stopped, "removed": removed, "still_running": still}
+                    removed = not self.socket_root.exists()
+            self.teardown = {
+                "stopped": stopped, "removed": removed, "still_running": still,
+                "unknown": unknown, "ok": removed and not still and not unknown,
+            }
             target = os.environ.get(EVIDENCE_ENV)
             if target:
                 evidence = {
@@ -459,6 +486,24 @@ def _close_invocation() -> None:
     inv, _INVOCATION = _INVOCATION, None
     if inv is not None:
         inv.close()
+
+
+def close_and_report(inv: Invocation, session: Any) -> bool:
+    """Close ``inv``; on a failed teardown print a ``PT:`` line and make the pytest session
+    fail (exit 3, INTERNAL_ERROR). Returns True when the teardown succeeded. R1 (Codex
+    3f8b0974): a retained invocation is never reported as a clean run."""
+
+    inv.close()
+    teardown = inv.teardown or {}
+    if teardown.get("ok") is True:
+        return True
+    print(
+        f"PT: teardown failed; invocation kept at {inv.dir}: still running "
+        f"{teardown.get('still_running')}, status unknown {teardown.get('unknown')}",
+        file=sys.stderr,
+    )
+    session.exitstatus = pytest.ExitCode.INTERNAL_ERROR
+    return False
 
 
 def start_controller(count: int) -> Invocation:
@@ -562,26 +607,52 @@ def bind_worker(config: pytest.Config) -> dict[str, Any]:
 # ---------------------------------------------------------------------- hooks -----------
 
 
+def _parallel_requested(config: pytest.Config) -> bool:
+    """True when this process would start xdist workers (``-n`` or ``--tx`` with a dist
+    mode); ``-n auto``/``logical`` raise the usual usage error."""
+
+    if _requested_workers(config) is not None:
+        return True
+    try:
+        tx = config.getoption("tx")
+        dist = config.getoption("dist")
+    except ValueError:
+        return False
+    return bool(tx) and dist != "no"
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    if os.environ.get(WORKER_ENV):
-        if not hasattr(config, "workerinput"):
-            # A pytest process started by a test running inside an xdist worker inherits that
-            # worker's environment (PYTEST_XDIST_WORKER, the manifest and the bound URLs) but
-            # is not itself a worker: xdist gives every real worker a ``workerinput``. It runs
-            # serially against its parent worker's cluster; PT neither binds nor opts in.
-            return
+    if hasattr(config, "workerinput"):
+        # A genuine xdist worker (xdist gives every real worker a ``workerinput``). R3 (Codex
+        # 3f8b0974): it must bind its own manifest entry; missing binding metadata is a
+        # refusal, never a silent unbound run.
         global _real_worker
         _real_worker = True
-        if MANIFEST_ENV not in os.environ and WORKERS_ENV not in os.environ:
-            return
         try:
             sys.modules[__name__].bind_worker(config)
         except PTError as exc:
             raise _usage(str(exc)) from exc
         return
+    if os.environ.get(WORKER_ENV):
+        # A pytest process started by a test running inside an xdist worker inherits that
+        # worker's environment (PYTEST_XDIST_WORKER, the manifest and the bound URLs) but is
+        # not itself a worker. Serially it runs against its parent worker's cluster and PT
+        # neither binds nor opts in (F1). R3: it may never start workers of its own on that
+        # inherited environment; a nested parallel run needs a clean environment and its own
+        # opted-in invocation.
+        if _parallel_requested(config):
+            raise _usage(
+                f"a parallel run (-n/--tx) with an inherited {WORKER_ENV}="
+                f"{os.environ[WORKER_ENV]!r} is refused: it would start workers without an "
+                "invocation of its own; start nested parallel runs from a clean environment"
+            )
+        return
     count = _opt_in(config)
     if count is None:
+        if _parallel_requested(config):
+            # R3: ``--tx`` starts real workers without ``-n``; they would have no invocation.
+            raise _usage(f"--tx workers require -n <N> with {WORKERS_ENV}=<N> (opt-in)")
         if CRASH_ENV in os.environ:
             raise _usage(f"{CRASH_ENV} is set but this is not an opted-in parallel run")
         return
@@ -619,6 +690,21 @@ def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
     _crash_finished += 1
     if _crash_finished >= spec[1]:
         os.kill(os.getpid(), signal.SIGKILL)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_sessionfinish(session: pytest.Session) -> Any:
+    """Close the controller's invocation after every other sessionfinish implementation
+    (xdist's node teardown included), so a failed teardown can still fail the session
+    (R1). Unconfigure and atexit stay the backstop for interrupted runs."""
+
+    global _INVOCATION
+    try:
+        return (yield)
+    finally:
+        inv, _INVOCATION = _INVOCATION, None
+        if inv is not None:
+            close_and_report(inv, session)
 
 
 @pytest.hookimpl(trylast=True)
