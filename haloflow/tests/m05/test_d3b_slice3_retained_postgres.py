@@ -155,9 +155,11 @@ def test_u12_cumulative_scope_budget_spans_v2_and_v3_identities(
     f3 = b.failure(inst, str(rows[2][0]))
     assert (f3["next_due_at"] - f3["failed_at"]).total_seconds() == 900
     assert b.staff_work(inst, ref) == []
-    b.advance(inst, payer, 899)
+    # F5 (PT GREEN): av_now() is clock_timestamp() + offset, so real time keeps running; the
+    # not-yet-due check sits 60 s before the due time (was 1 s), the eligible step at it.
+    b.advance(inst, payer, 840)
     assert run(inst, payer, ref, key) == "retry_not_due"
-    b.advance(inst, payer, 1)
+    b.advance(inst, payer, 60)
     assert run(inst, payer, ref, key) == "failed:transient"             # fourth: eligible
     rows = b.attempts_of(inst, ref)
     assert [r[1] for r in rows] == ["failed"] * 4

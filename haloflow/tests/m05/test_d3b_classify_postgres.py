@@ -238,10 +238,12 @@ def test_d3b_b08_transient_twice_then_ok(install: b.D3BInstall) -> None:
     assert gap(f2) == 300
     assert b.budget(inst, ref)["used"] == 2
 
-    b.advance(inst, payer, 299)
+    # F5 (PT GREEN): av_now() is clock_timestamp() + offset, so real time keeps running; the
+    # not-yet-due check sits 60 s before the due time (was 1 s), the eligible step at it.
+    b.advance(inst, payer, 240)
     assert run(inst, payer, ref, key, b.W1) == "retry_not_due"
     assert len(ids(inst, ref)) == 2
-    b.advance(inst, payer, 1)
+    b.advance(inst, payer, 60)
     assert run(inst, payer, ref, key, b.W1) == "settled"
     rows = b.attempts_of(inst, ref)
     assert [r[1] for r in rows] == ["failed", "failed", "settled"]
