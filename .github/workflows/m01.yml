@@ -181,7 +181,7 @@ jobs:
       - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py scripts/pt_clean.py scripts/pt_accept.py tests/pt_clusters.py tests/rf tests/cs tests/pt
       # The FULL set. No -m "not postgres" here: the service above exists for these.
       # gate-reachability: test
-      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs tests/pt -q -rA
+      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs tests/pt -n 4 --dist loadfile --max-worker-restart=0 -q -rA
         id: pytest
         # The JUnit report, the session record (ci/ci_pytest_session.py: pytest's
         # own final exit status and collected count) and the node record
@@ -192,6 +192,7 @@ jobs:
         # two plugins, the manifest and the CS modules (ci_select_mode, ci_resolve,
         # ci_identity, scope-map.json): no pytest hooks, unique names, nothing shadowed.
         env:
+          HALOFLOW_TEST_WORKERS: "4"
           PYTHONPATH: ${{ github.workspace }}/haloflow/ci
           CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
           CI_PYTEST_NODES_FILE: ${{ runner.temp }}/verify-evidence/pytest/nodes.json
@@ -269,8 +270,8 @@ jobs:
       matrix:
         include:
           - {rows: lint-type, part: full}
-          - {rows: test-ci, part: a}
-          - {rows: test-ci, part: b}
+          - {rows: test-ci, part: a, workers: "4"}
+          - {rows: test-ci, part: b, workers: "4"}
           - {rows: test-make, part: a}
           - {rows: test-make, part: b}
           - {rows: test-unit, part: full}
@@ -358,7 +359,18 @@ jobs:
           sudo apt-get install -y postgresql-17
           /usr/lib/postgresql/17/bin/postgres --version
           echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
-      - run: >-
+      - if: ${{ matrix.rows == 'test-ci' }}
+        env:
+          HALOFLOW_TEST_WORKERS: ${{ matrix.workers }}
+        run: >-
+          scripts/gate-reachability.sh
+          --rows "${{ matrix.rows }}"
+          --part "${{ matrix.part }}"
+          --venv "$VENV"
+          --workflow ../.github/workflows/m01.yml
+          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}-${{ matrix.part }}"
+      - if: ${{ matrix.rows != 'test-ci' }}
+        run: >-
           scripts/gate-reachability.sh
           --rows "${{ matrix.rows }}"
           --part "${{ matrix.part }}"
