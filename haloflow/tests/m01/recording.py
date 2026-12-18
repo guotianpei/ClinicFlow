@@ -277,6 +277,8 @@ SHIPPED_CONTROLLED_EDGES = Answer(
         ("haloflow_staff_owner", "haloflow_migrator", True, False, False),
         # L-1W W3a: haloflow_support is a USAGE-only profile; its 008 edge is declared.
         ("haloflow_support", "haloflow_migrator", True, False, False),
+        # vbc P1a section 6 (Codex ALIGN): the controlled-test role's 010 edge is declared.
+        ("haloflow_vbc_controlled", "haloflow_migrator", True, False, False),
     ),
 )
 

@@ -309,6 +309,46 @@ async def test_l4_bad_signature_is_401_without_parse(
     assert spy.messages == [], "the handler ran on an unauthenticated body"
 
 
+def _l4b_cases() -> list[tuple[str, list[tuple[bytes, bytes]]]]:
+    ts = str(NOW_MS)
+    good = _sign(KEY, ts, MINIMAL).encode("ascii")
+    ct = (b"content-type", b"application/json")
+    cl = (b"content-length", str(len(MINIMAL)).encode("ascii"))
+    return [
+        ("no-signature", [ct, (b"x-timestamp", ts.encode()), cl]),
+        ("no-timestamp", [ct, (b"x-signature", good), cl]),
+        ("neither", [ct, cl]),
+        ("empty-signature", [ct, (b"x-timestamp", ts.encode()), (b"x-signature", b""), cl]),
+        ("empty-timestamp", [ct, (b"x-timestamp", b""), (b"x-signature", good), cl]),
+        ("duplicate-signature-bad-first", [ct, (b"x-timestamp", ts.encode()),
+                                           (b"x-signature", b"0" * 64), (b"x-signature", good), cl]),
+        ("duplicate-signature-bad-last", [ct, (b"x-timestamp", ts.encode()),
+                                          (b"x-signature", good), (b"x-signature", b"0" * 64), cl]),
+        ("duplicate-timestamp", [ct, (b"x-timestamp", ts.encode()), (b"x-timestamp", ts.encode()),
+                                 (b"x-signature", good), cl]),
+    ]
+
+
+@pytest.mark.parametrize("case", _l4b_cases(), ids=lambda c: c[0])
+async def test_l4b_missing_empty_or_repeated_auth_headers_are_401_without_parse(
+    app: Starlette, spy: Spy, parse_spy: list[bytes],
+    case: tuple[str, list[tuple[bytes, bytes]]],
+) -> None:
+    """L4b (Codex 64ad70ea: M01 names missing signatures). A request whose signature or timestamp
+    header is absent, empty or repeated is 401; the parser and the handler are never reached.
+    The control (the same body, both headers once) must be 200 first, so a missing route fails
+    the control. Red cause: the stub app has no route, the control gets 404."""
+    control = await _post_signed(app, MINIMAL)
+    assert control.status == 200, f"control: the real route must answer 200, got {control.status}"
+    parse_spy.clear()
+    before = len(spy.messages)
+    _, headers = case
+    r = await _asgi(app, "POST", ROUTE, headers, [MINIMAL])
+    assert r.status == 401, r.status
+    assert parse_spy == [], "parse ran before the authentication check"
+    assert len(spy.messages) == before, "the handler ran on an unauthenticated body"
+
+
 # ---------------------------------------------------------------- L5
 
 

@@ -2692,6 +2692,7 @@ async def test_cp9_migrator_createrole_is_refused_without_execution_roles(attrib
                     "haloflow_m05_owner",
                     "haloflow_staff_owner",
                     "haloflow_support",  # L-1W W3a: USAGE-only profile
+                    "haloflow_vbc_controlled",  # vbc P1a section 6: USAGE-only profile
                 )
             ]
 
@@ -2750,6 +2751,7 @@ async def test_cp9_safe_migrator_is_actually_read_without_execution_roles():
                     "haloflow_m05_owner",
                     "haloflow_staff_owner",
                     "haloflow_support",  # L-1W W3a: USAGE-only profile
+                    "haloflow_vbc_controlled",  # vbc P1a section 6: USAGE-only profile
                 )
             ]
 
