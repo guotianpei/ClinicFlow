@@ -1,0 +1,93 @@
+"""Connected booking P1a (vbc): the pure contract, pinned. SYNTHETIC ONLY, no database.
+
+These rows pass at red by design: `vbc_contract` holds only constants and the two pure functions
+`client_op_id` and `end_kind_for_report`, and the red packet freezes them here so a later change
+fails a test.
+
+- K1 `client_op_id`: an independent known-answer vector (computed with `openssl dgst -sha256` over
+  the 24-byte material `vapi-call-0001` 0x1f `tc-book-1`); the separator is part of the material
+  (no concatenation collision); the value fits VB1's accepted form (a JSON string of 1-128
+  characters, `vb_units.py` table CHECK and `_BOOK_INTENT_BODY`) and is ASCII.
+- K2 `end_kind_for_report`: exactly two reasons map to `done`; every other value, an unknown value
+  and none map to `disconnect`.
+- K3 the completion predicates and the state, pause-point and tool tables are the exact sets the
+  design (v1r3 section 2b) fixes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+
+import pytest
+
+from haloflow.m05 import vbc_contract as k
+
+K1_PCID = "vapi-call-0001"
+K1_TCID = "tc-book-1"
+#: openssl dgst -sha256 of b"vapi-call-0001\x1ftc-book-1" (24 bytes), recorded 2026-12-18:
+#: 93992a7ba3e82b2c7d34e5998e08a4e89099d68e88d014e6b7f36a47b1a90588
+K1_EXPECTED = "vbc-93992a7ba3e82b2c7d34e5998e08a4e89099d68e"
+
+
+def test_vbc_k1_client_op_id_known_answer_vector() -> None:
+    assert k.client_op_id(K1_PCID, K1_TCID) == K1_EXPECTED
+
+
+def test_vbc_k1_vector_matches_its_recorded_material() -> None:
+    """Guards the literal: the recorded hex is sha256 of exactly the 24-byte material."""
+    material = K1_PCID.encode() + b"\x1f" + K1_TCID.encode()
+    assert len(material) == 24
+    assert "vbc-" + hashlib.sha256(material).hexdigest()[:40] == K1_EXPECTED
+
+
+def test_vbc_k1_separator_prevents_concatenation_collisions() -> None:
+    assert k.client_op_id("ab", "c") != k.client_op_id("a", "bc")
+    assert k.client_op_id("call", "tc") != k.client_op_id("tc", "call")
+
+
+def test_vbc_k1_deterministic_and_distinct_per_tool_call() -> None:
+    assert k.client_op_id(K1_PCID, K1_TCID) == k.client_op_id(K1_PCID, K1_TCID)
+    assert k.client_op_id(K1_PCID, "tc-book-2") != k.client_op_id(K1_PCID, K1_TCID)
+    assert k.client_op_id("vapi-call-0002", K1_TCID) != k.client_op_id(K1_PCID, K1_TCID)
+
+
+@pytest.mark.parametrize("pcid,tcid", [(K1_PCID, K1_TCID), ("x" * 512, "y" * 512),
+                                       ("appel-é", "日本")])
+def test_vbc_k1_value_fits_vb1_accepted_form(pcid: str, tcid: str) -> None:
+    out = k.client_op_id(pcid, tcid)
+    assert re.fullmatch(r"vbc-[0-9a-f]{40}", out), out
+    assert 1 <= len(out) <= 128 and out.isascii()
+
+
+@pytest.mark.parametrize("reason", sorted(k.REPORT_DONE_REASONS))
+def test_vbc_k2_done_reasons(reason: str) -> None:
+    assert k.end_kind_for_report(reason) == "done"
+
+
+@pytest.mark.parametrize("reason", [None, "", "silence-timed-out", "customer-did-not-answer",
+                                    "pipeline-error", "Customer-Ended-Call", "customer-ended-call ",
+                                    "assistant-forwarded-call", "unknown-new-reason"])
+def test_vbc_k2_every_other_reason_is_disconnect(reason: str | None) -> None:
+    assert k.end_kind_for_report(reason) == "disconnect"
+
+
+def test_vbc_k2_done_reason_table_is_exact() -> None:
+    assert frozenset({"customer-ended-call", "assistant-ended-call"}) == k.REPORT_DONE_REASONS
+
+
+def test_vbc_k3_completion_predicates_are_exact() -> None:
+    assert frozenset({"HANDOFF"}) == k.HANDOFF_DONE
+    assert frozenset({"END_RECORDED", "SESSION_ENDED", "HANDOFF", "BOOKED"}) == k.END_DONE
+    for not_done in ("HANDOFF_QUEUED", "TEMPORARILY_UNAVAILABLE", "SESSION_CLOSED", "REFUSED"):
+        assert not_done not in k.HANDOFF_DONE and not_done not in k.END_DONE
+
+
+def test_vbc_k3_state_tool_and_pause_tables_are_exact() -> None:
+    assert k.BINDING_STATES == ("BOUND", "ENDING", "ENDED")
+    assert k.LEDGER_STATES == ("CLAIMED", "DONE", "RECOVERY_PENDING", "RECOVERED")
+    assert k.TOOLS == ("lookup", "verify", "availability", "book", "decline", "handoff")
+    assert k.ALLOWED_EVENTS == ("tool-calls", "status-update", "end-of-call-report")
+    assert k.PAUSE_POINTS == ("before_claim", "after_claim", "after_effect",
+                              "after_recovery_pending", "after_handoff_return",
+                              "before_end_begin")
