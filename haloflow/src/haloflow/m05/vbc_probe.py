@@ -53,8 +53,11 @@ Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C
   stays RESULT_UNKNOWN) and later new bookings stay refused "UNRECONCILED". Cancelling the
   RESULT_UNKNOWN record itself is refused `ProbeRefused("NO_RESULT")` (it has no result
   appointment id) with no request. While any open record or any uncertain cancellation is
-  outstanding, every cancel of a record that passes the record checks is refused
-  `ProbeRefused("UNRECONCILED")` before any request.
+  outstanding (alone, or together with RESULT_UNKNOWN holds: the presence of a RESULT_UNKNOWN
+  hold never lifts another hold), every cancel of a record that passes the record checks is
+  refused `ProbeRefused("UNRECONCILED")` before any request (not even the read-back GET, and
+  cancel never reconciles an open record first, whatever `slot_ref_becomes_appointment_ref`
+  says) and the ledger stays byte-identical.
 - Restart: every record without a result is reconciled before any new booking. Slot id and
   appointment id are DISTINCT identifiers. Only when `slot_ref_becomes_appointment_ref` is True
   (a capability gated on P1b evidence, default False) may reconciliation read back
@@ -81,7 +84,19 @@ Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C
       "outcome"}`: "CANCELLED" only for HTTP 200 with a JSON object body whose "status" is
       "cancelled"; any other reply (non-200, unparseable body, other shape) or a transport
       error (lost response: connect error, timeout) records "CANCEL_UNKNOWN" and raises
-      `ProbeRefused("CANCEL_UNKNOWN")`.
+      `ProbeRefused("CANCEL_UNKNOWN")`. The result line is fsynced BEFORE `cancel` returns
+      (success) and before it raises "CANCEL_UNKNOWN" (inconclusive reply);
+  (7) result persistence failure after the PUT (the append or the fsync of (6) raises): the
+      cancel request has already happened, so `cancel` raises `ProbeRefused("CANCEL_UNKNOWN")`
+      whatever the reply was (never a success return, never a claim of durable completion),
+      sends NO second PUT, and the runner keeps that operation as CANCEL_UNKNOWN IN MEMORY for
+      the rest of its life: in the same process it holds exactly like a recorded uncertain
+      cancellation (every new booking and every cancel refused "UNRECONCILED", `reconcile_open`
+      sends nothing), even if the ledger file happens to read otherwise. Recovery after restart
+      relies on the durable intent of (4): with no result line on disk the state is
+      "CANCEL_PENDING" (held, never resent); if a result line did reach the disk its outcome is
+      read as written. No exact on-disk state is promised after a failed fsync. The original
+      booking record, result appointment id and "BOOKED" outcome are never altered.
   `ProvenanceLedger.cancel_state(op)` is None (no cancel entry), "CANCEL_PENDING" (intent without
   result, e.g. a crash between (4) and (6)), "CANCELLED" or "CANCEL_UNKNOWN". PENDING and UNKNOWN
   are uncertain cancellations: unresolved writes that hold (above), are never treated as

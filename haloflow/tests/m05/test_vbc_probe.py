@@ -29,9 +29,12 @@ P4  Cancel only on a full read-back of the RESULT appointment id; never sent to 
     Cancellation durability: read-back GET, then a durable (fsynced) cancel_intent, then the
     PUT, then a cancel_result; append/fsync failure sends no PUT ("LEDGER"); a lost or
     inconclusive reply is CANCEL_UNKNOWN, held, never resent and never CANCELLED; the booking
-    record/result is never overwritten. Section 9 cleanup: a DIFFERENT conclusively BOOKED record
-    may be cancelled during a RESULT_UNKNOWN hold (same gate, intent and read-back), never the
-    held record, and later bookings stay refused.
+    record/result is never overwritten. The cancel_result is fsynced before cancel returns or
+    raises; a result append/fsync failure after the PUT is CANCEL_UNKNOWN, held in memory and on
+    restart, never retried. Section 9 cleanup: a DIFFERENT conclusively BOOKED record may be
+    cancelled during a RESULT_UNKNOWN-only hold (same gate, intent and read-back), never the held
+    record, and later bookings stay refused; with any open booking or uncertain cancellation
+    (alone or mixed with RESULT_UNKNOWN) every cancel is refused before any request.
 Red for every P1-P4 test: SCAFFOLDING (ProvenanceLedger / ProbeRunner raise
 NotImplementedError("VBC skeleton")).
 """
@@ -1028,15 +1031,18 @@ PUT_A900_CANCEL = ("PUT", f"{BASE}/appointments/{APPT}/cancel")
 
 class FsyncRecorder:
     """Injected ledger fsync: performs the real fsync, then snapshots the ledger bytes, so a test
-    can tell what was durable at each fsync. `fail=True` raises an injected OSError instead."""
+    can tell what was durable at each fsync. `fail=True` raises an injected OSError instead;
+    `fail_when(bytes_on_disk)` raises only for the fsync calls it selects (e.g. the one whose
+    file already holds the cancel_result line)."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.snapshots: list[bytes] = []
         self.fail = False
+        self.fail_when: Callable[[bytes], bool] | None = None
 
     def __call__(self, fd: int) -> None:
-        if self.fail:
+        if self.fail or (self.fail_when is not None and self.fail_when(self.path.read_bytes())):
             raise OSError(5, "injected fsync failure")
         os.fsync(fd)
         self.snapshots.append(self.path.read_bytes())
@@ -1251,6 +1257,131 @@ def test_p4_persisted_cancel_pending_holds_and_is_never_resent(
     assert after.outcome("op-1") == "BOOKED"
 
 
+# ---------------------------------------------------------------- P4 cancel result durability
+
+RESULT_REPLIES: list[tuple[str, Callable[[httpx.Request], httpx.Response] | None, str]] = [
+    ("cancelled", None, "CANCELLED"),
+    ("http-503", lambda _r: httpx.Response(503, json={"error": "unavailable"}), "CANCEL_UNKNOWN"),
+    ("connect-error", _lost_connect, "CANCEL_UNKNOWN"),
+    ("wrong-shape", lambda _r: httpx.Response(200, json={"status": "pending"}), "CANCEL_UNKNOWN"),
+]
+
+
+@pytest.mark.parametrize("reply", RESULT_REPLIES, ids=lambda c: c[0])
+def test_p4_cancel_result_is_fsynced_before_cancel_returns(
+    tmp_path: Path, rec: Recorder,
+    reply: tuple[str, Callable[[httpx.Request], httpx.Response] | None, str],
+) -> None:
+    """SCAFFOLDING at red: ProvenanceLedger raises NotImplementedError. Step (6): the
+    cancel_result line is fsynced before `cancel` returns (CANCELLED) and before it raises
+    "CANCEL_UNKNOWN" (inconclusive reply): the LAST fsync snapshot taken by the injected fsync
+    equals the final ledger bytes, which end with exactly the intent and the result line. A
+    result appended with an ordinary write/close and no fsync leaves the last snapshot at the
+    intent and fails here."""
+    _, handler, outcome = reply
+    cfg = _writes(tmp_path)
+    _booked(cfg, _record("op-1"))
+    before = _ledger_bytes(cfg)
+    fsync = FsyncRecorder(cfg.ledger_path)
+    rec.cancel_reply = handler
+    runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path, fsync=fsync))
+    if outcome == "CANCELLED":
+        runner.cancel("op-1")
+    else:
+        with pytest.raises(ProbeRefused) as refused:
+            runner.cancel("op-1")
+        assert refused.value.reason == "CANCEL_UNKNOWN"
+    assert rec.requests == [GET_A900, PUT_A900_CANCEL]
+    lines = _appended(cfg, before)
+    assert [ln["kind"] for ln in lines] == ["cancel_intent", "cancel_result"]
+    assert lines[1]["outcome"] == outcome
+    assert fsync.snapshots, "nothing was fsynced"
+    assert fsync.snapshots[-1] == _ledger_bytes(cfg), (
+        "the cancel_result line was not fsynced before cancel returned")
+
+
+class FailingCancelResultAppend(ProvenanceLedger):
+    """A ledger whose cancel-RESULT append fails after the PUT; the intent append works."""
+
+    def append_cancel_result(self, operation_id: str, outcome: str) -> None:
+        raise OSError(28, "injected cancel-result append failure")
+
+
+def _holds_cancel_result(data: bytes) -> bool:
+    """Select the fsync whose file already holds a cancel_result line (not the intent fsync)."""
+    return json.dumps(vbc_probe.CANCEL_RESULT_KIND).encode() in data
+
+
+RESULT_FAILURE_REPLIES: list[tuple[str, Callable[[httpx.Request], httpx.Response] | None]] = [
+    ("reply-cancelled", None),
+    ("reply-503", lambda _r: httpx.Response(503, json={"error": "unavailable"})),
+]
+
+
+@pytest.mark.parametrize("reply", RESULT_FAILURE_REPLIES, ids=lambda c: c[0])
+@pytest.mark.parametrize("failure", ["append", "fsync"])
+def test_p4_cancel_result_persistence_failure_after_put_is_cancel_unknown_and_held(
+    tmp_path: Path, rec: Recorder, failure: str,
+    reply: tuple[str, Callable[[httpx.Request], httpx.Response] | None],
+) -> None:
+    """SCAFFOLDING at red: ProvenanceLedger raises NotImplementedError. Step (7): the PUT was
+    sent, then the cancel_result append (or its fsync) fails. Whatever the reply,
+    ProbeRefused("CANCEL_UNKNOWN") (never a success return); exactly one cancel PUT, no retry.
+    The SAME runner then holds in memory even if the file reads CANCELLED: reconcile_open sends
+    nothing, a repeated cancel of op-1 and a cancel of a different BOOKED op-2 are refused
+    "UNRECONCILED", a new booking is refused "UNRECONCILED", all with no request. The booking
+    of op-1 is unchanged. Recovery: with no result line on disk (append failure) a fresh ledger
+    reads CANCEL_PENDING and a restarted runner holds the same way; after an fsync failure no
+    exact on-disk state is pinned beyond the durable intent (state is not None)."""
+    cfg = _writes(tmp_path)
+    rec.appointments["A-902"] = {**READBACK, "appointmentid": "A-902"}
+    _booked(cfg, _record("op-1"))
+    _booked(cfg, _record("op-2", slot_id="S-050"), "A-902")
+    before = _ledger_bytes(cfg)
+    if failure == "append":
+        ledger: ProvenanceLedger = FailingCancelResultAppend(cfg.ledger_path)
+    else:
+        fsync = FsyncRecorder(cfg.ledger_path)
+        fsync.fail_when = _holds_cancel_result
+        ledger = ProvenanceLedger(cfg.ledger_path, fsync=fsync)
+    rec.cancel_reply = reply[1]
+    runner = _runner(cfg, rec, ledger)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.cancel("op-1")
+    assert refused.value.reason == "CANCEL_UNKNOWN"
+    assert rec.requests == [GET_A900, PUT_A900_CANCEL]
+    assert runner.reconcile_open() == 0
+    assert len(rec.seen) == 2, rec.requests
+    for op in ("op-1", "op-2"):
+        with pytest.raises(ProbeRefused) as again:
+            runner.cancel(op)
+        assert again.value.reason == "UNRECONCILED"
+        assert len(rec.seen) == 2, rec.requests
+    with pytest.raises(ProbeRefused) as booking:
+        runner.book(_book("op-next", slot="S-200"))
+    assert booking.value.reason == "UNRECONCILED"
+    assert len(rec.seen) == 2, rec.requests
+    assert rec.cancels() == [PUT_A900_CANCEL]
+    assert _ledger_bytes(cfg)[:len(before)] == before
+    after = ProvenanceLedger(cfg.ledger_path)
+    assert after.find("op-1") == (_record("op-1"), APPT)
+    assert after.outcome("op-1") == "BOOKED"
+    assert after.find("op-next") is None
+    state = after.cancel_state("op-1")
+    assert state is not None, "the durable cancel intent was lost"
+    if failure == "append":
+        assert state == "CANCEL_PENDING"
+        restarted = _runner(cfg, rec, after)
+        assert restarted.reconcile_open() == 0
+        with pytest.raises(ProbeRefused) as again_after_restart:
+            restarted.cancel("op-1")
+        assert again_after_restart.value.reason == "UNRECONCILED"
+        with pytest.raises(ProbeRefused) as booking_after_restart:
+            restarted.book(_book("op-next", slot="S-200"))
+        assert booking_after_restart.value.reason == "UNRECONCILED"
+        assert len(rec.seen) == 2, rec.requests
+
+
 # ---------------------------------------------------------------- P4 cleanup during a hold
 
 #: A conclusively BOOKED record (result A-900, its own slot) that is NOT the held record.
@@ -1372,3 +1503,67 @@ def test_p4_cancel_of_the_result_unknown_record_itself_refused(
     after = ProvenanceLedger(cfg.ledger_path)
     assert after.outcome("op-unknown") == "RESULT_UNKNOWN"
     assert after.cancel_state("op-unknown") is None
+
+
+# ---------------------------------------------------------------- P4 cleanup boundary
+
+#: (id, a RESULT_UNKNOWN hold, an open booking, an uncertain cancellation of another record).
+HOLD_MIXES: list[tuple[str, bool, bool, str | None]] = [
+    ("open", False, True, None),
+    ("cancel-pending", False, False, "CANCEL_PENDING"),
+    ("unknown+open", True, True, None),
+    ("unknown+cancel-pending", True, False, "CANCEL_PENDING"),
+    ("unknown+cancel-unknown", True, False, "CANCEL_UNKNOWN"),
+]
+
+
+def _seed_holds(ledger: ProvenanceLedger, unknown: bool, open_: bool, cancel: str | None) -> None:
+    """Write the holds through `ledger`. Bait ids exist in the Recorder for every slot, so a
+    runner that reconciled or read back anything first would send a request."""
+    if unknown:
+        ledger.append_intent(_record("op-unknown", slot_id="S-400"))
+        ledger.append_result("op-unknown", None, "RESULT_UNKNOWN")
+    if open_:
+        ledger.append_intent(_record("op-open", slot_id="S-300"))
+    if cancel is not None:
+        ledger.append_intent(_record("op-c", slot_id="S-500"))
+        ledger.append_result("op-c", "A-905", "BOOKED")
+        ledger.append_cancel_intent("op-c", "A-905")
+        if cancel == "CANCEL_UNKNOWN":
+            ledger.append_cancel_result("op-c", "CANCEL_UNKNOWN")
+
+
+@pytest.mark.parametrize("mix", HOLD_MIXES, ids=lambda m: m[0])
+@CAPABILITY
+@RESTART
+def test_p4_cancel_refused_while_an_open_or_uncertain_hold_is_outstanding(
+    tmp_path: Path, rec: Recorder, mix: tuple[str, bool, bool, str | None],
+    capability: bool, reopen: bool,
+) -> None:
+    """SCAFFOLDING at red: ProvenanceLedger raises NotImplementedError. Negative boundary of the
+    cleanup exception: op-booked is conclusively BOOKED (A-900) and its read-back would fully
+    match, so only the hold can refuse it. With a DIFFERENT open booking, an uncertain
+    cancellation of another record, or either of those together with a RESULT_UNKNOWN hold (a
+    RESULT_UNKNOWN hold never lifts another hold), the cancel is refused "UNRECONCILED" with
+    ZERO requests (not even the read-back GET; cancel never reconciles the open record first,
+    even with the capability True and a matching slot bait) and the ledger is byte-identical;
+    op-booked keeps no cancel state. Same ledger object, or a reopened one."""
+    _, unknown, open_, cancel = mix
+    cfg = _writes(tmp_path, slot_ref_becomes_appointment_ref=capability)
+    for bait in ("S-300", "S-400", "S-500", "A-905"):
+        rec.appointments[bait] = {**READBACK, "appointmentid": bait}
+    ledger = ProvenanceLedger(cfg.ledger_path)
+    ledger.append_intent(CLEANUP)
+    ledger.append_result("op-booked", APPT, "BOOKED")
+    _seed_holds(ledger, unknown, open_, cancel)
+    before = _ledger_bytes(cfg)
+    runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path) if reopen else ledger)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.cancel("op-booked")
+    assert refused.value.reason == "UNRECONCILED"
+    assert rec.seen == [], rec.requests
+    assert _ledger_bytes(cfg) == before
+    after = ProvenanceLedger(cfg.ledger_path)
+    assert after.cancel_state("op-booked") is None
+    assert after.find("op-booked") == (CLEANUP, APPT)
+    assert after.outcome("op-booked") == "BOOKED"
