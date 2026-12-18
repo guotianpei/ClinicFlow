@@ -279,7 +279,13 @@ class _SharedFixtureSetupCounter:
         yield
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    # PT (parallel tests): one disposable cluster per xdist worker; inert unless opted in.
+    import pt_clusters
+
+    if not config.pluginmanager.has_plugin("pt-clusters"):
+        config.pluginmanager.register(pt_clusters, "pt-clusters")
     if not config.pluginmanager.has_plugin("cp2-2a-f01-counter"):
         config.pluginmanager.register(_SharedFixtureSetupCounter(), "cp2-2a-f01-counter")
 

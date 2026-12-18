@@ -22,7 +22,8 @@
     "haloflow/pyproject.toml",
     "haloflow/Makefile",
     "haloflow/alembic.ini",
-    ".github/**"
+    ".github/**",
+    "haloflow/tests/synthetic/b2_support.py"
   ],
   "scoped": [
     {

@@ -191,6 +191,7 @@ class PgCluster:
     port: int = field(default_factory=lambda: 50000 + secrets.randbelow(10000))
     scram: bool = False
     listen: str = ""           # an extra TCP listen address (trust from exactly that /32)
+    attempts: int = 0          # pg_ctl start attempts made (PT D1: at most START_ATTEMPTS)
 
     @property
     def data(self) -> Path:
@@ -202,6 +203,7 @@ class PgCluster:
 
     def start(self, *, target: str | None = TARGET_DB) -> PgCluster:
         bin_ = pg_bin()
+        check_socket_path(self.sock)
         self.sock.mkdir(mode=0o700, parents=True)
         auth = ["--auth-local=scram-sha-256", "--pwfile", str(self._pwfile())] if self.scram \
             else ["-A", "trust"]
@@ -210,12 +212,32 @@ class PgCluster:
         if self.listen:
             with (self.data / "pg_hba.conf").open("a") as hba:
                 hba.write(f"host all all {self.listen}/32 trust\n")
-        subprocess.run([str(bin_ / "pg_ctl"), "-D", str(self.data), "-w", "-l",
-                        str(self.root / "log"), "-o",
-                        f"-c listen_addresses='{self.listen}'"
-                        f" -c unix_socket_directories={self.sock}"
-                        f" -p {self.port}", "start"], check=True, capture_output=True,
-                       env=pg_ctl_start_env(os.environ))
+        # PT D1: with a TCP listen address the port is bind-checked on that actual address
+        # (not a reservation), and a start failure retries with a new candidate, at most
+        # START_ATTEMPTS times in total; then the case fails (never skips).
+        limit = START_ATTEMPTS if self.listen else 1
+        errors: list[str] = []
+        for attempt in range(1, limit + 1):
+            if self.listen:
+                self.port = candidate_port(self.listen)
+            self.attempts = attempt
+            started = subprocess.run(
+                [str(bin_ / "pg_ctl"), "-D", str(self.data), "-w", "-l",
+                 str(self.root / "log"), "-o",
+                 f"-c listen_addresses='{self.listen}'"
+                 f" -c unix_socket_directories={self.sock}"
+                 f" -p {self.port}", "start"], capture_output=True,
+                env=pg_ctl_start_env(os.environ))
+            if started.returncode == 0:
+                break
+            errors.append(f"port {self.port}: exit {started.returncode}")
+            if not self.listen:
+                raise subprocess.CalledProcessError(
+                    started.returncode, started.args, started.stdout, started.stderr)
+        else:
+            raise AssertionError(
+                f"b2 cluster on {self.listen} did not start after {START_ATTEMPTS} attempts: "
+                + "; ".join(errors))
         if target:
             with self.connect("postgres") as c:
                 c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(target)))
@@ -241,6 +263,36 @@ class PgCluster:
 
     def connect(self, db: str = TARGET_DB, **kw: Any) -> psycopg.Connection[Any]:
         return psycopg.connect(self.dsn(db, **kw), autocommit=True)
+
+
+START_ATTEMPTS: Final = 3
+# sun_path size (including the terminating NUL): 104 on macOS/BSD, 108 on Linux.
+SOCKET_PATH_LIMIT: Final = 104 if sys.platform == "darwin" else 108
+
+
+def check_socket_path(sock: Path) -> None:
+    """PT (P2): fail before initdb, naming the limit, when the socket path cannot fit."""
+
+    longest = len(os.fsencode(str(sock / ".s.PGSQL.65535"))) + 1
+    if longest > SOCKET_PATH_LIMIT:
+        raise AssertionError(
+            f"socket path length {longest} exceeds the platform limit {SOCKET_PATH_LIMIT}: "
+            f"{sock} (use a shorter --basetemp)")
+
+
+def candidate_port(listen: str) -> int:
+    """A random port in 50000-59999 that binds on ``listen`` now (PT D1; not a reservation)."""
+    import socket
+
+    for _ in range(100):
+        port = 50000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind((listen, port))
+            except OSError:
+                continue
+        return port
+    raise AssertionError(f"no bindable candidate port on {listen}")
 
 
 @contextmanager

@@ -32,6 +32,7 @@ EXEC_JOBS = FULL_JOBS + [ADVISORY_JOB]
 T, HD, BS, W = "d" * 40, "c" * 40, "b" * 40, "a" * 40
 RUN_ID, ATTEMPT = "31337", "3"
 OK_RESULTS = {j: "success" for j in ["resolve", *FULL_JOBS]}
+PT_JOB, PT_INPUT = "pt-equivalence", "pt_equivalence"  # PT GREEN, advisory (Codex 19765cc5)
 
 
 def steps(job: str) -> list[dict[str, Any]]:
@@ -230,9 +231,12 @@ def test_cs_wf01_triggers() -> None:
 
 def test_cs_wf02_dispatch_inputs() -> None:
     inputs = workflow()["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"pr", "head"}
+    # PT GREEN (Codex 19765cc5 R1): the one addition is the optional PT equivalence switch.
+    assert set(inputs) == {"pr", "head", PT_INPUT}
     for k in ("pr", "head"):
         assert inputs[k]["required"] == "true" and inputs[k]["type"] == "string"
+    pt = inputs[PT_INPUT]
+    assert (pt["required"], pt["type"], pt["default"]) == ("false", "boolean", "false")
 
 
 def test_cs_wf03_resolve_job_and_needs() -> None:
@@ -242,7 +246,38 @@ def test_cs_wf03_resolve_job_and_needs() -> None:
     assert "ci/ci_resolve.py" in text and "pytest" not in text
     for j in EXEC_JOBS:
         assert "resolve" in needs(j), j
-    assert set(jobs()) == set(EXEC_JOBS) | {"resolve", "verify-m01-all"}
+    assert set(jobs()) == set(EXEC_JOBS) | {"resolve", "verify-m01-all", PT_JOB}
+    # PT GREEN (Codex 19765cc5 R1): the advisory PT job needs resolve only, is outside the
+    # aggregate, and records no CS identity.
+    assert needs(PT_JOB) == ["resolve"]
+    assert PT_JOB not in needs("verify-m01-all")
+    pt_text = json.dumps(jobs()[PT_JOB])
+    for marker in ("cs-identity", "cs-full-identity", "ci_identity.py"):
+        assert marker not in pt_text, marker
+
+
+PT_GUARD_EVENTS = ["workflow_dispatch", "pull_request", "push"]
+PT_GUARD_INPUTS: list[bool | None] = [True, False, None]  # None: the input is absent
+PT_GUARD_MODES = ["FULL", "SCOPED", "NONE", "STALE", ""]
+
+
+def pt_guard(event: str, pt_input: bool | None, mode: str) -> bool:
+    c = ctx(mode=mode, event=event)
+    inputs: dict[str, Any] = dict(c["inputs"])
+    if pt_input is not None:
+        # also set on pull_request/push, so the event predicate is exercised on its own
+        inputs[PT_INPUT] = pt_input
+    c["inputs"] = inputs
+    return gh_expr.truthy(gh_expr.evaluate(jobs()[PT_JOB]["if"], c))
+
+
+@pytest.mark.parametrize("mode", PT_GUARD_MODES)
+@pytest.mark.parametrize("pt_input", PT_GUARD_INPUTS)
+@pytest.mark.parametrize("event", PT_GUARD_EVENTS)
+def test_cs_wf03d_pt_equivalence_guard(event: str, pt_input: bool | None, mode: str) -> None:
+    """45 contexts: the PT job runs only for a dispatch with the input true on a FULL resolve."""
+    want = event == "workflow_dispatch" and pt_input is True and mode == "FULL"
+    assert pt_guard(event, pt_input, mode) is want
 
 
 def test_cs_wf03b_resolve_outputs_map_to_the_resolver_step() -> None:
@@ -483,13 +518,45 @@ def _markers(text: str) -> dict[str, str]:
     return out
 
 
+def _add(line: str, *edits: tuple[str, str]) -> str:
+    for anchor, replacement in edits:
+        assert line.count(anchor) == 1, (anchor, line)
+        line = line.replace(anchor, replacement)
+    return line
+
+
+PT_SCRIPTS = " scripts/pt_clean.py scripts/pt_accept.py"
+
+
+D7_WORKERS = "4"  # PT D7 (design v2, Codex ALIGN 0025e684; N=4 from the 1bb3c88 timings)
+D7_PARALLEL = f" -n {D7_WORKERS} --dist loadfile --max-worker-restart=0"
+
+
 def test_cs_wf09_gate_commands_only_gain_tests_cs() -> None:
+    """CS added tests/cs; PT GREEN (Codex 19765cc5 R1) adds exactly tests/pt, tests/pt_clusters.py
+    and the two PT scripts. PT D7 (CP0 D7) adds exactly the parallel options after tests/pt on
+    the test line. Every baseline token stays, in order."""
     old = _markers(BASELINE.read_text(encoding="utf-8"))
     new = _markers(WORKFLOW.read_text(encoding="utf-8"))
     assert set(new) == set(old) == {"lint", "type", "test"}
-    assert new["lint"] == old["lint"].replace(" tests/rf ", " tests/rf tests/cs ")
-    assert new["type"] == old["type"].replace(" tests/rf", " tests/rf tests/cs")
-    assert new["test"] == old["test"].replace(" tests/rf ", " tests/rf tests/cs ")
+    assert new["lint"] == _add(
+        old["lint"],
+        (" tests/rf ", " tests/rf tests/cs tests/pt tests/pt_clusters.py "),
+        (" scripts/ci_compare_nodes.py ", f" scripts/ci_compare_nodes.py{PT_SCRIPTS} "),
+    )
+    assert new["type"] == _add(
+        old["type"],
+        (
+            " scripts/ci_compare_nodes.py tests/rf",
+            f" scripts/ci_compare_nodes.py{PT_SCRIPTS}"
+            " tests/pt_clusters.py tests/rf tests/cs tests/pt",
+        ),
+    )
+    assert new["test"] == _add(
+        old["test"],
+        (" tests/rf ", " tests/rf tests/cs tests/pt "),
+        (" tests/pt -q ", f" tests/pt{D7_PARALLEL} -q "),
+    )
     for k in ("lint", "type", "test"):
         assert new[k] != old[k]
 
@@ -566,3 +633,98 @@ def test_cs_wf15_advisory_job_gates(tmp_path: Path) -> None:
     _, _, declared = exec_step(tmp_path, ADVISORY_JOB, pyt[0], c)
     assert declared["SCOPED_PATHS"] == '["tests/m02","tests/m05"]'
     assert any("scripts/ci_compare_nodes.py" in run_of(s) for s in st)
+
+
+# --- WF16-WF17: PT D7 gate opt-in (CP0 D7, v2r1 R3.3; design v2, Codex ALIGN 0025e684) ---------
+#
+# The worker count reaches pytest (gate) and gate-reachability.sh C12 (reach) only through
+# HALOFLOW_TEST_WORKERS. It must be "4" exactly on the verify-m01 gate step and on the two
+# --rows test-ci reach entries, and ABSENT (not empty) everywhere else: the serial Make and
+# mutation paths, and the other four reach entries (C12 refuses an empty value there).
+
+WORKERS_VAR = "HALOFLOW_TEST_WORKERS"
+REACH = "verify-m01-reach"
+REACH_MATRIX = [
+    {"rows": "lint-type", "part": "full"},
+    {"rows": "test-ci", "part": "a", "workers": D7_WORKERS},
+    {"rows": "test-ci", "part": "b", "workers": D7_WORKERS},
+    {"rows": "test-make", "part": "a"},
+    {"rows": "test-make", "part": "b"},
+    {"rows": "test-unit", "part": "full"},
+]
+
+
+def gate_test_index(st: list[dict[str, Any]]) -> int:
+    """Index in ``st`` (verify-m01's steps) of the step whose run is the line under the
+    `# gate-reachability: test` marker."""
+    line = _markers(WORKFLOW.read_text(encoding="utf-8"))["test"].removeprefix("- run: ")
+    hits = [i for i, s in enumerate(st) if run_of(s).strip() == line]
+    assert len(hits) == 1, hits
+    return hits[0]
+
+
+def reach_harness_steps() -> list[dict[str, Any]]:
+    return [s for s in steps(REACH) if "scripts/gate-reachability.sh" in run_of(s)]
+
+
+def effective_env(job: str, step: dict[str, Any], c: dict[str, Any]) -> dict[str, str]:
+    """Workflow env, then job env, then step env (later wins), each value rendered from ``c``."""
+    env: dict[str, str] = {}
+    for layer in (workflow().get("env"), jobs()[job].get("env"), step.get("env")):
+        env.update({k: gh_expr.render(str(v), c) for k, v in (layer or {}).items()})
+    return env
+
+
+def reach_ctx(entry: dict[str, str]) -> dict[str, Any]:
+    """The FULL context of one actual matrix entry: every field of the entry, not only rows/part."""
+    c = ctx(rows=entry["rows"], part=entry["part"])
+    c["matrix"] = dict(entry)
+    return c
+
+
+def test_cs_wf16_gate_step_workers_agree_with_the_line() -> None:
+    """The gate step's own env carries HALOFLOW_TEST_WORKERS equal to the line's `-n`; neither the
+    workflow nor any job defines it, and no other verify-m01 step does."""
+    st = steps("verify-m01")
+    gi = gate_test_index(st)
+    step = st[gi]
+    line = run_of(step).strip()
+    m = re.search(r" -n (\S+) ", f"{line} ")
+    assert m, line
+    env = step.get("env") or {}
+    assert env.get(WORKERS_VAR) == m.group(1) == D7_WORKERS, (env, line)
+    assert f"{D7_PARALLEL} " in f"{line} ", line
+    assert WORKERS_VAR not in (workflow().get("env") or {})
+    for name, job in jobs().items():
+        assert WORKERS_VAR not in (job.get("env") or {}), name
+    for i, s in enumerate(st):
+        if i != gi:
+            assert WORKERS_VAR not in (s.get("env") or {}), s
+    assert effective_env("verify-m01", step, ctx())[WORKERS_VAR] == D7_WORKERS
+
+
+def test_cs_wf17_reach_matrix_and_harness_step_selection() -> None:
+    """Exact six-entry matrix, `workers` only on test-ci a/b; two harness steps with identical run
+    text and complementary matrix.rows guards; for every actual entry exactly one step runs, and
+    its effective env has HALOFLOW_TEST_WORKERS == "4" for test-ci and no such key otherwise."""
+    include = jobs()[REACH]["strategy"]["matrix"]["include"]
+    assert include == REACH_MATRIX
+    assert WORKERS_VAR not in (workflow().get("env") or {})
+    assert WORKERS_VAR not in (jobs()[REACH].get("env") or {})
+    harness = reach_harness_steps()
+    assert len(harness) == 2, harness
+    assert run_of(harness[0]) == run_of(harness[1])
+    guards = sorted(str(s.get("if", "")).replace(" ", "") for s in harness)
+    assert guards == sorted(["${{matrix.rows=='test-ci'}}", "${{matrix.rows!='test-ci'}}"]), guards
+    for s in steps(REACH):
+        if s not in harness:
+            assert WORKERS_VAR not in (s.get("env") or {}), s
+    for entry in include:
+        c = reach_ctx(entry)
+        chosen = [s for s in harness if gh_expr.truthy(gh_expr.evaluate(str(s["if"]), c))]
+        assert len(chosen) == 1, (entry, [s.get("if") for s in chosen])
+        env = effective_env(REACH, chosen[0], c)
+        if entry["rows"] == "test-ci":
+            assert env.get(WORKERS_VAR) == D7_WORKERS, (entry, env)
+        else:
+            assert WORKERS_VAR not in env, (entry, env)

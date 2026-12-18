@@ -17,6 +17,7 @@ from cs_support import scope_map, sel
 
 M05 = "haloflow/src/haloflow/m05/a.py"
 DOC = "documentation/a/b.md"
+B2_SUPPORT = "haloflow/tests/synthetic/b2_support.py"
 
 ALWAYS_FULL = [
     "haloflow/src/haloflow/m01/**",
@@ -32,6 +33,9 @@ ALWAYS_FULL = [
     "haloflow/Makefile",
     "haloflow/alembic.ini",
     ".github/**",
+    # PT GREEN (Codex 19765cc5 R2): shared PostgreSQL-cluster support used by every PT and
+    # synthetic gated suite; PT CP0 classifies a change to it as FULL.
+    B2_SUPPORT,
 ]
 
 PINNED_MAP: dict[str, Any] = {
@@ -252,6 +256,15 @@ def test_cs_s12_each_always_full_entry(glob: str) -> None:
 
 def test_cs_s12b_every_map_entry_is_exercised() -> None:
     assert list(scope_map().always_full) == ALWAYS_FULL
+
+
+def test_cs_s12c_b2_support_only_draft_is_full() -> None:
+    """PT GREEN (Codex 19765cc5 R2): a draft PR that changes only b2_support.py is FULL (row 5),
+    although the path also matches the scoped tests/synthetic/** entry; a sibling file under
+    tests/synthetic stays SCOPED, so the exception is exactly this one file."""
+    expect(decide(pr([ch("M", B2_SUPPORT)])), "FULL", 5, "always_full_path")
+    d = decide(pr([ch("M", "haloflow/tests/synthetic/test_other.py")]))
+    assert (d.mode, d.row) == ("SCOPED", 7), d
 
 
 @pytest.mark.parametrize(

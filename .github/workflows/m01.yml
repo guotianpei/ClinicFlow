@@ -21,6 +21,12 @@ on:
         description: "The PR's current head SHA (40 hex)"
         required: true
         type: string
+      # PT (advisory, A1): also run the pt-equivalence job on this FULL dispatch.
+      pt_equivalence:
+        description: "Also run the advisory PT A1 equivalence job (serial vs -n 2 vs -n 4)"
+        required: false
+        type: boolean
+        default: false
 
 # Concurrency is job-level (CS C1): each execution job's group carries the PR, the resolved mode,
 # the job and its matrix slots, so a SCOPED run never cancels a FULL one and sibling matrix jobs
@@ -170,12 +176,12 @@ jobs:
       # commands from these markers and fails closed if one is missing,
       # duplicated or does not start with the expected tool (CP2-2a I-9, 2A-C10).
       # gate-reachability: lint
-      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs tests/pt tests/pt_clusters.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py scripts/pt_clean.py scripts/pt_accept.py alembic
       # gate-reachability: type
-      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf tests/cs
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py scripts/pt_clean.py scripts/pt_accept.py tests/pt_clusters.py tests/rf tests/cs tests/pt
       # The FULL set. No -m "not postgres" here: the service above exists for these.
       # gate-reachability: test
-      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs -q -rA
+      - run: $VENV/bin/pytest tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs tests/pt -n 4 --dist loadfile --max-worker-restart=0 -q -rA
         id: pytest
         # The JUnit report, the session record (ci/ci_pytest_session.py: pytest's
         # own final exit status and collected count) and the node record
@@ -186,6 +192,7 @@ jobs:
         # two plugins, the manifest and the CS modules (ci_select_mode, ci_resolve,
         # ci_identity, scope-map.json): no pytest hooks, unique names, nothing shadowed.
         env:
+          HALOFLOW_TEST_WORKERS: "4"
           PYTHONPATH: ${{ github.workspace }}/haloflow/ci
           CI_PYTEST_SESSION_FILE: ${{ runner.temp }}/verify-evidence/pytest/session.json
           CI_PYTEST_NODES_FILE: ${{ runner.temp }}/verify-evidence/pytest/nodes.json
@@ -263,8 +270,8 @@ jobs:
       matrix:
         include:
           - {rows: lint-type, part: full}
-          - {rows: test-ci, part: a}
-          - {rows: test-ci, part: b}
+          - {rows: test-ci, part: a, workers: "4"}
+          - {rows: test-ci, part: b, workers: "4"}
           - {rows: test-make, part: a}
           - {rows: test-make, part: b}
           - {rows: test-unit, part: full}
@@ -352,7 +359,18 @@ jobs:
           sudo apt-get install -y postgresql-17
           /usr/lib/postgresql/17/bin/postgres --version
           echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
-      - run: >-
+      - if: ${{ matrix.rows == 'test-ci' }}
+        env:
+          HALOFLOW_TEST_WORKERS: ${{ matrix.workers }}
+        run: >-
+          scripts/gate-reachability.sh
+          --rows "${{ matrix.rows }}"
+          --part "${{ matrix.part }}"
+          --venv "$VENV"
+          --workflow ../.github/workflows/m01.yml
+          --evidence "$RUNNER_TEMP/verify-evidence/gate-reachability-${{ matrix.rows }}-${{ matrix.part }}"
+      - if: ${{ matrix.rows != 'test-ci' }}
+        run: >-
           scripts/gate-reachability.sh
           --rows "${{ matrix.rows }}"
           --part "${{ matrix.part }}"
@@ -898,8 +916,8 @@ jobs:
           sudo apt-get install -y postgresql-17
           /usr/lib/postgresql/17/bin/postgres --version
           echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
-      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs ci scripts/ci_test_report.py scripts/ci_compare_nodes.py alembic
-      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py tests/rf tests/cs
+      - run: $VENV/bin/ruff check src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py tests/conftest.py tests/m01 tests/m02 tests/m05 tests/platform tests/synthetic tests/rf tests/cs tests/pt tests/pt_clusters.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py scripts/pt_clean.py scripts/pt_accept.py alembic
+      - run: $VENV/bin/mypy src/haloflow/m01 src/haloflow/m02 src/haloflow/m05 src/haloflow/platform src/haloflow/synthetic src/haloflow/composition.py src/haloflow/startup.py ci scripts/ci_test_report.py scripts/ci_compare_nodes.py scripts/pt_clean.py scripts/pt_accept.py tests/pt_clusters.py tests/rf tests/cs tests/pt
       - name: Scoped tests (advisory)
         id: pytest
         env:
@@ -929,6 +947,105 @@ jobs:
         with:
           name: verify-evidence-scoped-${{ github.run_id }}
           path: ${{ runner.temp }}/verify-evidence
+
+  # PT advisory equivalence (PT CP0 v1r4 A1, D6): dispatch-only, opt-in input, never required by
+  # verify-m01-all and records no CS identity. scripts/pt_accept.py a1 runs the eight PT_PATHS
+  # serially against this job's fresh postgres:17 service database, then with -n 2 and -n 4 on
+  # invocation-owned clusters, and checks record validity, comparator equality, reporter status
+  # and identity; a3 then SIGKILLs one worker mid-run and must see the run fail (A3); the D1
+  # step regenerates the Linux locks on this runner; the complete evidence is uploaded.
+  pt-equivalence:
+    needs: resolve
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.pt_equivalence && needs.resolve.outputs.mode == 'FULL' }}
+    concurrency:
+      group: ${{ format('m01-{0}-run-{1}-{2}-pt-equivalence', github.workflow, github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: haloflow_test_pt_serial
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d haloflow_test_pt_serial"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: haloflow
+    env:
+      HALOFLOW_TEST_DATABASE_URL: >-
+        postgresql://postgres:postgres@localhost:5432/haloflow_test_pt_serial
+      HALOFLOW_TEST_DISPOSABLE_CLUSTER: "1"
+      TESTED_SHA: ${{ needs.resolve.outputs.tested_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tested_sha }}
+      - run: test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: haloflow/locks/linux-x86_64-cp312*.txt
+      - run: >-
+          scripts/verified-install.sh
+          --python python3.12
+          --target linux-x86_64-cp312
+          --project .
+          --locks locks
+          --evidence "$RUNNER_TEMP/pt-install-evidence"
+          --envdir "$RUNNER_TEMP/pt-env"
+          --source-revision "$TESTED_SHA"
+      - run: echo "VENV=$(cat "$RUNNER_TEMP/pt-install-evidence/envdir.txt")" >> "$GITHUB_ENV"
+      - name: PostgreSQL 17 binaries for the per-worker clusters
+        working-directory: .
+        run: |
+          sudo install -d /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          echo "HALOFLOW_SYNTHETIC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - name: PT A1 equivalence (serial vs -n 2 vs -n 4)
+        run: >-
+          python3 -I scripts/pt_accept.py a1
+          --venv "$VENV"
+          --evidence "$RUNNER_TEMP/pt-evidence"
+          --workers 2,4
+      # PT A3: real crash control at full scale against the verified A1 reference.
+      - name: PT A3 crash control (worker gw1 SIGKILLed mid-run)
+        run: >-
+          python3 -I scripts/pt_accept.py a3
+          --venv "$VENV"
+          --evidence "$RUNNER_TEMP/pt-evidence"
+          --reference "$RUNNER_TEMP/pt-evidence/a1/reference.json"
+          --reference-sha256 "$(cut -d ' ' -f 1 "$RUNNER_TEMP/pt-evidence/a1/reference.sha256")"
+          --workers 2
+          --kill-after 50
+      # PT D1: regenerate this target's locks from their pins on the target itself and require
+      # them byte-identical to the committed locks (runs even when A1 failed).
+      - name: PT D1 generated locks (linux-x86_64-cp312)
+        if: always()
+        run: >-
+          python3 -I scripts/generate_lock.py
+          --target linux-x86_64-cp312
+          --locks locks
+          --out "$RUNNER_TEMP/pt-generated-lock"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pt-equivalence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pt-evidence
+            ${{ runner.temp }}/pt-install-evidence
+            ${{ runner.temp }}/pt-generated-lock
 
   # CS aggregate (C2; CS CP0 v1r2 section 4): runs on every mode and succeeds only for a FULL
   # run whose every execution job succeeded and whose nine identity records match resolve.

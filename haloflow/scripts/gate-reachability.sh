@@ -51,6 +51,7 @@ WORKFLOW=""
 EVIDENCE=""
 MODE="run"
 RESOLVE_ONLY=0
+AGREEMENT_ONLY=0
 ROWS="all"
 PART="full"
 
@@ -61,6 +62,7 @@ while [ $# -gt 0 ]; do
         --evidence) EVIDENCE="$2"; shift 2 ;;
         --selftest) MODE="selftest"; shift ;;
         --resolve-only) RESOLVE_ONLY=1; shift ;;
+        --agreement-only) AGREEMENT_ONLY=1; shift ;;
         --rows) ROWS="$2"; shift 2 ;;
         --part) PART="$2"; shift 2 ;;
         *) echo "gate-reachability: unknown argument $1" >&2; exit 2 ;;
@@ -135,6 +137,40 @@ resolve_all() {
     TEST_CMD=$(resolve_gate "$workflow" test '$VENV/bin/pytest ') || return 1
 }
 
+# --- 2A-C12 (PT): worker-count agreement -------------------------------------
+#
+# A resolved test line containing `-n <N>` requires HALOFLOW_TEST_WORKERS=<N> for
+# --rows test-ci; every other row (and a test line without -n) requires the variable
+# ABSENT (absent, not empty). A mismatch is logged as `C12: ...` and exits nonzero before
+# any gate command runs. Sets C12_MSG; returns 1 on a mismatch.
+check_agreement() {
+    local n set=0 value=""
+    n=$(printf '%s' "$TEST_CMD" | sed -nE 's/^(.* )?-n ([^ ]+)( .*)?$/\2/p')
+    if [ "${HALOFLOW_TEST_WORKERS+x}" = "x" ]; then set=1; value="$HALOFLOW_TEST_WORKERS"; fi
+    if [ "$ROWS" = "test-ci" ] && [ -n "$n" ]; then
+        if ! printf '%s' "$n" | grep -qE '^[1-9][0-9]*$'; then
+            C12_MSG="C12: resolved test line has '-n $n'; a numeric worker count is required"
+            return 1
+        fi
+        if [ "$set" != "1" ]; then
+            C12_MSG="C12: resolved test line has '-n $n' but HALOFLOW_TEST_WORKERS is absent; --rows test-ci requires HALOFLOW_TEST_WORKERS=$n"
+            return 1
+        fi
+        if [ "$value" != "$n" ]; then
+            C12_MSG="C12: resolved test line has '-n $n' but HALOFLOW_TEST_WORKERS='$value'; --rows test-ci requires HALOFLOW_TEST_WORKERS=$n"
+            return 1
+        fi
+        C12_MSG="C12: agreement ok (--rows test-ci, -n $n, HALOFLOW_TEST_WORKERS=$value)"
+        return 0
+    fi
+    if [ "$set" = "1" ]; then
+        C12_MSG="C12: HALOFLOW_TEST_WORKERS must be absent for --rows $ROWS (it is set to '$value'; resolved test line: ${n:+-n $n}${n:-no -n})"
+        return 1
+    fi
+    C12_MSG="C12: agreement ok (--rows $ROWS, HALOFLOW_TEST_WORKERS absent)"
+    return 0
+}
+
 # --- self-test -------------------------------------------------------------
 
 if [ "$MODE" = "selftest" ]; then
@@ -160,11 +196,16 @@ if [ "$MODE" = "selftest" ]; then
     # must stay clean.
     before=$(git status --porcelain)
     [ -z "$before" ] || die "selftest C11: working tree not clean before"
-    GATE_HARNESS_INJECT_FAILURE=after-first-specimen \
-        "$0" --venv "$VENV_DIR" --workflow "$WORKFLOW" --evidence "$tmp/inject" \
-        >>"$LOG" 2>&1
+    # PT: the C11 run is pinned to --rows lint-type with HALOFLOW_TEST_WORKERS unset, so the
+    # C12 agreement check (which a parallel gate line would trip first) cannot stand in for
+    # the injected failure; the injected failure itself must be in the log.
+    env -u HALOFLOW_TEST_WORKERS GATE_HARNESS_INJECT_FAILURE=after-first-specimen \
+        "$0" --rows lint-type --venv "$VENV_DIR" --workflow "$WORKFLOW" \
+        --evidence "$tmp/inject" >>"$LOG" 2>&1
     rc=$?
     [ "$rc" != "0" ] || die "selftest C11: injected failure did not fail the harness"
+    grep -q "injected failure after writing" "$tmp/inject/gate-reachability.log" \
+        || die "selftest C11: the injected failure was not reached"
     after=$(git status --porcelain)
     [ -z "$after" ] || die "selftest C11: specimen left behind: $after"
     for leftover in src/haloflow/m02/_c07_specimen.py src/haloflow/m01/_c07_twin.py \
@@ -205,6 +246,43 @@ if [ "$MODE" = "selftest" ]; then
             || die "selftest P1 '$args': refused without the part message"
         log "selftest P1 '$args': refused (exit 2, '$want_msg')"
     done
+    # C12 agreement (PT). A parallel copy of the workflow's test line (`-n 2` added when
+    # the line has none) and a serial copy (any `-n <N>` removed). Each case runs the real
+    # harness with --agreement-only (resolution and C12 only; no gate command runs).
+    # shellcheck disable=SC2016
+    sed -E '/# gate-reachability: test/{n;s/ -n [^ ]+//;s/$/ -n 2/;}' "$WORKFLOW" > "$tmp/par.yml"
+    # shellcheck disable=SC2016
+    sed -E '/# gate-reachability: test/{n;s/ -n [^ ]+//;}' "$WORKFLOW" > "$tmp/ser.yml"
+    for case in "par.yml|test-ci|2|0" "par.yml|test-ci|-|1" "par.yml|test-ci|3|1" \
+        "par.yml|test-ci||1" "par.yml|test-make|2|1" "par.yml|test-unit|-|0" \
+        "ser.yml|test-ci|2|1" "ser.yml|test-ci|-|0" "ser.yml|lint-type||1"; do
+        IFS='|' read -r wf rows workers want_fail <<< "$case"
+        if [ "$workers" = "-" ]; then
+            shown="<absent>"
+            msg=$(env -u HALOFLOW_TEST_WORKERS "$0" --rows "$rows" --agreement-only \
+                --venv "$VENV_DIR" --workflow "$tmp/$wf" --evidence "$tmp/c12" 2>&1)
+        else
+            shown="'$workers'"
+            msg=$(HALOFLOW_TEST_WORKERS="$workers" "$0" --rows "$rows" --agreement-only \
+                --venv "$VENV_DIR" --workflow "$tmp/$wf" --evidence "$tmp/c12" 2>&1)
+        fi
+        rc=$?
+        printf '%s\n' "$msg" >> "$LOG"
+        label="$wf --rows $rows HALOFLOW_TEST_WORKERS=$shown"
+        if [ "$want_fail" = "1" ]; then
+            [ "$rc" != "0" ] || die "selftest C12 $label: mismatch accepted"
+            printf '%s' "$msg" | grep -q "C12: " || die "selftest C12 $label: no C12 message"
+            if printf '%s' "$msg" | grep -q "C12: agreement ok"; then
+                die "selftest C12 $label: refused and accepted at once"
+            fi
+            log "selftest C12 $label: refused (exit $rc, expected)"
+        else
+            [ "$rc" = "0" ] || die "selftest C12 $label: agreement refused (exit $rc)"
+            printf '%s' "$msg" | grep -q "C12: agreement ok" \
+                || die "selftest C12 $label: no agreement line"
+            log "selftest C12 $label: accepted (positive control)"
+        fi
+    done
     log "SELFTEST PASS"
     exit 0
 fi
@@ -225,6 +303,11 @@ log "ruff: $("$VENV/bin/ruff" --version 2>&1)"
 log "mypy: $("$VENV/bin/mypy" --version 2>&1)"
 log "pytest: $("$VENV/bin/pytest" --version 2>&1 | head -n 1)"
 if [ "$RESOLVE_ONLY" = "1" ]; then
+    exit 0
+fi
+check_agreement || die "$C12_MSG"
+log "$C12_MSG"
+if [ "$AGREEMENT_ONLY" = "1" ]; then
     exit 0
 fi
 

@@ -306,9 +306,14 @@ def test_cp7b_page_json_admission_and_drain(pg: s.PgCluster, tmp_path: Path,
     SIMULATED, and the lifecycle stops `drained`."""
     inst = voice_install(pg, tmp_path)
     spy = IngressSpy(monkeypatch)
+    calls: list[tuple[Any, ...]] = []
 
     async def body() -> None:
-        lc = e4.lifecycle(inst, profile=VOICE, app_name="cp7b-page-drain")
+        # F4 (PT GREEN, Codex 599b40ff): a row-local HTTP drain budget (bound [1, 10]) and a
+        # recording fatal_exit, so a missed budget fails this row instead of ending the process.
+        lc = e4.lifecycle(inst, profile=VOICE, app_name="cp7b-page-drain",
+                          config=s.mod("lifecycle").LifecycleConfig(t_http=10),
+                          fatal_exit=lambda *a: calls.append(a))
         await lc.start()
         app = s.mod("app").create_synthetic_app(lifecycle=lc, bind=bb.BIND)
         try:
@@ -327,6 +332,7 @@ def test_cp7b_page_json_admission_and_drain(pg: s.PgCluster, tmp_path: Path,
             hold.set()
             assert_simulated_ok(await held)
             result = await lc.wait_stopped()
+            assert calls == [], calls
             assert result.disposition == "drained", result
         finally:
             if lc.state == "RUNNING":
