@@ -52,7 +52,7 @@ skeleton")` from `handle`; `handle_` turns that into an explicit `SCAFFOLDING at
   unchanged; one session in clinic A, none in clinic B. Red: SCAFFOLDING.
 - B4 two concurrent conflicting first events held on an uncommitted same-key insert
   (pg_blocking_pids shows both binds waiting): one binding, one refusal, one session total.
-  Red: SEMANTIC (the barrier sees 0 of 2 blocked: the stub never reaches SQL).
+  Red: SCAFFOLDING (the barrier sees 0 of 2 blocked: the stub never reaches SQL).
 - B5 same call, same clinic, a different phoneNumberId: refused; binding phone unchanged; one
   session. Red: SCAFFOLDING.
 - B6 tool arguments carrying session_id, call_id, clinic_id, provider_call_id, handle or slot_ref:
@@ -515,7 +515,9 @@ def test_b3_same_call_with_another_clinics_assistant_conflicts(install: Any, sim
 def test_b4_concurrent_conflicting_first_events_one_binding(install: Any, sim: Any,
                                                             clock: Any) -> None:
     """B4. An uncommitted same-key insert on the admin login holds both binds (pg_blocking_pids
-    shows 2 waiting); ROLLBACK lets them race; exactly one wins. Red: SEMANTIC (0 of 2 blocked)."""
+    shows 2 waiting); ROLLBACK lets them race; exactly one wins. Red: SCAFFOLDING (the stub
+    Translator raises NotImplementedError before any bind reaches the database, so the barrier
+    reports 0 of 2 blocked)."""
     async def scenario() -> None:
         c = new_call()
         ra, rb = rig(install, sim, clock, worker="wa"), rig(install, sim, clock, worker="wb")
