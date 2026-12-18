@@ -1,0 +1,90 @@
+"""Connected booking P1a (vbc): pure constants, types and functions. SYNTHETIC / TEST ONLY.
+
+Governing: design `claude_connected-booking-p1-design-v1r3-2026-12-18.md` (C1-C3, C4s) and the
+P1a interface contract (`claude_vbc-p1a-red-plan-2026-12-18.md`). Nothing here has behaviour
+beyond the two pure functions `end_kind_for_report` and `client_op_id`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Final
+
+# --- listener (C1) -------------------------------------------------------------------------------
+
+ROUTE: Final = "/vbc/v1/vapi"
+MAX_BODY: Final = 65536
+WINDOW_MS: Final = 300_000
+BUDGET_S: Final = 15.0
+LEASE_S: Final = 30
+WAIT_POLL_S: Final = 0.25
+
+ALLOWED_EVENTS: Final = ("tool-calls", "status-update", "end-of-call-report")
+TOOLS: Final = ("lookup", "verify", "availability", "book", "decline", "handoff")
+
+# --- states (C2 binding, C3 ledger) --------------------------------------------------------------
+
+BINDING_STATES: Final = ("BOUND", "ENDING", "ENDED")
+LEDGER_STATES: Final = ("CLAIMED", "DONE", "RECOVERY_PENDING", "RECOVERED")
+
+# --- completion predicates (section 2b) ----------------------------------------------------------
+
+#: a VB1 `handoff(staff_request)` reply kind that proves every reason has a committed item
+HANDOFF_DONE: Final = frozenset({"HANDOFF"})
+#: a VB1 `end(kind)` reply kind that proves the end committed
+END_DONE: Final = frozenset({"END_RECORDED", "SESSION_ENDED", "HANDOFF", "BOOKED"})
+
+#: the closed table of end-of-call-report reasons that map to VB1 end kind `done`
+REPORT_DONE_REASONS: Final = frozenset({"customer-ended-call", "assistant-ended-call"})
+
+
+def end_kind_for_report(reason: str | None) -> str:
+    """The VB1 end kind for an end-of-call-report `endedReason`: `done` for the two reasons in
+    REPORT_DONE_REASONS, `disconnect` for every other value, an unknown value or none."""
+    return "done" if reason in REPORT_DONE_REASONS else "disconnect"
+
+
+# --- the pinned client_op_id derivation (C2 `book`) ----------------------------------------------
+#
+# VB1 accepts a `client_op_id` that is a JSON string with char_length 1..128
+# (vb_units.py `_BOOK_INTENT_BODY` type and length check; table CHECK on
+# m05_vb_operations.client_op_id) and places it in the ASCII canonical request. The derived
+# value is "vbc-" plus 40 lowercase hex characters: 44 ASCII characters.
+
+CLIENT_OP_PREFIX: Final = "vbc-"
+CLIENT_OP_HEX: Final = 40
+_SEP: Final = "\x1f"
+
+
+def client_op_id(provider_call_id: str, tool_call_id: str) -> str:
+    """The fixed VB1 `client_op_id` of one vbc book tool call."""
+    material = (provider_call_id + _SEP + tool_call_id).encode("utf-8")
+    return CLIENT_OP_PREFIX + hashlib.sha256(material).hexdigest()[:CLIENT_OP_HEX]
+
+
+# --- fixed texts ---------------------------------------------------------------------------------
+
+HOLDING_TEXT: Final = "One moment please, I'm still checking."
+BUDGET_TEXT: Final = "Sorry, I need a moment; please ask me again."
+ENDED_TEXT: Final = "This call has ended."
+LATEST_TEXT: Final = "Please choose from the latest options."
+
+# --- SQL error messages (P0001 unless noted) -----------------------------------------------------
+
+VBC_BINDING_CONFLICT: Final = "VBC_BINDING_CONFLICT"
+VBC_NOT_COMPLETE: Final = "VBC_NOT_COMPLETE"
+VBC_PAYLOAD_MISMATCH: Final = "VBC_PAYLOAD_MISMATCH"
+VBC_NOT_FOUND: Final = "VBC_NOT_FOUND"            # SQLSTATE P0002
+VBC_FENCED: Final = "VBC_FENCED"                  # a returned status, never raised
+VBC_SKELETON: Final = "VBC skeleton"
+
+SQLSTATE: Final = {VBC_BINDING_CONFLICT: "P0001", VBC_NOT_COMPLETE: "P0001",
+                   VBC_PAYLOAD_MISMATCH: "P0001", VBC_NOT_FOUND: "P0002",
+                   VBC_SKELETON: "P0001"}
+
+__all__ = ["ALLOWED_EVENTS", "BINDING_STATES", "BUDGET_S", "BUDGET_TEXT", "CLIENT_OP_HEX",
+           "CLIENT_OP_PREFIX", "END_DONE", "ENDED_TEXT", "HANDOFF_DONE", "HOLDING_TEXT",
+           "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "REPORT_DONE_REASONS", "ROUTE",
+           "SQLSTATE", "TOOLS", "VBC_BINDING_CONFLICT", "VBC_FENCED", "VBC_NOT_COMPLETE",
+           "VBC_NOT_FOUND", "VBC_PAYLOAD_MISMATCH", "VBC_SKELETON", "WAIT_POLL_S", "WINDOW_MS",
+           "client_op_id", "end_kind_for_report"]
