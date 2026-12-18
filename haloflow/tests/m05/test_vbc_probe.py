@@ -20,7 +20,10 @@ P2  Read-only default and write-mode gate; the shareable record is redacted AND 
     (bodies and recorded URLs); the private ledger keeps raw ids.
 P3  Write-ahead provenance; the booking RESULT is the reply's appointment id (distinct from the
     slot id); restart reconciliation is possible only with slot_ref_becomes_appointment_ref; a
-    reply without exactly one appointment id is RESULT_UNKNOWN and held.
+    reply without exactly one appointment id is RESULT_UNKNOWN and held; a persisted
+    RESULT_UNKNOWN blocks every later new write ("UNRECONCILED", no request, no new intent,
+    provenance unchanged) in the same process and after a ledger reopen, for both capability
+    settings, while reads stay available; a conclusive BOOKED result does not block.
 P4  Cancel only on a full read-back of the RESULT appointment id; never sent to the slot id.
 Red for every P1-P4 test: SCAFFOLDING (ProvenanceLedger / ProbeRunner raise
 NotImplementedError("VBC skeleton")).
@@ -721,6 +724,147 @@ def test_p3_reply_without_exactly_one_appointment_id_is_unknown_and_held(
         runner.cancel("op-new")
     assert rec.cancels() == [], rec.requests
     assert len(rec.puts()) == 1
+
+
+def _ledger_lines(cfg: ProbeConfig) -> list[str]:
+    text = cfg.ledger_path.read_text(encoding="utf-8")
+    return [line for line in text.splitlines() if line.strip()]
+
+
+#: A representative subset of the nine ambiguous reply shapes above.
+HOLD_SHAPES = pytest.mark.parametrize(
+    "reply",
+    [[], [{"appointmentid": APPT}, {"appointmentid": "A-901"}], [{}], {"appointmentid": APPT}],
+    ids=["empty", "two", "missing", "not-a-list"],
+)
+CAPABILITY = pytest.mark.parametrize("capability", [False, True], ids=["cap-false", "cap-true"])
+RESTART = pytest.mark.parametrize("reopen", [False, True], ids=["same-process", "reopened"])
+
+
+def _held_unknown(
+    tmp_path: Path, rec: Recorder, reply: object, capability: bool
+) -> tuple[ProbeConfig, ProbeRunner]:
+    """Book op-unknown (slot S-100) against an ambiguous reply; the original reply is the only
+    RESULT_UNKNOWN refusal. Bait: with the capability True, appointments/S-100 would "match"."""
+    cfg = _writes(tmp_path, slot_ref_becomes_appointment_ref=capability)
+    rec.appointments[SLOT] = {**READBACK, "appointmentid": SLOT}
+    rec.book_reply = reply
+    runner = _runner(cfg, rec)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.book(_book("op-unknown"))
+    assert refused.value.reason == "RESULT_UNKNOWN"
+    assert len(rec.puts()) == 1
+    assert len(rec.seen) == 1
+    held = ProvenanceLedger(cfg.ledger_path)
+    found = held.find("op-unknown")
+    assert found is not None
+    assert found[1] is None
+    assert held.outcome("op-unknown") == "RESULT_UNKNOWN"
+    rec.book_reply = [{"appointmentid": "A-901"}]  # any later reply would be conclusive
+    return cfg, runner
+
+
+@HOLD_SHAPES
+@CAPABILITY
+@RESTART
+def test_p3_persisted_result_unknown_blocks_every_later_new_write(
+    tmp_path: Path, rec: Recorder, reply: object, capability: bool, reopen: bool
+) -> None:
+    """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. After an ambiguous booking
+    reply (RESULT_UNKNOWN), reconcile_open converts nothing (the record has a result, so it is
+    not open; no read-back, not even of appointments/{slot_id} with the capability True), and
+    each later book of a DISTINCT probe is refused "UNRECONCILED" with zero requests, no new
+    ledger line or intent, and the RESULT_UNKNOWN provenance byte-for-byte unchanged. Same
+    runner and ledger, or a new ProvenanceLedger on the same path plus a new ProbeRunner."""
+    cfg, runner = _held_unknown(tmp_path, rec, reply, capability)
+    before_bytes = cfg.ledger_path.read_bytes()
+    before_lines = _ledger_lines(cfg)
+    if reopen:
+        runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path))
+    assert runner.reconcile_open() == 0
+    assert len(rec.seen) == 1, rec.requests
+    assert cfg.ledger_path.read_bytes() == before_bytes
+    for op, slot in (("op-next", "S-200"), ("op-third", "S-300")):
+        with pytest.raises(ProbeRefused) as refused:
+            runner.book(_book(op, slot=slot))
+        assert refused.value.reason == "UNRECONCILED"
+        assert len(rec.puts()) == 1, rec.requests
+        assert len(rec.seen) == 1, rec.requests
+        assert len(_ledger_lines(cfg)) == len(before_lines)
+        assert cfg.ledger_path.read_bytes() == before_bytes
+    after = ProvenanceLedger(cfg.ledger_path)
+    assert after.find("op-next") is None
+    assert after.find("op-third") is None
+    found = after.find("op-unknown")
+    assert found is not None
+    assert found[1] is None
+    assert after.outcome("op-unknown") == "RESULT_UNKNOWN"
+    assert after.open_records() == []
+
+
+@CAPABILITY
+@RESTART
+def test_p3_result_unknown_hold_keeps_reads_available(
+    tmp_path: Path, rec: Recorder, capability: bool, reopen: bool
+) -> None:
+    """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. While a RESULT_UNKNOWN hold
+    is in force (shape "empty"), read_patient and read_appointment of allowlisted ids each send
+    exactly their one GET and succeed; the reads neither clear nor alter the hold (no ledger
+    change; a later distinct book is still refused "UNRECONCILED" with no request)."""
+    cfg, runner = _held_unknown(tmp_path, rec, [], capability)
+    before_bytes = cfg.ledger_path.read_bytes()
+    if reopen:
+        runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path))
+    assert runner.read_patient(PATIENT) is not None
+    assert len(rec.seen) == 2, rec.requests
+    assert rec.requests[1] == ("GET", f"{BASE}/patients/{PATIENT}")
+    assert runner.read_appointment(APPT) is not None
+    assert len(rec.seen) == 3, rec.requests
+    assert rec.requests[2] == ("GET", f"{BASE}/appointments/{APPT}")
+    assert cfg.ledger_path.read_bytes() == before_bytes
+    with pytest.raises(ProbeRefused) as refused:
+        runner.book(_book("op-next", slot="S-200"))
+    assert refused.value.reason == "UNRECONCILED"
+    assert len(rec.seen) == 3, rec.requests
+    assert len(rec.puts()) == 1
+    assert cfg.ledger_path.read_bytes() == before_bytes
+
+
+@CAPABILITY
+@RESTART
+def test_p3_control_conclusive_booked_does_not_block_the_next_booking(
+    tmp_path: Path, rec: Recorder, capability: bool, reopen: bool
+) -> None:
+    """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. Clean control: a conclusive
+    BOOKED result (exactly one appointment id) holds nothing; a distinct new booking proceeds
+    with exactly one more PUT (to its own slot, no read-back) and one more intent, appended
+    after the unchanged earlier lines, recorded BOOKED with the reply's appointment id."""
+    cfg = _writes(tmp_path, slot_ref_becomes_appointment_ref=capability)
+    runner = _runner(cfg, rec)
+    assert runner.book(_book("op-first")) == APPT
+    assert len(rec.seen) == 1
+    before_lines = _ledger_lines(cfg)
+    if reopen:
+        runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path))
+    rec.book_reply = [{"appointmentid": "A-901"}]
+    assert runner.book(_book("op-next", slot="S-200")) == "A-901"
+    assert len(rec.seen) == 2, rec.requests
+    assert rec.puts() == [("PUT", f"{BASE}/appointments/{SLOT}"),
+                          ("PUT", f"{BASE}/appointments/S-200")]
+    lines = _ledger_lines(cfg)
+    assert lines[:len(before_lines)] == before_lines
+    new_lines = lines[len(before_lines):]
+    assert new_lines
+    assert all("op-next" in line for line in new_lines)
+    after = ProvenanceLedger(cfg.ledger_path)
+    first = after.find("op-first")
+    assert first is not None
+    assert first[1] == APPT
+    found = after.find("op-next")
+    assert found is not None
+    assert (found[0].slot_id, found[1]) == ("S-200", "A-901")
+    assert after.outcome("op-next") == "BOOKED"
+    assert after.open_records() == []
 
 
 # ---------------------------------------------------------------- P4

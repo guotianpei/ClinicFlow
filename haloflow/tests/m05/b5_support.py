@@ -75,6 +75,8 @@ TENANT_SCHEMA_PRIVILEGES: Final = {
     "haloflow_staff_owner": ["USAGE", "CREATE"],
     # L-1W W3a (t032): support holds tenant-schema USAGE only.
     "haloflow_support": ["USAGE"],
+    # vbc P1a section 6 (revision 010): the controlled role holds tenant-schema USAGE only.
+    "haloflow_vbc_controlled": ["USAGE"],
 }
 
 PRODUCER: Final = "m05_followup"

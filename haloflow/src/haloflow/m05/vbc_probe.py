@@ -29,6 +29,16 @@ Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C
   appointment id returned by the booking reply, never the slot id. A reply without exactly one
   valid appointment id records outcome "RESULT_UNKNOWN" with no appointment id; `book` raises
   `ProbeRefused("RESULT_UNKNOWN")` and the operation is held (it can never be cancelled).
+  "RESULT_UNKNOWN" is raised ONLY for that original ambiguous reply.
+- Unresolved-write hold: an ambiguous reply is not proof that no appointment was created. While
+  the ledger holds ANY outstanding RESULT_UNKNOWN record or ANY open (unreconciled) record, every
+  new write (a `book` of any probe) is refused with `ProbeRefused("UNRECONCILED")` before any
+  request and before any new intent is appended; the held provenance stays in the ledger
+  unchanged. The hold is read from the ledger, so it survives restart, and it does not depend on
+  `slot_ref_becomes_appointment_ref`: a RESULT_UNKNOWN record has a result, so it is never
+  "open", `reconcile_open` never reads it back, and nothing in the runner converts it. There is
+  no automatic resolution and no operator override; it is resolved by a human outside the
+  runner. Read-only calls stay available while held. A conclusive BOOKED result does not hold.
 - Restart: every record without a result is reconciled before any new write. Slot id and
   appointment id are DISTINCT identifiers. Only when `slot_ref_becomes_appointment_ref` is True
   (a capability gated on P1b evidence, default False) may reconciliation read back
@@ -216,11 +226,16 @@ class ProbeRunner:
         raise NotImplementedError("VBC skeleton")
 
     def reconcile_open(self) -> int:
-        """Reconcile every open ledger record that can be linked; returns the count reconciled."""
+        """Reconcile every open ledger record that can be linked; returns the count reconciled.
+
+        A RESULT_UNKNOWN record is not open and is never read back or converted here."""
         raise NotImplementedError("VBC skeleton")
 
     def book(self, probe: BookProbe) -> str:
-        """Write-ahead record, then the booking PUT; returns the reply's appointment id."""
+        """Write-ahead record, then the booking PUT; returns the reply's appointment id.
+
+        Refused ("UNRECONCILED") with no request and no intent while any RESULT_UNKNOWN or open
+        record is held in the ledger."""
         raise NotImplementedError("VBC skeleton")
 
     def cancel(self, operation_id: str) -> None:

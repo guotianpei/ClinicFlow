@@ -44,6 +44,7 @@ SHIPPED_PROFILE_EDGES: Final = (
     "haloflow_m05_owner",
     "haloflow_staff_owner",
     "haloflow_support",
+    "haloflow_vbc_controlled",
 )
 
 

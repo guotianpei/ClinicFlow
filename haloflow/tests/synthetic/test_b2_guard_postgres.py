@@ -38,7 +38,7 @@ Rows
           commits; later shared transactions on the old epoch are refused. (Database level only;
           B3 scheduler shutdown stays a B3 obligation.)
 - B2-E1   locked Alembic equivalence: `upgrade_guarded` vs stock `alembic upgrade head` give equal
-          catalogs and rows; a second call is a no-op at 009.
+          catalogs and rows; a second call is a no-op at the head (010 after vbc P1a).
 - B2-E2   (A1/A2) barrier inside the one Alembic transaction: holder commits -> challenger no-op;
           holder's committing backend killed after all DDL -> zero roles survive, challenger runs
           once, result equals a single execution; holder's stale re-run refused.
@@ -533,8 +533,8 @@ def test_b2_e1_locked_alembic_equivalence(pg: s.PgCluster, tmp_path: Path) -> No
     guard, migrate = s.mod("guard"), s.mod("migrate")
     guard.begin_run(endpoint(pg), None, NONCE, "e1")
     exp = expected(pg, NONCE, "e1")
-    assert migrate.upgrade_guarded(pg.dsn(), exp) == (None, "009")
-    assert migrate.upgrade_guarded(pg.dsn(), exp) == ("009", "009")
+    assert migrate.upgrade_guarded(pg.dsn(), exp) == (None, "010")
+    assert migrate.upgrade_guarded(pg.dsn(), exp) == ("010", "010")
     with s.cluster(tmp_path / "stock") as ref:
         stock_alembic(ref)
         assert s.diff(comparable(s.snapshot(ref)), comparable(s.snapshot(pg))) == {}
@@ -561,11 +561,11 @@ def test_b2_e2_alembic_holder_commits(pg: s.PgCluster, tmp_path: Path) -> None:
     s.wait_for(lambda: s.waiting_advisory(pg))
     a.go("migrate.before_commit")
     t.join(60)
-    assert a.result() == {"ok": True, "before": None, "after": "009"}
+    assert a.result() == {"ok": True, "before": None, "after": "010"}
     assert box == {"r": "TAKEN_OVER"}
     new = expected(pg, NONCE, "e2")
     b = _migrate_child(pg, tmp_path, "b", new)
-    assert b.result() == {"ok": True, "before": "009", "after": "009"}
+    assert b.result() == {"ok": True, "before": "010", "after": "010"}
     stale = _migrate_child(pg, tmp_path, "c", old)
     assert stale.result()["code"] == "EPOCH_SUPERSEDED"
 
@@ -591,7 +591,7 @@ def test_b2_e2_alembic_lock_loss_before_commit(pg: s.PgCluster, tmp_path: Path) 
     with pg.connect("postgres") as d:
         assert d.execute("SELECT count(*) FROM pg_roles WHERE oid >= 16384").fetchone()[0] == 0
     b = _migrate_child(pg, tmp_path, "b", expected(pg, NONCE, "e2"))
-    assert b.result() == {"ok": True, "before": None, "after": "009"}
+    assert b.result() == {"ok": True, "before": None, "after": "010"}
     assert _migrate_child(pg, tmp_path, "c", old).result()["code"] == "EPOCH_SUPERSEDED"
     with s.cluster(tmp_path / "single") as ref:
         stock_alembic(ref)
