@@ -62,6 +62,26 @@ def client_op_id(provider_call_id: str, tool_call_id: str) -> str:
     return CLIENT_OP_PREFIX + hashlib.sha256(material).hexdigest()[:CLIENT_OP_HEX]
 
 
+# --- Translator pause seam (tests only; `pause=None` in production) ------------------------------
+#
+# `Translator(..., pause=p)` awaits `p(name)` at exactly these named points. A test pause may hold
+# there, or raise to simulate a worker death there.
+
+PAUSE_POINTS: Final = (
+    # bind/attach committed for a tool call, m05_vbc_claim not yet called
+    "before_claim",
+    # m05_vbc_claim committed EXECUTE (binding lock released), the VB1 call not yet made
+    "after_claim",
+    # the VB1 call RETURNED (its effects committed), m05_vbc_finish / _publish_offers not yet called
+    "after_effect",
+    # claim moved an expired CLAIMED row to RECOVERY_PENDING, VB1 handoff not yet called
+    "after_recovery_pending",
+    # the recovery VB1 handoff RETURNED, m05_vbc_recovered not yet called
+    "after_handoff_return",
+    # bind committed for an end signal, m05_vbc_end_begin not yet called
+    "before_end_begin",
+)
+
 # --- fixed texts ---------------------------------------------------------------------------------
 
 HOLDING_TEXT: Final = "One moment please, I'm still checking."
@@ -84,7 +104,8 @@ SQLSTATE: Final = {VBC_BINDING_CONFLICT: "P0001", VBC_NOT_COMPLETE: "P0001",
 
 __all__ = ["ALLOWED_EVENTS", "BINDING_STATES", "BUDGET_S", "BUDGET_TEXT", "CLIENT_OP_HEX",
            "CLIENT_OP_PREFIX", "END_DONE", "ENDED_TEXT", "HANDOFF_DONE", "HOLDING_TEXT",
-           "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "REPORT_DONE_REASONS", "ROUTE",
+           "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "PAUSE_POINTS",
+           "REPORT_DONE_REASONS", "ROUTE",
            "SQLSTATE", "TOOLS", "VBC_BINDING_CONFLICT", "VBC_FENCED", "VBC_NOT_COMPLETE",
            "VBC_NOT_FOUND", "VBC_PAYLOAD_MISMATCH", "VBC_SKELETON", "WAIT_POLL_S", "WINDOW_MS",
            "client_op_id", "end_kind_for_report"]

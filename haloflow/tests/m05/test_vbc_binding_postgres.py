@@ -10,36 +10,20 @@ simulator. Each case asserts at its own step: the binding row (`m05_vbc_calls`: 
 end_result_kind, end_attempts, report columns), the ledger row where relevant, the VB1 session
 row / items / operations, and the appointment count.
 
-Interface assumptions pinned here (the implementation must satisfy them)
--------------------------------------------------------------------------
-- Constructor (P1a contract): `Translator(gateways, vb1, *, settings, display_map, clock,
-  pause=None)`.
-  - `gateways`: a port with `async call(gateway: str, command: dict) -> dict` whose `gateway` is
-    the full SQL name `m05_vbc_<name>`; one committed runtime-role call per method call; a SQL
-    error RAISES (here `VbcGatewayError` with `.sqlstate` / `.message`), as VB1's DbGateways.
-  - `vb1`: a VB1 `VoiceBookingService` (its public request methods only).
-  - `settings`: duck-typed, read on EVERY event (not copied at construction): `settings.org_id`
-    (the only accepted `message.call.orgId`) and `settings.assistants`, a mapping of assistant id
-    to an object with `line_id`, `clinic_id`, `phone_number_id` (the one number attached to that
-    assistant) and `token_sha256` (the VB1 line credential hash used to build `Auth`).
-  - `display_map`: `{"providers": {provider_id: name}, "locations": {location_id: name}}`.
-  - `clock`: a zero-argument callable returning an aware UTC `datetime` (shared with VB1 here).
-  - `pause`: an async callable `pause(name)`; the named points are `VBC_PAUSE_POINTS` below:
-    - `before_claim`: bind/attach done, `m05_vbc_claim` not yet called;
-    - `after_claim`: `m05_vbc_claim` committed EXECUTE, the VB1 call not yet made;
-    - `before_end_begin`: bind done, `m05_vbc_end_begin` not yet called.
-- `handle(message)` takes the `message` object. Replies:
-  - `tool-calls`: `{"results": [{"toolCallId": id, "result": <flat string>}, ...]}` in list
-    order; a VB1 reply becomes the `text` field of VB1's reply body;
-  - `status-update`, `end-of-call-report`, and every unlisted type: `{}`.
-  - Envelope violation (E2): RAISES `ValueError` (the listener answers 400 as for
-    `parse_strict`). Authority refusal (B1, B3, B5) and binding conflict: RAISES an exception
-    (any type other than `NotImplementedError`); nothing is created.
-- Tool-call entries are `{"id", "type": "function", "function": {"name", "arguments": <object>}}`;
-  `lookup` reads `message.customer.number` (also present as `message.call.customer.number`);
-  `verify` takes `{"dob": ...}`, `availability` `{"visit_type": "VT-1"}`, `book` `{"option": n}`.
-- VB1 `provider_call_id` is `"vapi:" + orgId + ":" + call.id`; the book `client_op_id` is
-  `vbc_contract.client_op_id(that provider_call_id, toolCallId)`.
+Interface assumptions
+---------------------
+The Translator interface (constructor and ports, settings, message and reply shapes, tool
+arguments, provider_call_id / client_op_id, gateway command and returned-value shapes) is the ONE
+shared contract stated in `vbc_support`'s module docstring and built by its helpers
+(`settings`, `tool_calls` / `status_ended` / `end_report`, `result`, `VbcGateways`,
+`FaultGateways`, `VbcPauses`, `translator`, `call_key`). The pause points are
+`vbc_contract.PAUSE_POINTS`; this file uses `before_claim`, `after_claim` and `before_end_begin`.
+Additional assumptions specific to this file:
+- A VB1 reply becomes the `text` field of VB1's reply body.
+- Envelope violation (E2): `handle` RAISES `ValueError` (the listener answers 400 as for
+  `parse_strict`). Authority refusal (B1, B3, B5) and binding conflict: RAISES an exception
+  (any type other than `NotImplementedError`); nothing is created.
+- `lookup` reads `message.customer.number` (also present as `message.call.customer.number`).
 - A book option that is not in the binding's current generation is answered `LATEST_TEXT` with
   no VB1 book call.
 - `report_kind` stores the report's `endedReason` verbatim (no case here pins the value stored
@@ -48,8 +32,6 @@ Interface assumptions pinned here (the implementation must satisfy them)
 - `end_sweep()` re-calls VB1 `end(end_kind)` for each ENDING row last attempted >= 60 s ago and
   returns how many rows it attempted; `idle_sweep()` moves a BOUND row with no event for 30 min
   to ENDING and ends it with `disconnect`, returning how many rows it swept.
-- `m05_vbc_end_done` command: `{"provider": "vapi", "org_id", "call_id", "clinic_id", "kind",
-  "now"}`.
 - N5 "wrong line token": injected at the VB1 gateway boundary (the end command's
   `auth.token_sha256` replaced by a hash VB1 does not know), so VB1 RETURNS 401
   `UNAUTHENTICATED` from `end` without depending on whether attach re-opens the session.
@@ -80,8 +62,9 @@ skeleton")` from `handle`; `handle_` turns that into an explicit `SCAFFOLDING at
 - N1 report reasons map to end kinds (done / disconnect), and no other kind ever reaches VB1.
   Red: SCAFFOLDING.
 - N2 status-update ended first: ENDING observed while VB1 `end(disconnect)` runs, then ENDED
-  with SESSION_ENDED; a later report only sets the report columns; direct SQL
-  `state='REPORTED'` violates the CHECK (23514). Red: SCAFFOLDING.
+  with SESSION_ENDED; a later report only sets the report columns. Red: SCAFFOLDING.
+- N2 CHECK (own row, no Translator): direct SQL `state='REPORTED'` on a binding row violates the
+  CHECK (23514) and the row is unchanged. CONTROL: passes at red (t239 has the CHECK).
 - N3 report first, then a late status-update ended: one VB1 end (`done`), state never moves
   back. Red: SCAFFOLDING.
 - N4 duplicate report / duplicate status-update: one VB1 end each. Red: SCAFFOLDING.
@@ -118,17 +101,14 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import dataclass
 from typing import Any, Final
 
 import m02_support
-import psycopg
 import pytest
 import vb1_support as v
 import vbc_support as w
-from psycopg import sql
 
 from haloflow.m05 import vb_text
 from haloflow.m05.vb_booking import Reply, VoiceBookingService
@@ -136,6 +116,7 @@ from haloflow.m05.vbc_contract import (
     END_DONE,
     ENDED_TEXT,
     LATEST_TEXT,
+    PAUSE_POINTS,
     VBC_NOT_COMPLETE,
     client_op_id,
 )
@@ -143,103 +124,28 @@ from haloflow.m05.vbc_vapi import Translator
 
 pytestmark = pytest.mark.postgres
 
-# --- synthetic configuration (invented identifiers) ----------------------------------------------
+# --- synthetic configuration: the shared contract's values (vbc_support) -------------------------
 
-ORG: Final = "00000000-0000-4000-8000-00000000a001"
-OTHER_ORG: Final = "00000000-0000-4000-8000-00000000a0ff"
-ASSIST_A1: Final = "00000000-0000-4000-8000-00000000b0a1"
-ASSIST_B1: Final = "00000000-0000-4000-8000-00000000b0b1"
-UNKNOWN_ASSIST: Final = "00000000-0000-4000-8000-00000000b0ff"
-PHONE_A1: Final = "00000000-0000-4000-8000-00000000c0a1"
-PHONE_B1: Final = "00000000-0000-4000-8000-00000000c0b1"
-OTHER_PHONE: Final = "00000000-0000-4000-8000-00000000c0ff"
-CALLER: Final = "+15550100001"  # synthetic patient P1 of clinic A (vb1_support.PATIENTS_A)
-DOB_OK: Final = "1970-01-01"
+ORG: Final = w.ORG
+OTHER_ORG: Final = w.OTHER_ORG
+ASSIST_A1: Final = w.ASSIST_A1
+ASSIST_B1: Final = w.ASSIST_B1
+UNKNOWN_ASSIST: Final = w.UNKNOWN_ASSIST
+PHONE_A1: Final = w.PHONE_A1
+PHONE_B1: Final = w.PHONE_B1
+OTHER_PHONE: Final = w.OTHER_PHONE
+DOB_OK: Final = w.DOB_OK
 REASON: Final = "staff_request"
 H2: Final = "m05_vb_handoff_process"
 E: Final = "m05_vb_session_end"
-VBC_PAUSE_POINTS: Final = ("before_claim", "after_claim", "before_end_begin")
 NON_PREDICATE_KINDS: Final = ("TEMPORARILY_UNAVAILABLE", "HANDOFF_QUEUED", "BOOKING_IN_PROGRESS",
                               "VERIFIED", "VERIFY_REQUIRED", "UNAUTHENTICATED", "SESSION_CLOSED")
 BINDING_COLS: Final = ("state", "end_kind", "end_result_kind", "end_attempts", "report_kind",
                        "report_at", "ended_status_at", "session_id", "assistant_id", "line_id",
                        "clinic_id", "phone_number_id")
-
-
-@dataclass
-class AssistantRoute:
-    line_id: str
-    clinic_id: str
-    phone_number_id: str
-    token_sha256: str
-
-
-@dataclass
-class VbcTestSettings:
-    org_id: str
-    assistants: dict[str, AssistantRoute]
-
-
-def settings_() -> VbcTestSettings:
-    return VbcTestSettings(ORG, {
-        ASSIST_A1: AssistantRoute("LINE-A1", v.CLINIC_A, PHONE_A1, v.sha(v.TOKENS["CRED-A"])),
-        ASSIST_B1: AssistantRoute("LINE-B1", v.CLINIC_B, PHONE_B1, v.sha(v.TOKENS["CRED-B"])),
-    })
-
-
-DISPLAY_MAP: Final = {"providers": {"PR-1": v.PROVIDER_DISPLAY, "PR-B": "Dr. Synthetic B"},
-                      "locations": {"L-1": v.LOCATION_DISPLAY, "L-B": "Synthetic Clinic B"}}
+assert {"before_claim", "after_claim", "before_end_begin"} <= set(PAUSE_POINTS)
 
 # --- ports ---------------------------------------------------------------------------------------
-
-
-class VbcGatewayError(Exception):
-    def __init__(self, sqlstate: str | None, message: str | None) -> None:
-        super().__init__(f"{sqlstate}: {message}")
-        self.sqlstate = sqlstate
-        self.message = message
-
-
-class VbcDbGateways:
-    """The vbc gateway port over real committed runtime-role calls (one transaction per call)."""
-
-    def __init__(self, inst: Any) -> None:
-        self.inst = inst
-        self.calls: list[str] = []
-
-    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append(gateway)
-        out = await asyncio.to_thread(w.gw, self.inst, gateway.removeprefix("m05_vbc_"), command)
-        if out["outcome"] != "success":
-            raise VbcGatewayError(out.get("sqlstate"), out.get("message"))
-        value = out["value"]
-        return value if isinstance(value, dict) else {"value": value}
-
-
-class FaultGateways(v.DbGateways):
-    """VB1 gateways with one-shot faults per gateway: "before" raises a connection error without
-    calling (nothing committed); "after" makes the real committed call, then loses the response;
-    "bad_token" makes the real call with an unknown credential hash (VB1 refuses it)."""
-
-    def __init__(self, inst: Any) -> None:
-        super().__init__(inst)
-        self.plan: dict[str, str] = {}
-        self.commands: list[tuple[str, dict[str, Any]]] = []
-
-    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
-        self.commands.append((gateway, json.loads(json.dumps(command))))
-        mode = self.plan.pop(gateway, None)
-        if mode == "before":
-            self.calls.append(gateway + ":lost-before")
-            raise v.GatewayError("08006", "connection failure")
-        if mode == "bad_token":
-            command = {**command, "auth": {**command["auth"],
-                                           "token_sha256": v.sha("vbc-wrong-line-token")}}
-        out = await super().call(gateway, command)
-        if mode == "after":
-            self.calls.append(gateway + ":lost-after")
-            raise v.GatewayError("08006", "connection failure")
-        return out
 
 
 class RecordingService(VoiceBookingService):
@@ -297,66 +203,29 @@ class RecordingService(VoiceBookingService):
         return r
 
 
-class VbcPauses:
-    """The Translator pause seam: `hold(name)` blocks there until `release(name)`; `kill(name)`
-    raises `v.WorkerKilled` there. `seen` records every point reached."""
-
-    def __init__(self) -> None:
-        self.seen: list[str] = []
-        self._kill: set[str] = set()
-        self._hold: dict[str, asyncio.Event] = {}
-        self._reached: dict[str, asyncio.Event] = {}
-
-    def hold(self, name: str) -> None:
-        assert name in VBC_PAUSE_POINTS, name
-        self._hold[name] = asyncio.Event()
-        self._reached[name] = asyncio.Event()
-
-    async def reached(self, name: str) -> None:
-        await self._reached[name].wait()
-
-    def release(self, name: str) -> None:
-        ev = self._hold.pop(name, None)
-        if ev is not None:
-            ev.set()
-
-    def release_all(self) -> None:
-        for name in list(self._hold):
-            self.release(name)
-
-    async def __call__(self, name: str) -> None:
-        assert name in VBC_PAUSE_POINTS, f"unpinned vbc pause point {name!r}"
-        self.seen.append(name)
-        if name in self._kill:
-            raise v.WorkerKilled(name)
-        if name in self._hold:
-            self._reached[name].set()
-            await self._hold[name].wait()
-
-
 @dataclass
 class Rig:
     inst: Any
     sim: Any
     clock: v.FakeClock
-    settings: VbcTestSettings
+    settings: w.VbcSettings
     vb1: RecordingService
-    vb1_gws: FaultGateways
-    vbc_gws: VbcDbGateways
+    vb1_gws: w.FaultGateways
+    vbc_gws: w.VbcGateways
     t: Translator
-    pause: VbcPauses
+    pause: w.VbcPauses
     vb1_pause: v.Pauses
 
 
-def rig(inst: Any, sim: Any, clock: v.FakeClock, settings: VbcTestSettings | None = None,
+def rig(inst: Any, sim: Any, clock: v.FakeClock, settings: w.VbcSettings | None = None,
         worker: str = "w1") -> Rig:
     vb1_pause = v.Pauses()
-    gws = FaultGateways(inst)
+    gws = w.FaultGateways(inst)
     vb1 = RecordingService(gws, sim, worker_id=worker, clock=clock, pause=vb1_pause)
-    pause = VbcPauses()
-    vbc_gws = VbcDbGateways(inst)
-    s = settings if settings is not None else settings_()
-    t = Translator(vbc_gws, vb1, settings=s, display_map=DISPLAY_MAP, clock=clock, pause=pause)
+    pause = w.VbcPauses()
+    vbc_gws = w.VbcGateways(inst)
+    s = settings if settings is not None else w.settings()
+    t = w.translator(vbc_gws, vb1, clock, settings_=s, pause=pause)
     return Rig(inst, sim, clock, s, vb1, gws, vbc_gws, t, pause, vb1_pause)
 
 
@@ -383,59 +252,11 @@ def run(scenario: Callable[[], Coroutine[Any, Any, None]]) -> None:
     asyncio.run(scenario())
 
 
-# --- Vapi-shaped messages ------------------------------------------------------------------------
+# --- Vapi-shaped messages and replies: the shared builders (vbc_support) -------------------------
 
-
-def new_call() -> str:
-    return str(uuid.uuid4())
-
-
-def envelope(kind: str | None, call_id: str, assistant: str = ASSIST_A1, *,
-             org: str = ORG, phone: str | None = PHONE_A1) -> dict[str, Any]:
-    call: dict[str, Any] = {"id": call_id, "orgId": org, "assistantId": assistant,
-                            "customer": {"number": CALLER}}
-    if phone is not None:
-        call["phoneNumberId"] = phone
-    msg: dict[str, Any] = {"call": call, "customer": {"number": CALLER},
-                           "timestamp": 1_800_000_000_000}
-    if kind is not None:
-        msg["type"] = kind
-    return msg
-
-
-def tool_msg(call_id: str, entries: list[tuple[str, str, dict[str, Any]]],
-             assistant: str = ASSIST_A1, **kw: Any) -> dict[str, Any]:
-    msg = envelope("tool-calls", call_id, assistant, **kw)
-    msg["toolCallList"] = [{"id": tc, "type": "function",
-                            "function": {"name": name, "arguments": args}}
-                           for tc, name, args in entries]
-    return msg
-
-
-def status_msg(call_id: str, status: str = "ended", assistant: str = ASSIST_A1,
-               **kw: Any) -> dict[str, Any]:
-    msg = envelope("status-update", call_id, assistant, **kw)
-    msg["status"] = status
-    return msg
-
-
-def report_msg(call_id: str, reason: str | None, assistant: str = ASSIST_A1,
-               **kw: Any) -> dict[str, Any]:
-    msg = envelope("end-of-call-report", call_id, assistant, **kw)
-    if reason is not None:
-        msg["endedReason"] = reason
-    return msg
-
-
-def pcid(call_id: str, org: str = ORG) -> str:
-    return f"vapi:{org}:{call_id}"
-
-
-async def handle_(t: Translator, message: dict[str, Any]) -> dict[str, Any]:
-    try:
-        return await t.handle(message)
-    except NotImplementedError as error:
-        pytest.fail(f"SCAFFOLDING at red: Translator.handle raised NotImplementedError({error})")
+new_call = w.new_call
+pcid = w.pcid
+handle_ = w.handle
 
 
 async def sweep_(fn: Callable[[], Awaitable[int]], label: str) -> int:
@@ -457,17 +278,10 @@ async def refused(t: Translator, message: dict[str, Any], *,
     raise AssertionError(f"expected a refusal, got reply {out!r}")
 
 
-def result(reply: dict[str, Any], tool_call_id: str) -> str:
-    entries = [e for e in reply.get("results", []) if e.get("toolCallId") == tool_call_id]
-    assert len(entries) == 1, f"expected one result for {tool_call_id}, got {reply!r}"
-    text = entries[0].get("result")
-    assert isinstance(text, str), f"result for {tool_call_id} is not a flat string: {text!r}"
-    return text
-
-
 async def tool(r: Rig, call_id: str, tc: str, name: str, args: dict[str, Any],
                assistant: str = ASSIST_A1) -> str:
-    return result(await handle_(r.t, tool_msg(call_id, [(tc, name, args)], assistant)), tc)
+    reply = await handle_(r.t, w.tool_calls(call_id, [(tc, name, args)], assistant))
+    return w.only_result(reply, tc, name)
 
 
 async def verified_call(r: Rig, call_id: str) -> str:
@@ -542,44 +356,15 @@ def assert_binding(inst: Any, call_id: str, **want: Any) -> dict[str, Any]:
 
 
 def end_done(inst: Any, call_id: str, kind: str, clinic: str = v.CLINIC_A) -> dict[str, Any]:
-    return w.gw(inst, "end_done", {"provider": "vapi", "org_id": ORG, "call_id": call_id,
-                                   "clinic_id": clinic, "kind": kind,
-                                   "now": "2027-03-15T13:00:00Z"})
+    return w.gw(inst, "end_done", {**w.call_key(call_id, clinic), "kind": kind})
 
 
 def vb1_end_kinds(r: Rig) -> list[str]:
     return [str(c["kind"]) for g, c in r.vb1_gws.commands if g == E]
 
 
-class LockBarrier(v.RowLockBarrier):
-    """`v.RowLockBarrier` over an arbitrary lock-taking statement on the admin login, held in an
-    open transaction; `rollback=True` ends it with ROLLBACK (an uncommitted same-key insert)."""
-
-    def __init__(self, inst: Any, statement: str, params: tuple[Any, ...] = (), *,
-                 rollback: bool = False, expect_row: bool = False) -> None:
-        self.conn = psycopg.connect(inst.ids.admin)
-        self.pid = int(self.conn.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
-        cur = self.conn.execute(sql.SQL(statement.replace("{schema}", inst.schema)), params)  # type: ignore[arg-type]
-        if expect_row:
-            assert cur.fetchone() is not None, "barrier: row not found"
-        self.inst = inst
-        self._rollback = rollback
-
-    def release(self) -> None:
-        if not self.conn.closed:
-            if self._rollback:
-                self.conn.rollback()
-            else:
-                self.conn.commit()
-            self.conn.close()
-
-    close = release
-
-
-def binding_lock(inst: Any, call_id: str) -> LockBarrier:
-    return LockBarrier(inst, "SELECT 1 FROM {schema}.m05_vbc_calls WHERE provider = 'vapi'"
-                       " AND org_id = %s AND call_id = %s FOR UPDATE", (ORG, call_id),
-                       expect_row=True)
+LockBarrier = w.LockBarrier
+binding_lock = w.binding_lock
 
 
 # =================================================================================================
@@ -593,7 +378,7 @@ def test_e1_unlisted_types_answer_empty_and_create_nothing(install: Any, sim: An
     async def scenario() -> None:
         r = rig(install, sim, clock)
         for kind in ("assistant-request", "transcript", "vbc-unknown-type", None):
-            reply = await handle_(r.t, envelope(kind, new_call()))
+            reply = await handle_(r.t, w.envelope(kind, new_call()))
             assert reply == {}, f"{kind!r}: {reply!r}"
             assert (n_bindings(install), n_sessions(install)) == (0, 0), kind
             assert r.vb1.replies == [] and r.vb1_gws.calls == [], kind
@@ -628,9 +413,9 @@ def test_e2_envelope_violations_are_400_and_create_nothing(install: Any, sim: An
         "malformed phoneNumberId": put(("call", "phoneNumberId"), "+15550100001"),
     }
     builders: dict[str, Callable[[str], dict[str, Any]]] = {
-        "tool-calls": lambda c: tool_msg(c, [("tc-1", "lookup", {})]),
-        "status-update": lambda c: status_msg(c),
-        "end-of-call-report": lambda c: report_msg(c, "customer-ended-call"),
+        "tool-calls": lambda c: w.tool_calls(c, [("tc-1", "lookup", {})]),
+        "status-update": lambda c: w.status_ended(c),
+        "end-of-call-report": lambda c: w.end_report(c, "customer-ended-call"),
     }
 
     async def scenario() -> None:
@@ -644,7 +429,7 @@ def test_e2_envelope_violations_are_400_and_create_nothing(install: Any, sim: An
             assert r.vb1.replies == [], (kind, label)
         # control: the documented fallback message.assistant.id is accepted
         c = new_call()
-        m = status_msg(c, status="in-progress")
+        m = w.status_update(c, "in-progress")
         m["call"].pop("assistantId")
         m["assistant"] = {"id": ASSIST_A1}
         assert await handle_(r.t, m) == {}
@@ -664,12 +449,12 @@ def test_b1_wrong_org_unknown_assistant_foreign_phone_refused(install: Any, sim:
     async def scenario() -> None:
         r = rig(install, sim, clock)
         cases = {
-            "wrong orgId": tool_msg(new_call(), [("tc-1", "lookup", {})], org=OTHER_ORG),
-            "unknown assistantId": tool_msg(new_call(), [("tc-1", "lookup", {})],
+            "wrong orgId": w.tool_calls(new_call(), [("tc-1", "lookup", {})], org=OTHER_ORG),
+            "unknown assistantId": w.tool_calls(new_call(), [("tc-1", "lookup", {})],
                                             UNKNOWN_ASSIST),
-            "phone of another assistant": tool_msg(new_call(), [("tc-1", "lookup", {})],
+            "phone of another assistant": w.tool_calls(new_call(), [("tc-1", "lookup", {})],
                                                    phone=PHONE_B1),
-            "unknown phone": status_msg(new_call(), phone=OTHER_PHONE),
+            "unknown phone": w.status_ended(new_call(), phone=OTHER_PHONE),
         }
         for label, m in cases.items():
             await refused(r.t, m)
@@ -683,9 +468,9 @@ def test_b2_first_event_of_each_type_binds_once_in_any_order(install: Any, sim: 
                                                              clock: Any) -> None:
     """B2. Red: SCAFFOLDING."""
     events: dict[str, Callable[[str], dict[str, Any]]] = {
-        "tool": lambda c: tool_msg(c, [(f"tc-{c[:4]}", "lookup", {})]),
-        "status": lambda c: status_msg(c),
-        "report": lambda c: report_msg(c, "customer-ended-call"),
+        "tool": lambda c: w.tool_calls(c, [(f"tc-{c[:4]}", "lookup", {})]),
+        "status": lambda c: w.status_ended(c),
+        "report": lambda c: w.end_report(c, "customer-ended-call"),
     }
 
     async def scenario() -> None:
@@ -715,8 +500,8 @@ def test_b3_same_call_with_another_clinics_assistant_conflicts(install: Any, sim
         before = binding(install, c)
         assert before is not None and before["clinic_id"] == v.CLINIC_A
         n_vb1 = len(r.vb1.replies)
-        await refused(r.t, tool_msg(c, [("tc-2", "lookup", {})], ASSIST_B1, phone=PHONE_B1))
-        await refused(r.t, status_msg(c, assistant=ASSIST_B1, phone=PHONE_B1))
+        await refused(r.t, w.tool_calls(c, [("tc-2", "lookup", {})], ASSIST_B1, phone=PHONE_B1))
+        await refused(r.t, w.status_ended(c, assistant=ASSIST_B1, phone=PHONE_B1))
         assert binding(install, c) == before
         assert sessions_of(install, pcid(c)) == [(before["session_id"], v.CLINIC_A)]
         assert v.q(install, "SELECT count(*) FROM {schema}.m05_vb_call_sessions"
@@ -741,8 +526,8 @@ def test_b4_concurrent_conflicting_first_events_one_binding(install: Any, sim: A
             (ORG, c, ASSIST_A1, v.CLINIC_A), rollback=True)
         tasks: list[asyncio.Task[Any]] = []
         try:
-            tasks = [asyncio.create_task(ra.t.handle(tool_msg(c, [("tc-a", "lookup", {})]))),
-                     asyncio.create_task(rb.t.handle(tool_msg(c, [("tc-b", "lookup", {})],
+            tasks = [asyncio.create_task(ra.t.handle(w.tool_calls(c, [("tc-a", "lookup", {})]))),
+                     asyncio.create_task(rb.t.handle(w.tool_calls(c, [("tc-b", "lookup", {})],
                                                               ASSIST_B1, phone=PHONE_B1)))]
             await barrier.wait_for(2, timeout=10.0)
         finally:
@@ -768,11 +553,11 @@ def test_b5_same_call_same_clinic_other_phone_refused(install: Any, sim: Any,
     async def scenario() -> None:
         r = rig(install, sim, clock)
         c = new_call()
-        await handle_(r.t, tool_msg(c, [("tc-1", "lookup", {})]))
+        await handle_(r.t, w.tool_calls(c, [("tc-1", "lookup", {})]))
         before = assert_binding(install, c, phone_number_id=PHONE_A1)
         n_vb1 = len(r.vb1.replies)
-        await refused(r.t, tool_msg(c, [("tc-2", "lookup", {})], phone=OTHER_PHONE))
-        await refused(r.t, report_msg(c, "customer-ended-call", phone=OTHER_PHONE))
+        await refused(r.t, w.tool_calls(c, [("tc-2", "lookup", {})], phone=OTHER_PHONE))
+        await refused(r.t, w.end_report(c, "customer-ended-call", phone=OTHER_PHONE))
         assert binding(install, c) == before
         assert len(sessions_of(install, pcid(c))) == 1 and n_sessions(install) == 1
         assert len(r.vb1.replies) == n_vb1
@@ -854,7 +639,7 @@ def test_n1_report_reasons_map_to_done_or_disconnect_only(install: Any, sim: Any
             c = new_call()
             await tool(r, c, "tc-1", "lookup", {})
             n_end = len(vb1_end_kinds(r))
-            assert await handle_(r.t, report_msg(c, reason)) == {}
+            assert await handle_(r.t, w.end_report(c, reason)) == {}
             assert vb1_end_kinds(r)[n_end:] == [kind], reason
             want_status = "ABANDONED" if kind == "disconnect" else "DECLINED"
             b = assert_binding(install, c, state="ENDED", end_kind=kind,
@@ -874,7 +659,7 @@ def test_n2_status_ended_first_then_report_records_only(install: Any, sim: Any,
         sid = await verified_call(r, c)
         seen: list[dict[str, Any] | None] = []
         r.vb1.on_end = lambda: seen.append(binding(install, c))
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         assert len(seen) == 1 and seen[0] is not None, seen
         assert (seen[0]["state"], seen[0]["end_kind"], seen[0]["end_result_kind"]) == \
             ("ENDING", "disconnect", None), seen[0]
@@ -885,17 +670,36 @@ def test_n2_status_ended_first_then_report_records_only(install: Any, sim: Any,
         assert b["ended_status_at"] is not None
         assert v.session_row(install, sid)["status"] == "ABANDONED"
         clock.advance(seconds=5)
-        assert await handle_(r.t, report_msg(c, "customer-ended-call")) == {}
+        assert await handle_(r.t, w.end_report(c, "customer-ended-call")) == {}
         assert vb1_end_kinds(r) == ["disconnect"], "a later report called VB1 end"
         b2 = assert_binding(install, c, state="ENDED", end_kind="disconnect",
                             end_result_kind="SESSION_ENDED", report_kind="customer-ended-call")
         assert b2["report_at"] is not None
-        out = v.as_role(install, v.OWNER, "UPDATE {schema}.m05_vbc_calls SET state = 'REPORTED'"
-                        " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (ORG, c))
-        assert out["outcome"] == "error" and out["sqlstate"] == "23514", out
-        assert binding(install, c) == b2
+        assert_reported_is_not_a_state(install, c)
 
     run(scenario)
+
+
+def assert_reported_is_not_a_state(inst: Any, call_id: str) -> None:
+    before = binding(inst, call_id)
+    assert before is not None, call_id
+    out = v.as_role(inst, v.OWNER, "UPDATE {schema}.m05_vbc_calls SET state = 'REPORTED'"
+                    " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (ORG, call_id))
+    assert out["outcome"] == "error" and out["sqlstate"] == "23514", out
+    assert binding(inst, call_id) == before
+
+
+def test_n2_reported_is_not_a_binding_state_check(install: Any) -> None:
+    """N2 CHECK (no Translator): the binding row N2 ends with (ENDED, SESSION_ENDED, report
+    recorded), seeded by owner DML; `state = 'REPORTED'` violates the CHECK (23514), row
+    unchanged. CONTROL: passes at red (t239 has the state CHECK)."""
+    c = new_call()
+    w.seed_binding(install, c, state="ENDED", end_kind="disconnect",
+                   end_result_kind="SESSION_ENDED", end_attempts=1,
+                   report_kind="customer-ended-call")
+    assert_binding(install, c, state="ENDED", end_result_kind="SESSION_ENDED",
+                   report_kind="customer-ended-call")
+    assert_reported_is_not_a_state(install, c)
 
 
 def test_n3_report_first_then_late_status_never_moves_back(install: Any, sim: Any,
@@ -905,13 +709,13 @@ def test_n3_report_first_then_late_status_never_moves_back(install: Any, sim: An
         r = rig(install, sim, clock)
         c = new_call()
         sid = await verified_call(r, c)
-        assert await handle_(r.t, report_msg(c, "customer-ended-call")) == {}
+        assert await handle_(r.t, w.end_report(c, "customer-ended-call")) == {}
         assert vb1_end_kinds(r) == ["done"]
         b = assert_binding(install, c, state="ENDED", end_kind="done",
                            end_result_kind="SESSION_ENDED", report_kind="customer-ended-call")
         assert v.session_row(install, sid)["status"] == "DECLINED"
         clock.advance(seconds=3)
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         assert vb1_end_kinds(r) == ["done"], "the late status-update called VB1 end"
         b2 = assert_binding(install, c, state="ENDED", end_kind="done",
                             end_result_kind="SESSION_ENDED", report_kind="customer-ended-call",
@@ -931,13 +735,13 @@ def test_n4_duplicate_report_and_duplicate_status_end_once(install: Any, sim: An
         await tool(r, cx, "tc-1", "lookup", {})
         await tool(r, cy, "tc-1", "lookup", {})
         for _ in range(2):
-            assert await handle_(r.t, report_msg(cx, "assistant-ended-call")) == {}
+            assert await handle_(r.t, w.end_report(cx, "assistant-ended-call")) == {}
         assert vb1_end_kinds(r) == ["done"]
         bx = assert_binding(install, cx, state="ENDED", end_kind="done",
                             end_result_kind="SESSION_ENDED",
                             report_kind="assistant-ended-call")
         for _ in range(2):
-            assert await handle_(r.t, status_msg(cy)) == {}
+            assert await handle_(r.t, w.status_ended(cy)) == {}
         assert vb1_end_kinds(r) == ["done", "disconnect"]
         assert_binding(install, cy, state="ENDED", end_kind="disconnect",
                        end_result_kind="SESSION_ENDED", report_kind=None)
@@ -977,7 +781,7 @@ def test_n5_end_not_complete_stays_ending_then_sweep_completes(install: Any, sim
         else:
             r.vb1_gws.plan[E] = {"lost_before": "before", "lost_after": "after",
                                  "refusal_bad_token": "bad_token"}[variant]
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         # --- the fault step: NOT complete
         ends = r.vb1.of("end")
         assert [(x.status, x.kind) for x in ends] == [first], ends
@@ -1014,12 +818,7 @@ def test_n5_end_done_refuses_non_predicate_kinds_in_sql(install: Any, kind: str)
     """N5 (SQL predicate, no Translator). Red: SEMANTIC (P0001 'VBC skeleton', not
     VBC_NOT_COMPLETE)."""
     c = new_call()
-    out = v.as_role(install, v.OWNER, "INSERT INTO {schema}.m05_vbc_calls (provider, org_id,"
-                    " call_id, assistant_id, phone_number_id, line_id, clinic_id, state,"
-                    " end_kind, end_attempts, created_at, last_event_at, updated_at) VALUES"
-                    " ('vapi', %s, %s, %s, %s, 'LINE-A1', %s, 'ENDING', 'disconnect', 1, now(),"
-                    " now(), now())", (ORG, c, ASSIST_A1, PHONE_A1, v.CLINIC_A))
-    assert out["outcome"] == "success", out
+    w.seed_binding(install, c, state="ENDING", end_kind="disconnect", end_attempts=1)
     before = binding(install, c)
     got = end_done(install, c, kind)
     assert (got.get("outcome"), got.get("sqlstate"), got.get("message")) == (
@@ -1034,16 +833,16 @@ def test_n5b_repeated_end_after_ended_calls_nothing(install: Any, sim: Any,
         r = rig(install, sim, clock)
         c = new_call()
         sid = await verified_call(r, c)
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         b = assert_binding(install, c, state="ENDED", end_result_kind="SESSION_ENDED")
         session = v.session_row(install, sid)
         n_vb1 = len(r.vb1_gws.calls)
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         clock.advance(seconds=61)
         assert await sweep_(r.t.end_sweep, "end_sweep") == 0
         assert len(r.vb1_gws.calls) == n_vb1, "a repeated end reached VB1"
         assert binding(install, c) == b
-        assert await handle_(r.t, report_msg(c, "silence-timed-out")) == {}
+        assert await handle_(r.t, w.end_report(c, "silence-timed-out")) == {}
         assert len(r.vb1_gws.calls) == n_vb1
         assert_binding(install, c, state=b["state"], end_kind=b["end_kind"],
                        end_result_kind=b["end_result_kind"], end_attempts=b["end_attempts"],
@@ -1084,7 +883,7 @@ def test_n7_tools_after_end_refused_and_stored(install: Any, sim: Any, clock: An
         c = new_call()
         first = await tool(r, c, "tc-1", "lookup", {})
         assert first == vb_text.VERIFY_PROMPT_TEXT
-        assert await handle_(r.t, status_msg(c)) == {}
+        assert await handle_(r.t, w.status_ended(c)) == {}
         n_vb1 = len(r.vb1_gws.calls)
         assert await tool(r, c, "tc-2", "verify", {"dob": DOB_OK}) == ENDED_TEXT
         assert ledger(install, c, "tc-2") == {"state": "DONE", "tool_name": "verify",
@@ -1097,7 +896,7 @@ def test_n7_tools_after_end_refused_and_stored(install: Any, sim: Any, clock: An
         # after an end-of-call-report
         d = new_call()
         await tool(r, d, "tc-1", "lookup", {})
-        assert await handle_(r.t, report_msg(d, "customer-ended-call")) == {}
+        assert await handle_(r.t, w.end_report(d, "customer-ended-call")) == {}
         n_vb1 = len(r.vb1_gws.calls)
         assert await tool(r, d, "tc-3", "availability", {"visit_type": "VT-1"}) == ENDED_TEXT
         assert ledger(install, d, "tc-3") == {"state": "DONE", "tool_name": "availability",
@@ -1123,8 +922,8 @@ def test_n8_concurrent_end_and_new_tool_serialise_on_binding(install: Any, sim: 
         r_tool.pause.hold("before_claim")
         if order == "tool_first":
             r_tool.pause.hold("after_claim")
-        end_task = asyncio.create_task(r_end.t.handle(status_msg(c)))
-        tool_task = asyncio.create_task(r_tool.t.handle(tool_msg(c, [("tc-n", "lookup", {})])))
+        end_task = asyncio.create_task(r_end.t.handle(w.status_ended(c)))
+        tool_task = asyncio.create_task(r_tool.t.handle(w.tool_calls(c, [("tc-n", "lookup", {})])))
         barrier: LockBarrier | None = None
         try:
             await asyncio.wait_for(asyncio.gather(r_end.pause.reached("before_end_begin"),
@@ -1154,7 +953,7 @@ def test_n8_concurrent_end_and_new_tool_serialise_on_binding(install: Any, sim: 
         for o in outs:
             assert not isinstance(o, NotImplementedError), f"SCAFFOLDING at red: {o!r}"
         assert outs[0] == {}, outs
-        text = result(outs[1], "tc-n")
+        text = w.result(outs[1], "tc-n", "lookup")
         assert_binding(install, c, state="ENDED", end_kind="disconnect",
                        end_result_kind="SESSION_ENDED")
         assert v.session_row(install, sid)["status"] == "ABANDONED"
@@ -1188,7 +987,8 @@ def test_n9a_end_before_vb1_b1_book_refused_session_closed(install: Any, sim: An
         c = new_call()
         sid = await offered_call(r, c)
         r.pause.hold("after_claim")
-        book = asyncio.create_task(r.t.handle(tool_msg(c, [("tc-book", "book", {"option": 1})])))
+        book = asyncio.create_task(
+            r.t.handle(w.tool_calls(c, [("tc-book", "book", {"option": 1})])))
         try:
             await asyncio.wait_for(r.pause.reached("after_claim"), 20)
             assert ledger(install, c, "tc-book") == {"state": "CLAIMED", "tool_name": "book",
@@ -1196,7 +996,7 @@ def test_n9a_end_before_vb1_b1_book_refused_session_closed(install: Any, sim: An
             assert r.vb1.of("book") == [] and n_ops(install) == 0
             assert v.session_row(install, sid)["status"] == "VERIFIED"
             # end commits first
-            assert await handle_(r.t, status_msg(c)) == {}
+            assert await handle_(r.t, w.status_ended(c)) == {}
             assert [x.kind for x in r.vb1.of("end")] == ["SESSION_ENDED"]
             assert_binding(install, c, state="ENDED", end_kind="disconnect",
                            end_result_kind="SESSION_ENDED")
@@ -1211,7 +1011,7 @@ def test_n9a_end_before_vb1_b1_book_refused_session_closed(install: Any, sim: An
         assert appointments(sim) == 0
         assert ledger(install, c, "tc-book") == {"state": "DONE", "tool_name": "book",
                                                  "reply_text": ENDED_TEXT, "has_payload": True}
-        assert result(out, "tc-book") == ENDED_TEXT
+        assert w.result(out, "tc-book", "book") == ENDED_TEXT
         assert v.session_row(install, sid)["status"] == "ABANDONED"
         assert_binding(install, c, state="ENDED", end_result_kind="SESSION_ENDED")
 
@@ -1227,14 +1027,15 @@ def test_n9b_end_after_vb1_b1_recorded_and_booking_finalises(install: Any, sim: 
         c = new_call()
         sid = await offered_call(r, c)
         r.vb1_pause.hold("after_intent")
-        book = asyncio.create_task(r.t.handle(tool_msg(c, [("tc-book", "book", {"option": 1})])))
+        book = asyncio.create_task(
+            r.t.handle(w.tool_calls(c, [("tc-book", "book", {"option": 1})])))
         try:
             await asyncio.wait_for(r.vb1_pause.reached("after_intent"), 20)
             s = v.session_row(install, sid)
             assert s["status"] == "BOOKING" and s["active_op_id"] is not None, s
             assert ledger(install, c, "tc-book") == {"state": "CLAIMED", "tool_name": "book",
                                                      "reply_text": None, "has_payload": True}
-            assert await handle_(ender.t, status_msg(c)) == {}
+            assert await handle_(ender.t, w.status_ended(c)) == {}
             assert [x.kind for x in ender.vb1.of("end")] == ["END_RECORDED"]
             assert_binding(install, c, state="ENDED", end_kind="disconnect",
                            end_result_kind="END_RECORDED")
@@ -1254,13 +1055,13 @@ def test_n9b_end_after_vb1_b1_recorded_and_booking_finalises(install: Any, sim: 
         assert ops[0]["client_op_id"] == client_op_id(pcid(c), "tc-book")
         assert appointments(sim) == 1
         text = json.loads(books[0].body)["text"]
-        assert result(out, "tc-book") == text
+        assert w.result(out, "tc-book", "book") == text
         assert ledger(install, c, "tc-book") == {"state": "DONE", "tool_name": "book",
                                                  "reply_text": text, "has_payload": True}
         b = assert_binding(install, c, state="ENDED", end_result_kind="END_RECORDED")
         # a repeated end signal calls nothing (N5b); VB1 itself would now answer BOOKED
         n_end = len(vb1_end_kinds(r)) + len(vb1_end_kinds(ender))
-        assert await handle_(ender.t, report_msg(c, "customer-ended-call")) == {}
+        assert await handle_(ender.t, w.end_report(c, "customer-ended-call")) == {}
         assert len(vb1_end_kinds(r)) + len(vb1_end_kinds(ender)) == n_end
         assert_binding(install, c, state="ENDED", end_kind=b["end_kind"],
                        end_result_kind="END_RECORDED", report_kind="customer-ended-call")

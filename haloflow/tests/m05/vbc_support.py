@@ -1,24 +1,79 @@
 """vbc (connected booking P1a) test support: a REAL t252 tenant (VB1 t238 plus the vbc unit),
-seeded with the VB1 synthetic fixtures, and vbc gateway calls as the runtime role.
+seeded with the VB1 synthetic fixtures, vbc gateway calls as the runtime role, and the ONE shared
+test-side statement of the P1a Translator interface contract used by every vbc DB test file.
 
 SYNTHETIC ONLY: every identifier below is invented.
+
+The shared contract (every vbc test file relies on exactly this; nothing restates it differently)
+---------------------------------------------------------------------------------------------------
+- Constructor: `Translator(gateways, vb1, *, settings, display_map, clock, pause=None)`
+  (`translator()` below builds one).
+  - `gateways`: the vbc gateway port `VbcGateways`: `async call(gateway, command) -> dict`, where
+    `gateway` is the full SQL name `m05_vbc_<name>`; one committed runtime-role call per method
+    call; a SQL error RAISES `vb1_support.GatewayError` (`.sqlstate`, `.message`), as VB1's
+    DbGateways does; a non-object value is wrapped as `{"value": value}`.
+  - `vb1`: a VB1 `VoiceBookingService` (its public request methods only), here over
+    `FaultGateways` (one-shot VB1 gateway faults).
+  - `settings`: `VbcSettings`, read on EVERY event (not copied at construction): `org_id` (the only
+    accepted `message.call.orgId`) and `assistants`, a mapping of assistant id to an
+    `AssistantRoute(line_id, clinic_id, phone_number_id, token_sha256)`; `token_sha256` is the VB1
+    line credential hash used to build `Auth(token_sha256, line_id)`. `settings()` gives ASSIST_A1
+    -> LINE-A1 / clinic A (credential CRED-A) and ASSIST_B1 -> LINE-B1 / clinic B (CRED-B), the
+    lines and credentials vb1_support seeds.
+  - `display_map`: `{"providers": {provider_id: name}, "locations": {location_id: name}}`
+    (`DISPLAY_MAP`).
+  - `clock`: a zero-argument callable returning an aware UTC `datetime` (`vb1_support.FakeClock`,
+    shared with VB1); the Translator passes its `now` to every gateway, so a lease is
+    `now + LEASE_S`.
+  - `pause`: an async callable `pause(name)` awaited at each of `vbc_contract.PAUSE_POINTS` (the
+    comment on each says where it sits); `VbcPauses` is the test seam (hold / release / kill).
+- Messages (provider facts section 1): `handle(message)` takes the `message` object (the body's
+  `message` member). Allowed types carry `call: {id, orgId, assistantId, phoneNumberId,
+  customer: {number}}` and `customer: {number}`; `message.assistant.id` is the documented
+  fallback for `call.assistantId`. `tool-calls` carries `toolCallList: [{"id", "type":
+  "function", "function": {"name", "arguments": <object>}}]` (`tool_calls()`); `status-update`
+  carries `status` (`status_update()` / `status_ended()`); `end-of-call-report` carries
+  `endedReason` when present (`end_report()`).
+- Replies: `tool-calls` -> `{"results": [{"name", "toolCallId", "result": <flat string>}, ...]}`
+  in list order (`result()` / `only_result()` extract one); every other type -> `{}`.
+- Tool arguments: lookup `{}`, verify `{"dob"}`, availability `{"visit_type"}`, book
+  `{"option"}`, handoff `{"reason"}`.
+- VB1 `provider_call_id` is `"vapi:" + orgId + ":" + call.id` (`pcid()`); a book's VB1
+  `client_op_id` is `vbc_contract.client_op_id(provider_call_id, toolCallId)`.
+- Gateway commands are ONE flat JSON object: the call key `{"provider": "vapi", "org_id",
+  "call_id", "clinic_id", "now"}` (`call_key()`), plus `"tool_call_id"` for ledger gateways
+  (`tool_key()`), plus per gateway: claim `tool_name`, `digest`; finish `claim_token`,
+  `reply_text`; recovered `kind`, `reply_text`; end_done `kind`.
+- Gateway returned values (the `value` of a successful `gw()` call):
+  claim on a DONE row with the same digest `{"outcome": "REPLAY", "reply_text"}`;
+  finish `{"outcome": "FINISHED"}` or `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`;
+  recovered `{"outcome": "RECOVERED" | "NOOP", "reply_text": <stored>}`.
+  Raised errors: P0001 `VBC_NOT_COMPLETE` / `VBC_PAYLOAD_MISMATCH` / `VBC_BINDING_CONFLICT`,
+  P0002 `VBC_NOT_FOUND`. Other success values are not pinned by these files.
+- Request digest: sha256 of canonical JSON `{"arguments", "name"}` (sorted keys, no spaces,
+  ASCII) (`request_digest()`).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any, Final
 
 import d3c3_support as z
 import hx1_support as h
 import m02_support
 import psycopg
+import pytest
 import sa_support as sa
 import vb1_support as v
 from psycopg import sql
 
-from haloflow.m05.vbc_contract import VBC_SKELETON
+from haloflow.m05.vbc_contract import PAUSE_POINTS, VBC_SKELETON
 
 VBC_TARGET: Final = 252
 SKELETON: Final = VBC_SKELETON
@@ -128,3 +183,304 @@ def is_skeleton(outcome: dict[str, Any]) -> bool:
 as_role = v.as_role
 q = v.q
 OWNER: Final = v.OWNER
+
+
+# =================================================================================================
+# The shared Translator contract (see the module docstring)
+# =================================================================================================
+
+# --- synthetic configuration (invented identifiers; lines and credentials seeded by vb1_support) -
+
+ORG: Final = "00000000-0000-4000-8000-00000000a001"
+OTHER_ORG: Final = "00000000-0000-4000-8000-00000000a0ff"
+ASSIST_A1: Final = "00000000-0000-4000-8000-00000000b0a1"
+ASSIST_B1: Final = "00000000-0000-4000-8000-00000000b0b1"
+UNKNOWN_ASSIST: Final = "00000000-0000-4000-8000-00000000b0ff"
+PHONE_A1: Final = "00000000-0000-4000-8000-00000000c0a1"
+PHONE_B1: Final = "00000000-0000-4000-8000-00000000c0b1"
+OTHER_PHONE: Final = "00000000-0000-4000-8000-00000000c0ff"
+LINE_A1: Final = "LINE-A1"
+LINE_B1: Final = "LINE-B1"
+CALLER: Final = v.PATIENTS_A[0][1]  # synthetic patient P1 of clinic A
+DOB_OK: Final = v.PATIENTS_A[0][3]
+NOW: Final = "2027-03-15T13:00:00Z"  # vb1_support.FakeClock's start, as a gateway `now`
+assert v.LINES[LINE_A1] == v.CLINIC_A and v.LINES[LINE_B1] == v.CLINIC_B
+
+
+@dataclass(frozen=True)
+class AssistantRoute:
+    line_id: str
+    clinic_id: str
+    phone_number_id: str | None
+    token_sha256: str
+
+
+@dataclass(frozen=True)
+class VbcSettings:
+    org_id: str
+    assistants: dict[str, AssistantRoute]
+
+
+def settings(*, token_a: str | None = None) -> VbcSettings:
+    """The two test assistants; `token_a` replaces assistant A1's credential hash (a
+    misconfigured line token)."""
+    tok_a = token_a if token_a is not None else v.sha(v.TOKENS["CRED-A"])
+    return VbcSettings(ORG, {
+        ASSIST_A1: AssistantRoute(LINE_A1, v.CLINIC_A, PHONE_A1, tok_a),
+        ASSIST_B1: AssistantRoute(LINE_B1, v.CLINIC_B, PHONE_B1, v.sha(v.TOKENS["CRED-B"])),
+    })
+
+
+DISPLAY_MAP: Final = {"providers": {"PR-1": v.PROVIDER_DISPLAY, "PR-B": "Dr. Synthetic B"},
+                      "locations": {"L-1": v.LOCATION_DISPLAY, "L-B": "Synthetic Clinic B"}}
+
+
+# --- Vapi-shaped messages (provider facts section 1) ---------------------------------------------
+
+
+def new_call() -> str:
+    return str(uuid.uuid4())
+
+
+def pcid(call_id: str, org: str = ORG) -> str:
+    """The VB1 provider_call_id of a vbc call."""
+    return f"vapi:{org}:{call_id}"
+
+
+def envelope(kind: str | None, call_id: str, assistant: str = ASSIST_A1, *,
+             org: str = ORG, phone: str | None = PHONE_A1) -> dict[str, Any]:
+    call: dict[str, Any] = {"id": call_id, "orgId": org, "assistantId": assistant,
+                            "customer": {"number": CALLER}}
+    if phone is not None:
+        call["phoneNumberId"] = phone
+    msg: dict[str, Any] = {"call": call, "customer": {"number": CALLER},
+                           "timestamp": 1_800_000_000_000}
+    if kind is not None:
+        msg["type"] = kind
+    return msg
+
+
+def tool_calls(call_id: str, entries: list[tuple[str, str, dict[str, Any]]],
+               assistant: str = ASSIST_A1, **kw: Any) -> dict[str, Any]:
+    """A `tool-calls` message; `entries` are (toolCallId, tool name, arguments) in list order."""
+    msg = envelope("tool-calls", call_id, assistant, **kw)
+    msg["toolCallList"] = [{"id": tc, "type": "function",
+                            "function": {"name": name, "arguments": args}}
+                           for tc, name, args in entries]
+    return msg
+
+
+def status_update(call_id: str, status: str, assistant: str = ASSIST_A1,
+                  **kw: Any) -> dict[str, Any]:
+    msg = envelope("status-update", call_id, assistant, **kw)
+    msg["status"] = status
+    return msg
+
+
+def status_ended(call_id: str, assistant: str = ASSIST_A1, **kw: Any) -> dict[str, Any]:
+    return status_update(call_id, "ended", assistant, **kw)
+
+
+def end_report(call_id: str, ended_reason: str | None, assistant: str = ASSIST_A1,
+               **kw: Any) -> dict[str, Any]:
+    """An `end-of-call-report`; `ended_reason=None` omits `endedReason`."""
+    msg = envelope("end-of-call-report", call_id, assistant, **kw)
+    if ended_reason is not None:
+        msg["endedReason"] = ended_reason
+    return msg
+
+
+def request_digest(name: str, args: dict[str, Any]) -> str:
+    canonical = json.dumps({"arguments": args, "name": name}, sort_keys=True,
+                           separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+# --- replies -------------------------------------------------------------------------------------
+
+
+def result(reply: dict[str, Any], tool_call_id: str, name: str | None = None) -> str:
+    """The flat `result` string of the one `results` entry for `tool_call_id` (and, when given,
+    its `name`)."""
+    assert set(reply) == {"results"}, f"a tool-calls reply has only `results`: {reply!r}"
+    entries = [e for e in reply["results"] if e.get("toolCallId") == tool_call_id]
+    assert len(entries) == 1, f"expected one result for {tool_call_id}, got {reply!r}"
+    if name is not None:
+        assert entries[0].get("name") == name, f"result {tool_call_id}: {entries[0]!r}"
+    text = entries[0].get("result")
+    assert isinstance(text, str), f"result for {tool_call_id} is not a flat string: {text!r}"
+    return text
+
+
+def only_result(reply: dict[str, Any], tool_call_id: str, name: str) -> str:
+    """`result()` for a single-entry request: the reply has exactly that one entry."""
+    assert set(reply) == {"results"}, reply
+    assert [e.get("toolCallId") for e in reply["results"]] == [tool_call_id], reply
+    return result(reply, tool_call_id, name)
+
+
+async def handle(t: Any, message: dict[str, Any]) -> dict[str, Any]:
+    """`t.handle(message)`, with the skeleton's NotImplementedError reported as SCAFFOLDING."""
+    try:
+        out = await t.handle(message)
+    except NotImplementedError as error:
+        pytest.fail(f"SCAFFOLDING at red: Translator.handle raised NotImplementedError({error})")
+    assert isinstance(out, dict), out
+    return out
+
+
+# --- gateway commands ----------------------------------------------------------------------------
+
+
+def call_key(call_id: str, clinic: str = v.CLINIC_A, *, org: str = ORG,
+             now: str = NOW) -> dict[str, Any]:
+    return {"provider": "vapi", "org_id": org, "call_id": call_id, "clinic_id": clinic,
+            "now": now}
+
+
+def tool_key(call_id: str, tool_call_id: str, clinic: str = v.CLINIC_A, *, org: str = ORG,
+             now: str = NOW) -> dict[str, Any]:
+    return {**call_key(call_id, clinic, org=org, now=now), "tool_call_id": tool_call_id}
+
+
+def seed_binding(inst: Any, call_id: str, *, state: str = "BOUND", clinic: str = v.CLINIC_A,
+                 line: str = LINE_A1, assistant: str = ASSIST_A1,
+                 phone: str | None = PHONE_A1, end_kind: str | None = None,
+                 end_result_kind: str | None = None, end_attempts: int = 0,
+                 report_kind: str | None = None) -> None:
+    """A binding row by owner DML (gateway rows: the gateway under test is the subject)."""
+    out = as_role(inst, OWNER,
+                  "INSERT INTO {schema}.m05_vbc_calls (provider, org_id, call_id, assistant_id,"
+                  " phone_number_id, line_id, clinic_id, state, end_kind, end_result_kind,"
+                  " end_attempts, report_kind, report_at, created_at, last_event_at, updated_at)"
+                  " VALUES ('vapi', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
+                  " CASE WHEN %s::text IS NULL THEN NULL ELSE %s::timestamptz END, %s, %s, %s)",
+                  (ORG, call_id, assistant, phone, line, clinic, state, end_kind, end_result_kind,
+                   end_attempts, report_kind, report_kind, NOW, NOW, NOW, NOW))
+    assert out["outcome"] == "success", out
+
+
+# --- ports and seams -----------------------------------------------------------------------------
+
+
+class VbcGateways:
+    """The vbc gateway port over real committed runtime-role calls of `m05_vbc_<name>` (one
+    transaction per call); a SQL error raises `vb1_support.GatewayError`."""
+
+    def __init__(self, inst: Any) -> None:
+        self.inst = inst
+        self.calls: list[str] = []
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(gateway)
+        out = await asyncio.to_thread(gw, self.inst, gateway.removeprefix("m05_vbc_"), command)
+        if out["outcome"] != "success":
+            raise v.GatewayError(out.get("sqlstate"), out.get("message"))
+        value = out["value"]
+        return value if isinstance(value, dict) else {"value": value}
+
+
+class FaultGateways(v.DbGateways):
+    """VB1 gateways with one-shot faults per gateway (the P1 completion-probe pattern): "before"
+    raises a connection error without calling (nothing committed); "after" makes the real
+    committed call, then loses the response; "bad_token" makes the real call with an unknown
+    credential hash (VB1 refuses it). `commands` records every (gateway, command) attempted."""
+
+    def __init__(self, inst: Any) -> None:
+        super().__init__(inst)
+        self.plan: dict[str, str] = {}
+        self.commands: list[tuple[str, dict[str, Any]]] = []
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        self.commands.append((gateway, json.loads(json.dumps(command))))
+        mode = self.plan.pop(gateway, None)
+        if mode == "before":
+            self.calls.append(gateway + ":lost-before")
+            raise v.GatewayError("08006", "connection failure")
+        if mode == "bad_token":
+            command = {**command, "auth": {**command["auth"],
+                                           "token_sha256": v.sha("vbc-wrong-line-token")}}
+        out = await super().call(gateway, command)
+        if mode == "after":
+            self.calls.append(gateway + ":lost-after")
+            raise v.GatewayError("08006", "connection failure")
+        return out
+
+
+class VbcPauses(v.Pauses):
+    """`vb1_support.Pauses` for the Translator's own seam (`vbc_contract.PAUSE_POINTS`):
+    `hold(name)` blocks there until `release(name)`; `kill(name)` raises `v.WorkerKilled` there;
+    `on(name, fn)` runs a callback there. `seen` records every point reached. `release` of a point
+    not held is a no-op, so cleanup can call `release_all()`."""
+
+    def hold(self, name: str) -> None:
+        assert name in PAUSE_POINTS, f"unpinned vbc pause point {name!r}"
+        super().hold(name)
+
+    def kill(self, name: str) -> None:
+        assert name in PAUSE_POINTS, f"unpinned vbc pause point {name!r}"
+        super().kill(name)
+
+    def release(self, name: str) -> None:
+        ev = self._hold.pop(name, None)
+        if ev is not None:
+            ev.set()
+
+    def release_all(self) -> None:
+        for name in list(self._hold):
+            self.release(name)
+
+    async def __call__(self, name: str) -> None:
+        assert name in PAUSE_POINTS, f"unpinned vbc pause point {name!r}"
+        self.seen.append(name)
+        if name in self._on:
+            res = self._on[name]()
+            if hasattr(res, "__await__"):
+                await res
+        if name in self._kill:
+            raise v.WorkerKilled(name)
+        if name in self._hold:
+            self._reached[name].set()
+            await self._hold[name].wait()
+
+
+def translator(gateways: Any, vb1: Any, clock: Callable[[], Any], *,
+               settings_: VbcSettings | None = None, pause: Any = None) -> Any:
+    """A Translator under the shared contract (default `settings()` and `DISPLAY_MAP`)."""
+    from haloflow.m05.vbc_vapi import Translator
+
+    return Translator(gateways, vb1, settings=settings_ if settings_ is not None else settings(),
+                      display_map=DISPLAY_MAP, clock=clock, pause=pause)
+
+
+class LockBarrier(v.RowLockBarrier):
+    """`v.RowLockBarrier` over an arbitrary lock-taking statement on the admin login, held in an
+    open transaction; `rollback=True` ends it with ROLLBACK (an uncommitted same-key insert)."""
+
+    def __init__(self, inst: Any, statement: str, params: tuple[Any, ...] = (), *,
+                 rollback: bool = False, expect_row: bool = False) -> None:
+        self.conn = psycopg.connect(inst.ids.admin)
+        self.pid = int(self.conn.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
+        cur = self.conn.execute(sql.SQL(statement.replace("{schema}", inst.schema)), params)  # type: ignore[arg-type]
+        if expect_row:
+            assert cur.fetchone() is not None, "barrier: row not found"
+        self.inst = inst
+        self._rollback = rollback
+
+    def release(self) -> None:
+        if not self.conn.closed:
+            if self._rollback:
+                self.conn.rollback()
+            else:
+                self.conn.commit()
+            self.conn.close()
+
+    close = release
+
+
+def binding_lock(inst: Any, call_id: str) -> LockBarrier:
+    """The binding row held FOR UPDATE: every m05_vbc_claim (FOR SHARE) and end (FOR UPDATE) of
+    the call blocks behind it until `release()`."""
+    return LockBarrier(inst, "SELECT 1 FROM {schema}.m05_vbc_calls WHERE provider = 'vapi'"
+                       " AND org_id = %s AND call_id = %s FOR UPDATE", (ORG, call_id),
+                       expect_row=True)
