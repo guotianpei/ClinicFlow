@@ -7,6 +7,11 @@ interface contract (pinned by `tests/m05/test_vbc_staging_postgres.py`, S6).
 This module is on the normal path (`vbc_serve` imports it). It never imports `vbc_controlled`, and
 `build_service` has no staging parameter (no `**kwargs`) and no code path that reaches
 `StagedAdapter`; only `vbc_serve --controlled-test` imports `vbc_controlled`, lazily.
+
+The service's Translator follows the RECOVERY_PENDING replay rule (recovery lease, WAIT on a live
+lease until the injected-clock budget, one handoff attempt per request after expiry, immediate
+HOLDING_TEXT when an attempt is not complete) and the MISMATCH_TEXT rule, both stated in the
+`vbc_vapi` module docstring. `clock` is the only time source for every lease, budget and deadline.
 """
 
 from __future__ import annotations

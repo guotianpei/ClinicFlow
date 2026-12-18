@@ -1,5 +1,22 @@
 """vbc (connected booking P1a) replay ledger: frozen-candidate RED tests, design v1r3 C3 and 2b,
-section 3 rows R1-R3, R4, R4b, R4c, R4d, R4d2, R4e, R4f, R4g, R5-R8. SYNTHETIC ONLY.
+section 3 rows R1-R3, R4, R4b, R4c, R4d, R4d2, R4e, R4h, R4f, R4g, R5-R8. SYNTHETIC ONLY.
+
+RECOVERY_PENDING replay rule (lead decision on Codex F1; stated in full in the `vbc_vapi` module
+docstring): a RECOVERY_PENDING row carries a recovery lease (`claim_token`, `lease_until = now +
+LEASE_S`). A claim on it with the same digest WAITs while that lease is live; once it has expired
+the request takes the recovery (new token, lease renewed, previous token fenced) and calls VB1
+`handoff(staff_request)` ONCE. HANDOFF -> RECOVERED with VB1's callback text; not complete ->
+still RECOVERY_PENDING, `recovery_attempts` + 1, lease kept, HOLDING_TEXT at once (no waiting, no
+second attempt in the request). A WAIT re-claims every WAIT_POLL_S until BUDGET_S has passed on
+the INJECTED clock, then HOLDING_TEXT with no effect; nothing is decided by the wall clock.
+`recovery_sweep` attempts only rows whose recovery lease has expired. BUDGET_S (15 s) < LEASE_S
+(30 s), so a replay that starts as the lease is taken exhausts its budget inside the lease.
+Rows observe WAIT through the gateway spy (`VbcGateways.calls`: at least two `m05_vbc_claim`
+calls while the task is still running), then advance the FakeClock past BUDGET_S; GUARD_S and
+PROMPT_S are real-time hang guards, never contract timings.
+
+Payload mismatch (Codex F3): the model-facing reply is `vbc_contract.MISMATCH_TEXT` (the approved
+BUDGET_TEXT wording), never the stored reply; no VB1 call; stored row unchanged.
 
 Every row runs on a REAL vbc-provisioned tenant (t252, `vbc_support.t_vbc_install`) with the REAL,
 UNCHANGED VB1 `VoiceBookingService` and the VB1 simulator. Translator rows drive
@@ -28,40 +45,55 @@ gateway raises P0001 "VBC skeleton" where the row expects a specific outcome.
 - R2 (Translator, concurrent): two workers deliver the same toolCallId behind a binding-row lock
   barrier (pg_blocking_pids shows both waiting); exactly one reaches `after_effect`, the other
   WAITs and then returns the same reply; offers minted once. Red: SCAFFOLDING.
-- R3 (Translator): same id with other arguments, then with another tool name: PAYLOAD_MISMATCH,
-  no execution, ledger row unchanged. Red: SCAFFOLDING.
+- R3 (Translator): same id with other arguments, then with another tool name: the reply is
+  MISMATCH_TEXT and not the stored reply, no VB1 call, no execution, ledger row unchanged; control:
+  the identical payload replays exactly the stored reply. Red: SCAFFOLDING.
 - R3c (Translator, concurrent): same id, different arguments, both behind the barrier: one
-  executes (failures exactly 1), one ledger row. Red: SCAFFOLDING.
+  executes (failures exactly 1), one DONE ledger row; its digest names the winner, whose request
+  got the stored reply; the loser got MISMATCH_TEXT, not the winner's text. Red: SCAFFOLDING.
 - R3g (gateway): claim with another digest on a DONE row raises P0001 VBC_PAYLOAD_MISMATCH, row
   unchanged. Red: SEMANTIC (message "VBC skeleton").
 - R4[verify|availability] (Translator): death at `after_effect`; redelivery after the lease does
   NOT re-execute (failures / offer rows unchanged); RECOVERY_PENDING with a new token (observed at
   `after_recovery_pending`), then RECOVERED with VB1's callback text; exactly one item; the dead
   token's finish is FENCED. Red: SCAFFOLDING.
-- R4b (Translator): death at `after_recovery_pending`; the replay gets HOLDING_TEXT (no promise);
-  recovery_sweep converges: RECOVERED, one reason, one item. Red: SCAFFOLDING.
-- R4c[h2_fault] (Translator): H2 item fault armed: the 503 is NOT complete: RECOVERY_PENDING,
-  reason recorded, done empty, 0 items, recovery_attempts 1, holding text; a sweep with the fault
-  armed: still pending, reason not duplicated; fault cleared, sweep: RECOVERED, 1 item.
-  Red: SCAFFOLDING.
+- R4b[redelivery|sweep] (Translator): death at `after_recovery_pending` (recovery lease live,
+  lease_until = death time + LEASE_S); a healthy replay WAITs (>= 2 claims, no handoff), and after
+  the injected clock passes BUDGET_S returns HOLDING_TEXT (no promise) with the lease columns
+  unchanged; a sweep inside the lease returns 0 with no handoff; after the lease the redelivery
+  (or the sweep) calls handoff once: RECOVERED with VB1's text, one reason, one item; the dead
+  recovery token is FENCED; a later replay returns the stored text. Red: SCAFFOLDING.
+- R4c[h2_fault] (Translator): H2 item fault armed: the 503 is NOT complete: HOLDING_TEXT at once,
+  one handoff call, RECOVERY_PENDING, lease kept, reason recorded, done empty, 0 items,
+  recovery_attempts 1; a replay inside that lease WAITs then HOLDING_TEXT after the injected
+  budget, no handoff; lease expired, fault armed: sweep -> attempts 2, then replay -> HOLDING_TEXT
+  at once, attempts 3, reason never duplicated; fault cleared, lease expired, sweep: RECOVERED,
+  1 item. Red: SCAFFOLDING.
 - R4c[killed_at_h1] (P-H5 equivalent): VB1 worker killed at `h1_committed` during the recovery
   handoff: RIGHT AFTER the death the committed reason marker is present and the done marker absent,
   0 items, ledger RECOVERY_PENDING; sweep without SW: HANDOFF, RECOVERED, 1 item. Red: SCAFFOLDING.
 - R4c[sw_sweep_first] (P-H4 equivalent): as above, then VB1's SW handoff sweep makes the item
   first; the vbc sweep still returns HANDOFF: RECOVERED, still 1 item. Red: SCAFFOLDING.
-- R4d (Translator): H1 lost before commit (raised connection error): RECOVERY_PENDING, no reason,
-  attempts 1, 0 items; the 10-minute health count shows the row; sweep: RECOVERED, 1 item.
+- R4d (Translator): H1 lost before commit (raised connection error): HOLDING_TEXT at once after
+  one handoff call, RECOVERY_PENDING, no reason, attempts 1, 0 items; the 10-minute health count
+  shows the row; sweep: RECOVERED, 1 item.
   Red: SCAFFOLDING.
 - R4d2 (Translator): a RETURNED refusal (wrong line token, a configuration fault) from handoff in
   the sweep: not complete, attempts rise on each sweep, no reason, no item; the corrected
   configuration then converges. Red: SCAFFOLDING.
 - R4e (Translator): death at `after_handoff_return` (VB1 returned HANDOFF, 1 item committed):
   ledger still RECOVERY_PENDING; the next sweep: HANDOFF, RECOVERED, still 1 item. Red: SCAFFOLDING.
+- R4h (Translator, F1 control): a not-complete attempt (H1 lost before commit, one-shot) returns
+  HOLDING_TEXT at once after ONE handoff call, lease not released; a healthy replay inside the
+  lease never calls handoff, is still WAITing after BUDGET_S + 1 s of REAL time (no wall-clock
+  budget) and returns HOLDING_TEXT only after the injected clock passes BUDGET_S; after the lease
+  a healthy replay converges: one handoff, RECOVERED, one item. Red: SCAFFOLDING.
 - R4f (gateway): m05_vbc_recovered with TEMPORARILY_UNAVAILABLE, HANDOFF_QUEUED (and other
   non-predicate kinds) raises P0001 VBC_NOT_COMPLETE, row byte-unchanged; HANDOFF completes; a
   repeat on RECOVERED is a no-op returning the stored reply. Red: SEMANTIC (message "VBC skeleton").
 - R4g (Translator): recovery handoff while a VB1 booking is held at `after_intent`: HANDOFF_QUEUED
-  is not complete (RECOVERY_PENDING, attempts 1, 0 items, session BOOKING); after the booking
+  is not complete (HOLDING_TEXT at once after one handoff call, RECOVERY_PENDING, attempts 1,
+  0 items, session BOOKING); after the booking
   finalizes the sweep gets HANDOFF: RECOVERED, exactly 1 item, 1 op, 1 appointment.
   Red: SCAFFOLDING.
 - R5 (Translator): book dies at `after_effect` (VB1 booked); redelivery after the lease
@@ -103,8 +135,10 @@ import vb1_support as v
 import vbc_support as w
 
 from haloflow.m05.vbc_contract import (
+    BUDGET_S,
     HOLDING_TEXT,
     LEASE_S,
+    MISMATCH_TEXT,
     PAUSE_POINTS,
     VBC_FENCED,
     VBC_NOT_COMPLETE,
@@ -162,6 +196,63 @@ async def call_tool(wk: Worker, call_id: str, tc: str, name: str,
                     args: dict[str, Any]) -> str:
     reply = await w.handle(wk.t, w.tool_calls(call_id, [(tc, name, args)]))
     return w.only_result(reply, tc, name)
+
+
+#: real-time hang guard for a request the rule says returns WITHOUT waiting (rule 3) or right after
+#: its injected-clock budget is exhausted (rule 4); a guard only, never a contract timing
+GUARD_S: Final = 30.0
+#: a WAIT ended by the injected clock must return within a few polls; well under BUDGET_S, so a
+#: wall-clock budget started at receipt cannot meet it
+PROMPT_S: Final = BUDGET_S / 3
+
+
+def handoff_calls(wk: Worker) -> int:
+    """VB1 handoff attempts (H1 commands, including ones lost before commit) by this worker."""
+    return sum(1 for gateway, _ in wk.vb1_gws.commands if gateway == H1)
+
+
+def claims(wk: Worker) -> int:
+    """`m05_vbc_claim` calls made by this worker (the gateway spy)."""
+    return wk.vbc_gws.calls.count("m05_vbc_claim")
+
+
+async def immediate(wk: Worker, call_id: str, tc: str, name: str, args: dict[str, Any]) -> str:
+    """A request that must not WAIT (rule 3: an attempt that is not complete returns HOLDING_TEXT
+    at once; an eligible retry converges at once); GUARD_S only turns a hang into a failure."""
+    return await asyncio.wait_for(call_tool(wk, call_id, tc, name, args), GUARD_S)
+
+
+async def polling(wk: Worker, task: asyncio.Task[str], n: int = 2) -> None:
+    """Until the request has made `n` claim calls (it is WAIT-polling); a request that ended
+    first surfaces its own outcome or failure."""
+    while claims(wk) < n:
+        if task.done():
+            await task
+            raise AssertionError(f"the request returned before WAIT-polling: {task.result()!r}")
+        await asyncio.sleep(0.02)
+
+
+async def wait_out_budget(wk: Worker, call_id: str, tc: str, name: str, args: dict[str, Any],
+                          clock: v.FakeClock) -> str:
+    """Rule 4: start the request as a task, observe it WAIT-polling (at least two claim calls,
+    still running, no VB1 handoff), then advance the INJECTED clock past BUDGET_S; the request
+    returns within PROMPT_S of real time."""
+    task = asyncio.create_task(call_tool(wk, call_id, tc, name, args))
+    try:
+        await asyncio.wait_for(polling(wk, task), 20)
+        assert not task.done(), "WAIT ended before the injected budget was exhausted"
+        assert handoff_calls(wk) == 0, "a handoff while the recovery lease is live"
+        clock.advance(seconds=BUDGET_S + 1)
+        return await asyncio.wait_for(task, PROMPT_S)
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+def held(row: dict[str, Any]) -> tuple[Any, ...]:
+    """The recovery-lease columns a WAIT, a refused sweep or a live-lease replay must not move."""
+    return (row["state"], row["recovery_attempts"], row["reply_text"], row["claim_token"],
+            row["lease_until"])
 
 
 async def verified(wk: Worker, call_id: str) -> None:
@@ -375,30 +466,48 @@ def test_vbc_r2_concurrent_duplicates_execute_once_second_waits(install: Any, si
 
 def test_vbc_r3_same_id_other_arguments_or_name_is_payload_mismatch(install: Any, sim: Any,
                                                                     clock: v.FakeClock) -> None:
-    """R3. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    """R3. SCAFFOLDING at red (Translator.handle raises NotImplementedError).
+
+    F3: a changed payload gets MISMATCH_TEXT, never the stored reply, with no VB1 call; the
+    identical-payload control replays exactly the stored reply."""
     async def scenario() -> None:
         wk, call = worker(install, sim, clock), new_call()
         await call_tool(wk, call, "tc-lookup", "lookup", {})
         sid = sid_of(install, call)
         first = await call_tool(wk, call, "tc-x", "verify", {"dob": DOB_WRONG})
+        assert first != MISMATCH_TEXT, first     # the rows below can tell the two apart
         before_row, before_fx = ledger_json(install, call), effects(install, sid, sim)
         assert before_fx["failures"] == 1
+        vb1_before = len(wk.vb1_gws.commands)
         other_args = await call_tool(wk, call, "tc-x", "verify", {"dob": "1988-08-08"})
-        assert isinstance(other_args, str)
+        assert other_args == MISMATCH_TEXT, other_args
+        assert other_args != first                # not the stored reply
+        assert len(wk.vb1_gws.commands) == vb1_before   # no VB1 call
         assert ledger_json(install, call) == before_row
         assert effects(install, sid, sim) == before_fx
         other_name = await call_tool(wk, call, "tc-x", "availability", {"visit_type": "VT-1"})
-        assert isinstance(other_name, str)
+        assert other_name == MISMATCH_TEXT, other_name
+        assert other_name != first
+        assert len(wk.vb1_gws.commands) == vb1_before
         assert ledger_json(install, call) == before_row
         assert effects(install, sid, sim) == before_fx   # no mint, no second verify
         assert must_ledger(install, call, "tc-x")["reply_text"] == first
+        # control: the identical payload replays exactly the stored reply, still no VB1 call
+        same = await call_tool(wk, call, "tc-x", "verify", {"dob": DOB_WRONG})
+        assert same == first, same
+        assert len(wk.vb1_gws.commands) == vb1_before
+        assert ledger_json(install, call) == before_row
+        assert effects(install, sid, sim) == before_fx
 
     asyncio.run(scenario())
 
 
 def test_vbc_r3c_concurrent_mismatched_payload_one_executes(install: Any, sim: Any,
                                                             clock: v.FakeClock) -> None:
-    """R3 concurrent. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    """R3 concurrent. SCAFFOLDING at red (Translator.handle raises NotImplementedError).
+
+    F3: the stored digest names the winner; the winner's request got the stored execution reply,
+    the loser got MISMATCH_TEXT (not the winner's text) and made no verify call."""
     async def scenario() -> None:
         call = new_call()
         await call_tool(worker(install, sim, clock, name="w0"), call, "tc-lookup", "lookup", {})
@@ -420,11 +529,20 @@ def test_vbc_r3c_concurrent_mismatched_payload_one_executes(install: Any, sim: A
             barrier.close()
         assert all(isinstance(o, str) for o in outs), outs
         assert effects(install, sid, sim)["failures"] == 1     # exactly one execution
-        rows = w.q(install, "SELECT state, digest FROM {schema}.m05_vbc_tool_calls"
+        rows = w.q(install, "SELECT state, digest, reply_text FROM {schema}.m05_vbc_tool_calls"
                    " WHERE call_id = %s AND tool_call_id = 'tc-m'", (call,))
         assert len(rows) == 1 and rows[0][0] == "DONE", rows
-        assert rows[0][1] in {request_digest("verify", {"dob": DOB_WRONG}),
-                              request_digest("verify", {"dob": "1988-08-08"})}
+        digests = [request_digest("verify", {"dob": DOB_WRONG}),
+                   request_digest("verify", {"dob": "1988-08-08"})]
+        assert rows[0][1] in digests, rows
+        win = digests.index(rows[0][1])          # task order: a (DOB_WRONG), b (1988-08-08)
+        lose = 1 - win
+        stored = rows[0][2]
+        assert isinstance(stored, str) and stored != MISMATCH_TEXT, rows
+        assert outs[win] == stored, (win, outs, stored)     # the winner's execution reply
+        assert outs[lose] == MISMATCH_TEXT, (lose, outs)    # the loser is refused ...
+        assert outs[lose] != outs[win]                       # ... not given the winner's text
+        assert "m05_vb_verify_record" not in (a, b)[lose].vb1_gws.calls
 
     asyncio.run(scenario())
 
@@ -530,34 +648,73 @@ async def crashed_verify(install: Any, sim: Any, clock: v.FakeClock) -> tuple[st
 VERIFY_WRONG: Final = ("verify", {"dob": DOB_WRONG})
 
 
-def test_vbc_r4b_crash_after_recovery_pending_then_sweep(install: Any, sim: Any,
-                                                         clock: v.FakeClock) -> None:
-    """R4b. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+@pytest.mark.parametrize("converge", ["redelivery", "sweep"])
+def test_vbc_r4b_crash_after_recovery_pending_waits_then_converges(
+        install: Any, sim: Any, clock: v.FakeClock, converge: str) -> None:
+    """R4b[redelivery|sweep]. SCAFFOLDING at red (Translator.handle raises NotImplementedError).
+
+    F1 rule (vbc_vapi docstring): the dead worker holds a live RECOVERY lease. A healthy replay
+    WAITs (no handoff), and after the injected-clock budget returns HOLDING_TEXT with no effect; a
+    sweep inside the lease attempts nothing. After the lease, the eligible retry (a redelivery or
+    the sweep) calls handoff once and converges: RECOVERED, one reason, one item."""
     async def scenario() -> None:
         call, sid = await crashed_verify(install, sim, clock)
         dying = VbcPauses()
         dying.kill("after_recovery_pending")
+        t1 = clock()
         with pytest.raises(v.WorkerKilled):
             await call_tool(worker(install, sim, clock, name="wb", pause=dying), call, "tc-c",
                             *VERIFY_WRONG)
         row = must_ledger(install, call, "tc-c")
         assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
             "RECOVERY_PENDING", 0, None)
+        assert row["claim_token"] is not None                       # the recovery lease
+        assert row["lease_until"] == t1 + timedelta(seconds=LEASE_S)
+        lease, dead_token = held(row), row["claim_token"]
         fx = effects(install, sid, sim)
         assert (fx["failures"], fx["reasons"], fx["items"]) == (1, [], [])
-        replay = await asyncio.wait_for(call_tool(worker(install, sim, clock, name="wc"), call,
-                                                  "tc-c", *VERIFY_WRONG), 30)
+        # the recovery lease is live: a healthy replay WAITs, then HOLDING_TEXT after the budget
+        wc = worker(install, sim, clock, name="wc")
+        replay = await wait_out_budget(wc, call, "tc-c", *VERIFY_WRONG, clock)
         assert replay == HOLDING_TEXT, replay          # never a handoff promise
-        assert must_ledger(install, call, "tc-c")["state"] == "RECOVERY_PENDING"
-        assert effects(install, sid, sim)["items"] == []
-        clock.advance(seconds=LEASE_S + 1)
-        swept = await worker(install, sim, clock, name="ws").t.recovery_sweep()
-        assert swept == 1, swept
-        row = must_ledger(install, call, "tc-c")
-        assert (row["state"], row["reply_text"]) == ("RECOVERED", CALLBACK_TEXT)
+        assert handoff_calls(wc) == 0                   # no retry while the lease is live
+        assert clock() < t1 + timedelta(seconds=LEASE_S)
+        assert held(must_ledger(install, call, "tc-c")) == lease
         fx = effects(install, sid, sim)
-        assert (fx["failures"], fx["reasons"], fx["done"], fx["items"]) == (
+        assert (fx["failures"], fx["reasons"], fx["items"]) == (1, [], [])
+        # a sweep inside the recovery lease attempts nothing
+        early = worker(install, sim, clock, name="ws0")
+        assert await early.t.recovery_sweep() == 0
+        assert handoff_calls(early) == 0
+        assert held(must_ledger(install, call, "tc-c")) == lease
+        assert effects(install, sid, sim)["reasons"] == []
+        # the recovery lease has expired: the eligible retry calls handoff once and converges
+        clock.advance(seconds=LEASE_S + 1)
+        if converge == "redelivery":
+            wd = worker(install, sim, clock, name="wd")
+            out = await immediate(wd, call, "tc-c", *VERIFY_WRONG)
+            assert out == CALLBACK_TEXT, out
+            assert handoff_calls(wd) == 1
+        else:
+            ws = worker(install, sim, clock, name="ws")
+            assert await ws.t.recovery_sweep() == 1
+            assert handoff_calls(ws) == 1
+        row = must_ledger(install, call, "tc-c")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "RECOVERED", CALLBACK_TEXT, None)
+        after = effects(install, sid, sim)
+        assert (after["failures"], after["reasons"], after["done"], after["items"]) == (
             1, [REASON], [REASON], [(REASON, "")])
+        # the dead worker's recovery token is fenced
+        fenced = w.gw(install, "finish", {**key(call, "tc-c"), "claim_token": dead_token,
+                                          "reply_text": "late reply"})
+        assert fenced["outcome"] == "success" and fenced["value"]["outcome"] == VBC_FENCED, fenced
+        assert must_ledger(install, call, "tc-c")["reply_text"] == CALLBACK_TEXT
+        # a later replay returns the stored text with no further handoff
+        we = worker(install, sim, clock, name="we")
+        assert await immediate(we, call, "tc-c", *VERIFY_WRONG) == CALLBACK_TEXT
+        assert handoff_calls(we) == 0
+        assert effects(install, sid, sim) == after
 
     asyncio.run(scenario())
 
@@ -566,29 +723,59 @@ def test_vbc_r4b_crash_after_recovery_pending_then_sweep(install: Any, sim: Any,
 def test_vbc_r4c_h1_committed_h2_not_done_is_not_complete(install: Any, sim: Any,
                                                           clock: v.FakeClock,
                                                           variant: str) -> None:
-    """R4c (and the P-H5 / P-H4 equivalents). SCAFFOLDING at red (NotImplementedError)."""
+    """R4c (and the P-H5 / P-H4 equivalents). SCAFFOLDING at red (NotImplementedError).
+
+    h2_fault under the F1 rule (vbc_vapi docstring): the not-complete attempt returns HOLDING_TEXT
+    at once (one handoff call, lease kept); a replay inside that lease WAITs with no handoff and
+    returns HOLDING_TEXT after the injected-clock budget; after each lease expiry, with the fault
+    still armed, one attempt (a sweep, then a replay) leaves it pending with attempts rising and
+    no duplicate reason; fault cleared and lease expired: HANDOFF, RECOVERED, exactly 1 item."""
     async def scenario() -> None:
         call, sid = await crashed_verify(install, sim, clock)
         if variant == "h2_fault":
             v.set_hook(install, H2, 1)
-            out = await call_tool(worker(install, sim, clock, name="wb"), call, "tc-c",
-                                  *VERIFY_WRONG)
+            t1 = clock()
+            wb = worker(install, sim, clock, name="wb")
+            out = await immediate(wb, call, "tc-c", *VERIFY_WRONG)
             assert out == HOLDING_TEXT, out            # the returned 503 is not complete
+            assert handoff_calls(wb) == 1              # one attempt in this request
             row = must_ledger(install, call, "tc-c")
             assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
                 "RECOVERY_PENDING", 1, None)
+            assert row["lease_until"] == t1 + timedelta(seconds=LEASE_S)   # lease kept
+            lease = held(row)
             fx = effects(install, sid, sim)
             assert (fx["reasons"], fx["done"], fx["items"]) == ([REASON], [], [])
-            # a retry with the fault still armed: still pending, the reason is not duplicated
+            # a replay while that recovery lease is live: WAIT, no handoff, then HOLDING_TEXT
+            wc = worker(install, sim, clock, name="wc")
+            replay = await wait_out_budget(wc, call, "tc-c", *VERIFY_WRONG, clock)
+            assert replay == HOLDING_TEXT, replay
+            assert handoff_calls(wc) == 0
+            assert held(must_ledger(install, call, "tc-c")) == lease
+            fx = effects(install, sid, sim)
+            assert (fx["reasons"], fx["done"], fx["items"]) == ([REASON], [], [])
+            # lease expired, fault still armed: the sweep attempts once; still pending, the
+            # reason is not duplicated
             clock.advance(seconds=LEASE_S + 1)
-            await worker(install, sim, clock, name="ws1").t.recovery_sweep()
+            ws1 = worker(install, sim, clock, name="ws1")
+            await ws1.t.recovery_sweep()
+            assert handoff_calls(ws1) == 1
             row = must_ledger(install, call, "tc-c")
             assert (row["state"], row["recovery_attempts"]) == ("RECOVERY_PENDING", 2)
             fx = effects(install, sid, sim)
             assert (fx["reasons"], fx["done"], fx["items"]) == ([REASON], [], [])
-            replay = await asyncio.wait_for(call_tool(worker(install, sim, clock, name="wc"),
-                                                      call, "tc-c", *VERIFY_WRONG), 30)
-            assert replay == HOLDING_TEXT, replay
+            # lease expired again, fault still armed: a replay attempts once and returns
+            # HOLDING_TEXT at once
+            clock.advance(seconds=LEASE_S + 1)
+            wd = worker(install, sim, clock, name="wd")
+            again = await immediate(wd, call, "tc-c", *VERIFY_WRONG)
+            assert again == HOLDING_TEXT, again
+            assert handoff_calls(wd) == 1
+            row = must_ledger(install, call, "tc-c")
+            assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
+                "RECOVERY_PENDING", 3, None)
+            fx = effects(install, sid, sim)
+            assert (fx["reasons"], fx["done"], fx["items"]) == ([REASON], [], [])
             v.set_hook(install, H2, 0)
         else:
             vb1_dying = v.Pauses()
@@ -606,7 +793,9 @@ def test_vbc_r4c_h1_committed_h2_not_done_is_not_complete(install: Any, sim: Any
                 assert effects(install, sid, sim)["items"] == [(REASON, "")]
                 assert must_ledger(install, call, "tc-c")["state"] == "RECOVERY_PENDING"
         clock.advance(seconds=LEASE_S + 1)
-        await worker(install, sim, clock, name="ws2").t.recovery_sweep()
+        ws2 = worker(install, sim, clock, name="ws2")
+        assert await ws2.t.recovery_sweep() == 1
+        assert handoff_calls(ws2) == 1
         row = must_ledger(install, call, "tc-c")
         assert (row["state"], row["reply_text"]) == ("RECOVERED", CALLBACK_TEXT)
         fx = effects(install, sid, sim)
@@ -623,9 +812,11 @@ def test_vbc_r4d_h1_lost_before_commit_stays_pending_then_recovers(
         call, sid = await crashed_verify(install, sim, clock)
         wb = worker(install, sim, clock, name="wb")
         wb.vb1_gws.plan[H1] = "before"
-        out = await call_tool(wb, call, "tc-c", *VERIFY_WRONG)
+        out = await immediate(wb, call, "tc-c", *VERIFY_WRONG)
         assert out == HOLDING_TEXT, out
         assert H1 + ":lost-before" in wb.vb1_gws.calls
+        # one attempt per request: the fault is one-shot, so a second attempt would succeed
+        assert handoff_calls(wb) == 1
         row = must_ledger(install, call, "tc-c")
         assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
             "RECOVERY_PENDING", 1, None)
@@ -698,6 +889,66 @@ def test_vbc_r4e_crash_after_handoff_returned_before_recovered(install: Any, sim
     asyncio.run(scenario())
 
 
+def test_vbc_r4h_no_handoff_while_recovery_lease_live_and_no_wall_clock_budget(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """R4h (F1 control). SCAFFOLDING at red (Translator.handle raises NotImplementedError).
+
+    A not-complete attempt (H1 lost before commit, one-shot) returns HOLDING_TEXT at once after ONE
+    handoff call and keeps its recovery lease. A healthy replay inside that lease never calls
+    handoff: it WAITs, real time beyond BUDGET_S does not end the WAIT (no wall-clock budget), and
+    only the injected clock passing BUDGET_S does (HOLDING_TEXT, nothing changed). After the lease
+    expires a healthy replay is eligible: one handoff, RECOVERED, one item."""
+    async def scenario() -> None:
+        call, sid = await crashed_verify(install, sim, clock)
+        t1 = clock()
+        wb = worker(install, sim, clock, name="wb")
+        wb.vb1_gws.plan[H1] = "before"
+        out = await immediate(wb, call, "tc-c", *VERIFY_WRONG)
+        assert out == HOLDING_TEXT, out
+        assert handoff_calls(wb) == 1        # a second attempt would have succeeded
+        row = must_ledger(install, call, "tc-c")
+        assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
+            "RECOVERY_PENDING", 1, None)
+        assert row["lease_until"] == t1 + timedelta(seconds=LEASE_S)   # not released early
+        lease = held(row)
+        fx = effects(install, sid, sim)
+        assert (fx["reasons"], fx["items"]) == ([], [])
+        # a healthy replay inside the live recovery lease: WAIT, never a handoff
+        wc = worker(install, sim, clock, name="wc")
+        task = asyncio.create_task(call_tool(wc, call, "tc-c", *VERIFY_WRONG))
+        try:
+            await asyncio.wait_for(polling(wc, task), 20)
+            done, _ = await asyncio.wait({task}, timeout=BUDGET_S + 1)   # REAL time only
+            assert not done, "the WAIT ended on the wall clock (the injected clock is unmoved)"
+            assert claims(wc) > 2                  # still polling
+            assert handoff_calls(wc) == 0
+            assert held(must_ledger(install, call, "tc-c")) == lease
+            clock.advance(seconds=BUDGET_S + 1)
+            replay = await asyncio.wait_for(task, PROMPT_S)
+        finally:
+            if not task.done():
+                task.cancel()
+        assert replay == HOLDING_TEXT, replay
+        assert handoff_calls(wc) == 0
+        assert held(must_ledger(install, call, "tc-c")) == lease
+        fx = effects(install, sid, sim)
+        assert (fx["reasons"], fx["items"]) == ([], [])
+        # the recovery lease has expired (t1 + BUDGET_S + 1 + LEASE_S): eligible, converges
+        clock.advance(seconds=LEASE_S)
+        assert clock() > t1 + timedelta(seconds=LEASE_S)
+        wd = worker(install, sim, clock, name="wd")
+        assert await immediate(wd, call, "tc-c", *VERIFY_WRONG) == CALLBACK_TEXT
+        assert handoff_calls(wd) == 1
+        row = must_ledger(install, call, "tc-c")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "RECOVERED", CALLBACK_TEXT, None)
+        fx = effects(install, sid, sim)
+        assert (fx["failures"], fx["reasons"], fx["done"], fx["items"]) == (
+            1, [REASON], [REASON], [(REASON, "")])
+
+    asyncio.run(scenario())
+
+
 # --- R4f -----------------------------------------------------------------------------------------
 
 
@@ -754,9 +1005,10 @@ def test_vbc_r4g_handoff_queued_while_booking_then_recovered_after_finalization(
         try:
             await asyncio.wait_for(vb1_hold.reached("after_intent"), 20)
             assert effects(install, sid, sim)["status"] == "BOOKING"
-            out = await call_tool(worker(install, sim, clock, name="wb"), call, "tc-c",
-                                  "verify", {"dob": DOB_OK})
+            wb = worker(install, sim, clock, name="wb")
+            out = await immediate(wb, call, "tc-c", "verify", {"dob": DOB_OK})
             assert out == HOLDING_TEXT, out          # HANDOFF_QUEUED is not complete
+            assert handoff_calls(wb) == 1            # returned at once, one attempt
             row = must_ledger(install, call, "tc-c")
             assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
                 "RECOVERY_PENDING", 1, None)

@@ -12,6 +12,8 @@ fails a test.
   and none map to `disconnect`.
 - K3 the completion predicates and the state, pause-point and tool tables are the exact sets the
   design (v1r3 section 2b) fixes.
+- K4 MISMATCH_TEXT is the approved BUDGET_TEXT wording (F3), and the request budget ends inside
+  one recovery lease (F1: WAIT_POLL_S < BUDGET_S < LEASE_S).
 """
 
 from __future__ import annotations
@@ -91,3 +93,18 @@ def test_vbc_k3_state_tool_and_pause_tables_are_exact() -> None:
     assert k.PAUSE_POINTS == ("before_claim", "after_claim", "after_effect",
                               "after_recovery_pending", "after_handoff_return",
                               "before_end_begin")
+
+
+def test_vbc_k4_mismatch_text_reuses_the_approved_budget_wording() -> None:
+    """F3: the payload-mismatch reply introduces no new patient-facing wording."""
+    assert k.MISMATCH_TEXT == k.BUDGET_TEXT == "Sorry, I need a moment; please ask me again."
+    assert k.MISMATCH_TEXT != k.HOLDING_TEXT
+    assert "MISMATCH_TEXT" in k.__all__
+
+
+def test_vbc_k4_request_budget_ends_inside_one_recovery_lease() -> None:
+    """F1: a WAIT on a RECOVERY_PENDING row whose recovery lease is live exhausts the request
+    budget (injected clock) before that lease expires, so the ledger rows can observe the holding
+    reply and then, after the lease, an eligible retry."""
+    assert (k.WAIT_POLL_S, k.BUDGET_S, k.LEASE_S) == (0.25, 15.0, 30)
+    assert k.WAIT_POLL_S < k.BUDGET_S < k.LEASE_S

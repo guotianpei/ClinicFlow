@@ -1,5 +1,5 @@
 """vbc P1a binding and lifecycle (design v1r3 C2, section 2b, section 3): E1, E2, B1-B7, N1-N8,
-N5b, N9a, N9b. FROZEN CANDIDATE, written tests-first. SYNTHETIC ONLY.
+N5b, N9a, N9b, N9c, N9d. FROZEN CANDIDATE, written tests-first. SYNTHETIC ONLY.
 
 Every case drives the system the way production will: Vapi-shaped `message` dicts (the object
 the listener hands to its handler) go into `Translator.handle`, and `end_sweep` / `idle_sweep`
@@ -17,7 +17,8 @@ arguments, provider_call_id / client_op_id, gateway command and returned-value s
 shared contract stated in `vbc_support`'s module docstring and built by its helpers
 (`settings`, `tool_calls` / `status_ended` / `end_report`, `result`, `VbcGateways`,
 `FaultGateways`, `VbcPauses`, `translator`, `call_key`). The pause points are
-`vbc_contract.PAUSE_POINTS`; this file uses `before_claim`, `after_claim` and `before_end_begin`.
+`vbc_contract.PAUSE_POINTS`; this file uses `before_claim`, `after_claim`, `after_effect` and
+`before_end_begin`.
 Additional assumptions specific to this file:
 - A VB1 reply becomes the `text` field of VB1's reply body.
 - Envelope violation (E2): `handle` RAISES `ValueError` (the listener answers 400 as for
@@ -91,14 +92,37 @@ skeleton")` from `handle`; `handle_` turns that into an explicit `SCAFFOLDING at
 - N9b book held at VB1 `after_intent`; end gives END_RECORDED (binding ENDED with
   END_RECORDED, VB1 BOOKING with end_requested); release: OP_BOOKED, BOOKED_VERIFIED, ledger DONE
   with VB1's text, exactly 1 operation (pinned client_op_id) and 1 appointment; a later report
-  calls nothing; a direct VB1 end now answers BOOKED. Red: SCAFFOLDING.
+  calls nothing; a direct VB1 end now answers BOOKED. This is the NO-CRASH control for N9c.
+  Red: SCAFFOLDING.
+- N9c (the N9b takeover-after-crash sentence; C2 "Tools after end", C3 "Rule for book") the N9b
+  interleaving with the book's worker killed at the vbc `after_effect` point (VB1 book returned
+  OP_BOOKED after its own finalisation; `m05_vbc_finish` never called). Asserted at each step:
+  after B1 and after end as N9b; after the kill the ledger row is CLAIMED with the old token, no
+  reply, one operation (pinned client_op_id), one appointment, binding ENDED/END_RECORDED. The
+  vbc lease expires on the injected clock (the VB1 operation is terminal: no VB1 lease applies);
+  the SAME tool_call_id and arguments are redelivered to a fresh worker: not refused by the
+  new-tool end guard (no `ENDED_TEXT`), one VB1 B1 with the same client_op_id and byte-equal
+  handle / canonical / digest (no CHANGED_PAYLOAD), VB1's R8 replay (200 OP_BOOKED with the
+  stored operation response bytes, `vb_booking.py:1241-1271`), no handoff; still one operation
+  and one appointment; ledger DONE with that text and the unchanged stored payload; binding row
+  unchanged (ENDED, END_RECORDED); the old token's finish returns VBC_FENCED with the stored
+  reply and changes nothing; a further redelivery replays with no VB1 call; a NEW tool_call_id
+  is still refused `ENDED_TEXT` (control). Red: SCAFFOLDING.
+- N9d (the N9a crash variant) the book's worker killed at `after_claim` (vbc CLAIMED, no VB1
+  call); end gives SESSION_ENDED (binding ENDED, VB1 ABANDONED); lease expiry; redelivery of
+  the same tool_call_id: the takeover reaches VB1 (one B1 with the pinned client_op_id and the
+  stored payload's offer handle), VB1 refuses 409 SESSION_CLOSED; 0 operations, 0
+  appointments; ledger DONE `ENDED_TEXT`; binding unchanged; the old token's finish is FENCED.
+  Red: SCAFFOLDING.
 
-Not in this file: the N9b takeover-after-crash sentence (covered by the ledger file's R5/T3b).
+The ledger file's R5 and the conversation file's T3b cover the book takeover with the binding
+still BOUND; the takeover after the binding has ENDED is N9c / N9d here.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import itertools
 import json
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
@@ -115,8 +139,11 @@ from haloflow.m05.vb_booking import Reply, VoiceBookingService
 from haloflow.m05.vbc_contract import (
     END_DONE,
     ENDED_TEXT,
+    HOLDING_TEXT,
     LATEST_TEXT,
+    LEASE_S,
     PAUSE_POINTS,
+    VBC_FENCED,
     VBC_NOT_COMPLETE,
     client_op_id,
 )
@@ -143,7 +170,9 @@ NON_PREDICATE_KINDS: Final = ("TEMPORARILY_UNAVAILABLE", "HANDOFF_QUEUED", "BOOK
 BINDING_COLS: Final = ("state", "end_kind", "end_result_kind", "end_attempts", "report_kind",
                        "report_at", "ended_status_at", "session_id", "assistant_id", "line_id",
                        "clinic_id", "phone_number_id")
-assert {"before_claim", "after_claim", "before_end_begin"} <= set(PAUSE_POINTS)
+B1_GW: Final = "m05_vb_book_intent"
+H1_GW: Final = "m05_vb_handoff_request"
+assert {"before_claim", "after_claim", "after_effect", "before_end_begin"} <= set(PAUSE_POINTS)
 
 # --- ports ---------------------------------------------------------------------------------------
 
@@ -341,6 +370,45 @@ def ledger(inst: Any, call_id: str, tc: str) -> dict[str, Any] | None:
     if not rows:
         return None
     return dict(zip(("state", "tool_name", "reply_text", "has_payload"), rows[0], strict=True))
+
+
+def ledger_claim(inst: Any, call_id: str, tc: str) -> dict[str, Any]:
+    """The ledger row's claim columns (state, token, lease, payload, reply) for the takeover
+    rows N9c / N9d."""
+    rows = v.q(inst, "SELECT state, claim_token::text, lease_until, resolved_payload, reply_text"
+               " FROM {schema}.m05_vbc_tool_calls WHERE provider = 'vapi' AND org_id = %s"
+               " AND call_id = %s AND tool_call_id = %s", (ORG, call_id, tc))
+    assert len(rows) == 1, rows
+    return dict(zip(("state", "claim_token", "lease_until", "resolved_payload", "reply_text"),
+                    rows[0], strict=True))
+
+
+def b1_commands(r: Rig) -> list[dict[str, Any]]:
+    """Every VB1 B1 (book intent) command this rig's VB1 attempted."""
+    return [c for g, c in r.vb1_gws.commands if g == B1_GW]
+
+
+def string_leaves(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from string_leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from string_leaves(item)
+
+
+def old_token_finish_is_fenced(inst: Any, call_id: str, tc: str, dead_token: str,
+                               stored: str) -> None:
+    """The dead claimant's late finish: FENCED, returns the stored reply, overwrites nothing."""
+    before = ledger_claim(inst, call_id, tc)
+    late = w.gw(inst, "finish", {**w.tool_key(call_id, tc), "claim_token": dead_token,
+                                 "reply_text": "late reply of the dead claimant"})
+    assert late["outcome"] == "success", late
+    assert late["value"] == {"outcome": VBC_FENCED, "reply_text": stored}, late
+    assert ledger_claim(inst, call_id, tc) == before
+    assert before["reply_text"] == stored
 
 
 def appointments(sim: Any) -> int:
@@ -583,7 +651,7 @@ def test_b6_tool_arguments_with_identity_fields_refused(install: Any, sim: Any,
         c = new_call()
         sid = await offered_call(r, c)
         before = v.session_row(install, sid)
-        injected = [
+        injected: list[tuple[str, str, dict[str, Any]]] = [
             ("tc-x1", "availability", {"visit_type": "VT-1", "session_id": sid}),
             ("tc-x2", "lookup", {"call_id": c}),
             ("tc-x3", "verify", {"dob": DOB_OK, "clinic_id": v.CLINIC_B}),
@@ -1078,5 +1146,178 @@ def test_n9b_end_after_vb1_b1_recorded_and_booking_finalises(install: Any, sim: 
         again = await ender.vb1.end(v.auth(), sid, "disconnect")
         assert again.kind == "BOOKED" and again.kind in END_DONE, again
         assert len(v.ops_of(install, sid)) == 1 and appointments(sim) == 1
+
+    run(scenario)
+
+
+# =================================================================================================
+# N9c, N9d: a CLAIMED book keeps its takeover after the binding has ENDED (C2 "Tools after end",
+# C3 "Rule for book"); the new-tool end guard applies to NEW tool_call_ids only
+# =================================================================================================
+
+
+def test_n9c_crash_after_b1_and_end_takeover_replays_vb1_operation(install: Any, sim: Any,
+                                                                   clock: Any) -> None:
+    """N9c (the N9b crash sentence). The N9b interleaving, but the book's worker dies at the vbc
+    `after_effect` point (VB1 `book` RETURNED, its booking finalised by VB1's own rules,
+    `m05_vbc_finish` never called). The vbc lease expires on the injected clock (the VB1
+    operation is terminal, so no VB1 lease is involved); the SAME tool_call_id is redelivered
+    to a fresh worker: the takeover is NOT refused by the new-tool end guard, re-executes VB1
+    `book` with the same client_op_id and the stored payload, and gets VB1's R8 replay of the
+    stored operation response. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        ender = rig(install, sim, clock, worker="w-end")
+        c = new_call()
+        coid = client_op_id(pcid(c), "tc-book")
+        sid = await offered_call(r, c)
+        r.pause.kill("after_effect")
+        r.vb1_pause.hold("after_intent")
+        book = asyncio.create_task(
+            r.t.handle(w.tool_calls(c, [("tc-book", "book", {"option": 1})])))
+        try:
+            # --- B1 committed, held at VB1 after_intent (as N9b)
+            await asyncio.wait_for(r.vb1_pause.reached("after_intent"), 20)
+            s = v.session_row(install, sid)
+            assert s["status"] == "BOOKING" and s["active_op_id"] is not None, s
+            assert ledger(install, c, "tc-book") == {"state": "CLAIMED", "tool_name": "book",
+                                                     "reply_text": None, "has_payload": True}
+            claimed = ledger_claim(install, c, "tc-book")
+            dead_token, payload = claimed["claim_token"], claimed["resolved_payload"]
+            assert dead_token is not None and isinstance(payload, dict), claimed
+            [first_b1] = b1_commands(r)
+            assert first_b1["client_op_id"] == coid, first_b1
+            # --- end: END_RECORDED, binding ENDED (as N9b), on a concurrent worker
+            assert await handle_(ender.t, w.status_ended(c)) == {}
+            assert [x.kind for x in ender.vb1.of("end")] == ["END_RECORDED"]
+            ended = assert_binding(install, c, state="ENDED", end_kind="disconnect",
+                                   end_result_kind="END_RECORDED")
+            s = v.session_row(install, sid)
+            assert (s["status"], s["end_requested"]) == ("BOOKING", "disconnect"), s
+            assert ledger_claim(install, c, "tc-book") == claimed
+        finally:
+            r.vb1_pause.release("after_intent")
+        # --- VB1 finalises; the vbc worker dies before m05_vbc_finish
+        (out,) = await v.settle(book)
+        assert isinstance(out, v.WorkerKilled), f"expected the worker to die, got {out!r}"
+        assert "after_effect" in r.pause.seen
+        books = r.vb1.of("book")
+        assert [(x.status, x.kind) for x in books] == [(200, "OP_BOOKED")], books
+        ops = v.ops_of(install, sid)
+        assert len(ops) == 1 and n_ops(install) == 1 and ops[0]["client_op_id"] == coid, ops
+        op_id = str(ops[0]["op_id"])
+        stored = v.stored_response(install, op_id)
+        assert books[0].body == stored  # VB1 answers with the stored bytes (v1r6 A2)
+        booked_text = json.loads(stored)["text"]
+        assert appointments(sim) == 1
+        s = v.session_row(install, sid)
+        assert (s["status"], s["active_op_id"], s["end_requested"]) == (
+            "BOOKED_VERIFIED", None, "disconnect"), s
+        assert ledger_claim(install, c, "tc-book") == claimed  # CLAIMED, old token, no reply
+        assert binding(install, c) == ended
+        # --- the vbc lease expires on the injected clock
+        clock.advance(seconds=LEASE_S + 1)
+        assert claimed["lease_until"] < clock(), (claimed["lease_until"], clock())
+        # --- redelivery of the SAME tool_call_id and arguments to a fresh worker
+        take = rig(install, sim, clock, worker="w-take")
+        text = w.only_result(await handle_(
+            take.t, w.tool_calls(c, [("tc-book", "book", {"option": 1})])), "tc-book", "book")
+        assert text not in (ENDED_TEXT, vb_text.ENDED_TEXT, LATEST_TEXT, HOLDING_TEXT), \
+            f"the takeover was refused or held: {text!r}"
+        # VB1 saw the same client_op_id and the same payload: R8 replay, never CHANGED_PAYLOAD
+        [again_b1] = b1_commands(take)
+        assert again_b1["client_op_id"] == coid
+        assert (again_b1["handle_sha256"], again_b1["canonical"], again_b1["digest"]) == (
+            first_b1["handle_sha256"], first_b1["canonical"], first_b1["digest"])
+        took = take.vb1.of("book")
+        assert [(x.status, x.kind, x.body) for x in took] == [(200, "OP_BOOKED", stored)], took
+        assert H1_GW not in take.vb1_gws.calls and vb1_end_kinds(take) == []
+        assert text == booked_text
+        # exactly one VB1 operation (the same one) and one appointment
+        ops = v.ops_of(install, sid)
+        assert [str(o["op_id"]) for o in ops] == [op_id] and n_ops(install) == 1, ops
+        assert appointments(sim) == 1
+        # ledger DONE with VB1's replay; the stored payload is unchanged
+        assert ledger(install, c, "tc-book") == {"state": "DONE", "tool_name": "book",
+                                                 "reply_text": text, "has_payload": True}
+        done = ledger_claim(install, c, "tc-book")
+        assert done["resolved_payload"] == payload and done["claim_token"] != dead_token, done
+        # the binding stays ENDED (END_RECORDED); the VB1 session is unchanged
+        assert binding(install, c) == ended
+        s = v.session_row(install, sid)
+        assert (s["status"], s["end_requested"]) == ("BOOKED_VERIFIED", "disconnect"), s
+        # the dead claimant's late finish is FENCED and overwrites nothing
+        old_token_finish_is_fenced(install, c, "tc-book", dead_token, text)
+        # a further redelivery replays the stored reply with no VB1 call
+        n_gw = len(take.vb1_gws.calls)
+        assert await tool(take, c, "tc-book", "book", {"option": 1}) == text
+        assert len(take.vb1_gws.calls) == n_gw
+        # control: the end guard still refuses a NEW tool_call_id (N7)
+        assert await tool(take, c, "tc-book-new", "book", {"option": 1}) == ENDED_TEXT
+        assert len(take.vb1_gws.calls) == n_gw
+        assert ledger(install, c, "tc-book-new") == {"state": "DONE", "tool_name": "book",
+                                                     "reply_text": ENDED_TEXT,
+                                                     "has_payload": False}
+        assert n_ops(install) == 1 and appointments(sim) == 1
+        assert binding(install, c) == ended
+
+    run(scenario)
+
+
+def test_n9d_crash_before_b1_and_end_takeover_refused_session_closed(install: Any, sim: Any,
+                                                                     clock: Any) -> None:
+    """N9d (the N9a crash variant). The book's worker dies at the vbc `after_claim` point (vbc
+    CLAIMED, VB1 `book` never called); the end then closes the VERIFIED session (SESSION_ENDED,
+    binding ENDED); the vbc lease expires; the SAME tool_call_id is redelivered: the takeover is
+    NOT refused by the new-tool end guard, it re-executes VB1 `book` with the same client_op_id
+    and the stored payload, and VB1 refuses 409 SESSION_CLOSED (as N9a). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        ender = rig(install, sim, clock, worker="w-end")
+        c = new_call()
+        coid = client_op_id(pcid(c), "tc-book")
+        sid = await offered_call(r, c)
+        r.pause.kill("after_claim")
+        # --- the vbc book is CLAIMED and its worker dies before calling VB1
+        (out,) = await v.settle(asyncio.create_task(
+            r.t.handle(w.tool_calls(c, [("tc-book", "book", {"option": 1})]))))
+        assert isinstance(out, v.WorkerKilled), f"expected the worker to die, got {out!r}"
+        assert ledger(install, c, "tc-book") == {"state": "CLAIMED", "tool_name": "book",
+                                                 "reply_text": None, "has_payload": True}
+        claimed = ledger_claim(install, c, "tc-book")
+        dead_token, payload = claimed["claim_token"], claimed["resolved_payload"]
+        assert dead_token is not None and isinstance(payload, dict), claimed
+        assert r.vb1.of("book") == [] and b1_commands(r) == [] and n_ops(install) == 0
+        assert v.session_row(install, sid)["status"] == "VERIFIED"
+        # --- end: SESSION_ENDED, binding ENDED (as N9a)
+        assert await handle_(ender.t, w.status_ended(c)) == {}
+        assert [x.kind for x in ender.vb1.of("end")] == ["SESSION_ENDED"]
+        ended = assert_binding(install, c, state="ENDED", end_kind="disconnect",
+                               end_result_kind="SESSION_ENDED")
+        assert v.session_row(install, sid)["status"] == "ABANDONED"
+        assert ledger_claim(install, c, "tc-book") == claimed
+        # --- the vbc lease expires; redelivery of the SAME tool_call_id and arguments
+        clock.advance(seconds=LEASE_S + 1)
+        assert claimed["lease_until"] < clock(), (claimed["lease_until"], clock())
+        take = rig(install, sim, clock, worker="w-take")
+        text = w.only_result(await handle_(
+            take.t, w.tool_calls(c, [("tc-book", "book", {"option": 1})])), "tc-book", "book")
+        # the takeover REACHED VB1 (the new-tool guard would make no VB1 call) with the pinned
+        # client_op_id and the stored payload's offer handle
+        [b1] = b1_commands(take)
+        assert b1["client_op_id"] == coid, b1
+        hashes = {hashlib.sha256(s.encode("utf-8")).hexdigest() for s in string_leaves(payload)}
+        assert b1["handle_sha256"] in hashes, (b1["handle_sha256"], payload)
+        assert [(x.status, x.kind) for x in take.vb1.of("book")] == [(409, "SESSION_CLOSED")]
+        assert H1_GW not in take.vb1_gws.calls and vb1_end_kinds(take) == []
+        assert text == ENDED_TEXT
+        assert n_ops(install) == 0 and v.ops_of(install, sid) == [] and appointments(sim) == 0
+        assert ledger(install, c, "tc-book") == {"state": "DONE", "tool_name": "book",
+                                                 "reply_text": ENDED_TEXT, "has_payload": True}
+        done = ledger_claim(install, c, "tc-book")
+        assert done["resolved_payload"] == payload and done["claim_token"] != dead_token, done
+        assert binding(install, c) == ended
+        assert v.session_row(install, sid)["status"] == "ABANDONED"
+        old_token_finish_is_fenced(install, c, "tc-book", dead_token, ENDED_TEXT)
 
     run(scenario)

@@ -88,6 +88,12 @@ HOLDING_TEXT: Final = "One moment please, I'm still checking."
 BUDGET_TEXT: Final = "Sorry, I need a moment; please ask me again."
 ENDED_TEXT: Final = "This call has ended."
 LATEST_TEXT: Final = "Please choose from the latest options."
+#: The Translator's model-facing reply when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH (the same
+#: toolCallId with another tool name or other arguments). It REUSES the approved BUDGET_TEXT
+#: wording, so no new patient-facing wording is introduced; a re-ask from the model carries a new
+#: toolCallId. It is never the stored reply of the row: no VB1 call is made, and the stored row is
+#: unchanged.
+MISMATCH_TEXT: Final = BUDGET_TEXT
 
 # --- SQL error messages (P0001 unless noted) -----------------------------------------------------
 
@@ -104,7 +110,7 @@ SQLSTATE: Final = {VBC_BINDING_CONFLICT: "P0001", VBC_NOT_COMPLETE: "P0001",
 
 __all__ = ["ALLOWED_EVENTS", "BINDING_STATES", "BUDGET_S", "BUDGET_TEXT", "CLIENT_OP_HEX",
            "CLIENT_OP_PREFIX", "END_DONE", "ENDED_TEXT", "HANDOFF_DONE", "HOLDING_TEXT",
-           "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "PAUSE_POINTS",
+           "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "MISMATCH_TEXT", "PAUSE_POINTS",
            "REPORT_DONE_REASONS", "ROUTE",
            "SQLSTATE", "TOOLS", "VBC_BINDING_CONFLICT", "VBC_FENCED", "VBC_NOT_COMPLETE",
            "VBC_NOT_FOUND", "VBC_PAYLOAD_MISMATCH", "VBC_SKELETON", "WAIT_POLL_S", "WINDOW_MS",

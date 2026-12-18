@@ -3,6 +3,34 @@ SYNTHETIC / TEST ONLY.
 
 SKELETON: every entry point raises NotImplementedError("VBC skeleton"); the signatures are the
 P1a interface contract.
+
+RECOVERY_PENDING replay rule (lead decision on Codex F1, e2ce091 review; refines design C3):
+1. A RECOVERY_PENDING row carries a RECOVERY LEASE in its `claim_token` and `lease_until` (length
+   `LEASE_S`, no renewal while held). The claim that moves an expired CLAIMED row to
+   RECOVERY_PENDING gives the current request the new token and `lease_until = now + LEASE_S`;
+   that request then calls VB1 `handoff(staff_request)`.
+2. `m05_vbc_claim` on a RECOVERY_PENDING row with the same digest: recovery lease LIVE -> WAIT;
+   recovery lease EXPIRED -> the current request takes the recovery (a new token, `lease_until =
+   now + LEASE_S`; the previous token is fenced) and calls VB1 `handoff(staff_request)` itself,
+   ONCE.
+3. One recovery attempt: HANDOFF -> `m05_vbc_recovered` -> RECOVERED, and the reply is VB1's
+   callback text. Not complete (TEMPORARILY_UNAVAILABLE, HANDOFF_QUEUED, a returned refusal, or a
+   raised error) -> the row stays RECOVERY_PENDING, `recovery_attempts` + 1, the recovery lease is
+   NOT released early (the next attempt is eligible only after it expires), and that request
+   returns HOLDING_TEXT immediately: no further waiting and no second attempt in the same request.
+   RECOVERY_PENDING is never replayed as a success or a handoff promise.
+4. WAIT: the Translator re-calls `m05_vbc_claim` every `WAIT_POLL_S` until the request budget
+   `BUDGET_S`, measured from receipt on the INJECTED clock (`clock()`), is exhausted, then returns
+   HOLDING_TEXT with no effect. The poll pacing may await `asyncio.sleep(WAIT_POLL_S)`, but no
+   deadline, budget or timeout anywhere is decided by the wall clock. `BUDGET_S` (15 s) <
+   `LEASE_S` (30 s): a replay arriving when the recovery lease was just taken exhausts its budget
+   before that lease expires.
+5. `recovery_sweep` attempts only RECOVERY_PENDING rows whose recovery lease has expired, taking
+   the token as in 2; each attempt follows 3.
+
+Payload mismatch (Codex F3): when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH the model-facing
+result is `vbc_contract.MISMATCH_TEXT`, never the row's stored reply; no VB1 call is made and the
+stored row is unchanged.
 """
 
 from __future__ import annotations
