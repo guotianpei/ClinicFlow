@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -532,8 +533,42 @@ def seed_patient(install: SAInstall, patient: str, phone: str, *,
     return refs
 
 
+#: the reserved suffix range for generated phones (+1555 then 7 digits). Every fixed phone in
+#: tests/scripts/src has a suffix starting 0 or 5 (inventory: test_sa_phone_allocator T-A3a).
+PHONE_LOW: Final = 2_000_000
+PHONE_HIGH: Final = 4_999_999
+#: draws per `next()` before the allocator gives up (bounded, never an endless loop)
+PHONE_MAX_DRAWS: Final = 1_000
+
+
+class PhoneAllocator:
+    """Process-local unique phone allocator (Step A, SH-H1 M3). `draw` returns a candidate
+    suffix; a candidate outside [low, high] or already issued is drawn again, at most
+    PHONE_MAX_DRAWS draws per call, then RuntimeError. The issued set is never reset.
+    Single-threaded use only (test helpers run fresh_* in the main thread)."""
+
+    def __init__(self, draw: Callable[[], int], low: int = PHONE_LOW,
+                 high: int = PHONE_HIGH) -> None:
+        self._draw = draw
+        self.low = low
+        self.high = high
+        self.issued: set[int] = set()
+
+    def next(self) -> str:
+        for _ in range(PHONE_MAX_DRAWS):
+            d = self._draw()
+            if self.low <= d <= self.high and d not in self.issued:
+                self.issued.add(d)
+                return f"+1555{d:07d}"
+        raise RuntimeError("phone allocator exhausted")
+
+
+_PHONES: Final = PhoneAllocator(
+    lambda: PHONE_LOW + secrets.randbelow(PHONE_HIGH - PHONE_LOW + 1))
+
+
 def fresh_phone() -> str:
-    return "+1555" + str(uuid.uuid4().int)[:7]
+    return _PHONES.next()
 
 
 def fresh_patient(install: SAInstall, *, appointments: int = 1) -> tuple[str, str, list[str]]:
