@@ -1,0 +1,766 @@
+"""vbc (connected booking P1a) conversation: frozen-candidate RED tests, design v1r3 C2 (the
+conversational tools, availability with monotonic option numbers and `offer_generation`, atomic
+`m05_vbc_publish_offers`, `book(option)` resolved at claim into the immutable `resolved_payload`,
+replay, the model reply, several tool calls in one request and the 15 s request-wide budget, the
+display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T4, T5, T6. SYNTHETIC ONLY.
+
+Every row drives `Translator.handle` with Vapi-shaped `tool-calls` messages (the shared builders of
+`vbc_support`) over the REAL, UNCHANGED VB1 `VoiceBookingService` and the VB1 simulator, on a
+vbc-provisioned tenant (`vbc_support.t_vbc_install`, t252). At each step a row asserts the vbc
+binding row (`next_option_no`, `offer_generation`), the ledger row (`m05_vbc_tool_calls`: state,
+reply_text, resolved_payload, claim_token), the option mapping (`m05_vbc_offer_choices`: option_no,
+generation, fields; the raw handle never reaches the model), the VB1 state (session status, minted
+offer rows, operations with the pinned client_op_id, the booked offer) and the simulator
+appointments, and the EXACT model-facing string. No reply carries an id: provider and location are
+spoken by their `DISPLAY_MAP` names, an unmapped id as "with a clinician" / "at the clinic".
+
+Seams: worker death is `vbc_support.VbcPauses.kill("after_effect")` (the VB1 call returned, its
+effects committed, finish / publish not yet called); lease expiry and the request budget run on
+the injected `vb1_support.FakeClock` only (no row waits 15 s or 30 s in real time). The T5 request
+is bounded by a 10 s REAL timeout after the injected clock passes the budget, so a budget measured
+in real time fails the row instead of passing slowly.
+
+Case ids, what each asserts, and the expected red outcome. Every row is SCAFFOLDING at red:
+`Translator.handle` raises NotImplementedError("VBC skeleton") at the first call (reported by
+`vbc_support.handle` as "SCAFFOLDING at red"), before any semantic assertion is reachable. No row
+here can fail meaningfully at red without pinning a NEW gateway command shape (claim-time option
+resolution and `m05_vbc_publish_offers` are not in the shared contract); those stay
+Translator-level and are left to the gateway files.
+- T1 lookup -> VERIFY_PROMPT_TEXT, verify -> VERIFIED_TEXT (session VERIFIED), availability ->
+  options 1-3 (generation 1, next_option_no 4, fields = the minted VB1 offers' book fields, the
+  exact option text, no handle or id in the reply), book(2) -> exactly the slot of option 2 (the
+  operation's offer is option 2's handle, pinned client_op_id, one appointment at that time,
+  session BOOKED_VERIFIED, VB1's own booked text; ledger DONE with an immutable resolved_payload
+  that carries option 2's handle). Red: SCAFFOLDING.
+- T2 availability replay (same toolCallId, another worker): the same reply bytes, generation,
+  next_option_no and mapping rows unchanged, no new VB1 mint and no adapter search; a book after
+  the replay (option 3) books option 3's slot. Red: SCAFFOLDING.
+- T3 two lists with different slots (options 1-3, then 4-6; generation 1 rows kept, never
+  renumbered); a delayed book(2) from list A answers LATEST_TEXT with no VB1 book call (0 ops, 0
+  appointments; ledger DONE LATEST_TEXT, no resolved_payload); book(5) books list B's second slot.
+  Red: SCAFFOLDING.
+- T3b book dies at `after_effect` (VB1 booked: 1 op, 1 appointment; ledger CLAIMED with a
+  resolved_payload); a NEW availability (generation 2, options 4-5); then after the lease the
+  redelivered book re-executes with the STORED payload: the B1 command carries the same handle
+  hash and digest, VB1 REPLAYs (the reply is the op's stored text, never CHANGED_PAYLOAD or
+  LATEST_TEXT); exactly 1 op and 1 appointment; resolved_payload byte-unchanged; no handoff.
+  Red: SCAFFOLDING.
+- T3c availability dies at `after_effect` (VB1 minted 3 offers): no mapping row, generation 0,
+  next_option_no 1, ledger CLAIMED with no reply; the redelivery after the lease does NOT
+  re-execute (no mint, no search) and follows the non-book rule: RECOVERY_PENDING then VB1
+  handoff(staff_request) -> RECOVERED with VB1's callback text, one item; still no mapping, so a
+  later book(1) is LATEST_TEXT with no VB1 book call. Red: SCAFFOLDING.
+- T4 one request with four entries [availability (VB1 mint lost before commit), availability,
+  book with an injected slot_ref, book(2)]: results in list order keyed by toolCallId with names;
+  the failed availability answers VB1's unavailable text and publishes nothing, the next one
+  publishes options 1-3 (generation 1), the injected book is refused with no VB1 call, book(2)
+  books option 2's slot; VB1 effects ran in list order; a redelivery of the whole request replays
+  every result with no VB1 effect. Red: SCAFFOLDING.
+- T5 request budget: worker A holds a live claim on tc-1 (availability) at `after_effect`;
+  worker B's request [tc-1, tc-2 book(1), tc-3 availability] WAITs on tc-1 (claim re-called);
+  the injected clock passes 15 s: tc-1 answers HOLDING_TEXT (A's row untouched), tc-2 and tc-3
+  answer BUDGET_TEXT with NO ledger row and no VB1 effect; A finishes; a re-ask replays tc-1 and
+  executes tc-2 (one booking) and tc-3 (generation 2) once; a second re-ask is pure replay.
+  Red: SCAFFOLDING.
+- T6 display: the same list spoken with the full DISPLAY_MAP, a provider-only map and an empty
+  map: mapped names, "with a clinician", "at the clinic"; no provider, location, department,
+  slot, visit type, clinic, session or handle id in any reply. Red: SCAFFOLDING.
+
+Interface assumptions (beyond the shared contract in `vbc_support`'s docstring; the executable
+freeze reviews these):
+- A VB1 reply reaches the model as the `text` of VB1's reply body; `lookup` is VB1 `identify`.
+- The availability reply is pinned here: one line per option in option_no order, joined by one
+  space, no preface: `OPTION_LINE` = "Option {n}: {day} at {time} {with} {at}." where day/time
+  are the slot's local wall time in its department's zone in VB1's confirmation style
+  ("Monday March 15", "10:30"), {with} is "with <provider name>" or "with a clinician", {at} is
+  "at <location name>" or "at the clinic".
+- `m05_vbc_offer_choices.fields` is exactly VB1's seven BOOK_FIELDS of the offer, as VB1's offer
+  reply gives them; `handle` is the raw VB1 handle (its sha256 is a minted `m05_vb_offers` row).
+- `resolved_payload` (shape otherwise unpinned) contains the raw handle and every field value of
+  the resolved option.
+- A book option outside the current generation is stored like N7's refusal: ledger DONE with
+  LATEST_TEXT and no resolved_payload.
+- A RETURNED non-OFFERS availability reply publishes nothing (generation and next_option_no
+  unchanged); its ledger row is DONE with VB1's text.
+- WAIT re-calls `m05_vbc_claim` (so B's claim count rises while it waits); a WAIT entry whose
+  claimant is still working when the budget runs out answers HOLDING_TEXT.
+- T6 builds the Translator directly with the shared constructor and another `display_map`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Final
+
+import m02_support
+import pytest
+import vb1_support as v
+import vbc_support as w
+
+from haloflow.m05 import vb_text
+from haloflow.m05.vb_booking import BOOK_FIELDS, VoiceBookingService
+from haloflow.m05.vb_contract import Slot
+from haloflow.m05.vbc_contract import (
+    BUDGET_S,
+    BUDGET_TEXT,
+    HOLDING_TEXT,
+    LATEST_TEXT,
+    LEASE_S,
+    PAUSE_POINTS,
+    client_op_id,
+)
+
+pytestmark = pytest.mark.postgres
+
+ORG: Final = w.ORG
+DOB_OK: Final = w.DOB_OK
+VT1: Final = {"visit_type": "VT-1"}
+REASON: Final = "staff_request"
+MINT: Final = "m05_vb_offer_mint"
+B1: Final = "m05_vb_book_intent"
+H1: Final = "m05_vb_handoff_request"
+#: the VB1 gateways that carry an effect (an execution), as opposed to session attach / reads
+EFFECT_GWS: Final = frozenset({MINT, B1, H1, "m05_vb_handoff_process", "m05_vb_verify_record",
+                               "m05_vb_session_end"})
+CALLBACK_TEXT: Final = v.CALLBACK_SENTENCE.format(callback=v.CALLBACK)
+assert "after_effect" in PAUSE_POINTS
+
+# --- the pinned option text (interface assumption, see the module docstring) ---------------------
+
+OPTION_LINE: Final = "Option {n}: {when} {with_} {at}."
+GENERIC_WITH: Final = "with a clinician"
+GENERIC_AT: Final = "at the clinic"
+#: each slot's spoken local time, written out by hand (independent of any formatter):
+#: NY is EDT (-04:00) after 2027-03-14, AZ is MST (-07:00)
+WHEN: Final = {
+    "SLOT-NY-0001": "Monday March 15 at 10:30",      # 14:30Z
+    "SLOT-NY-0002": "Monday March 15 at 11:00",      # 15:00Z
+    "SLOT-AZ-0001": "Monday March 15 at 10:00",      # 17:00Z
+    "SLOT-NY-0101": "Tuesday March 16 at 10:00",     # 14:00Z (T3 list B)
+    "SLOT-NY-0102": "Tuesday March 16 at 11:00",     # 15:00Z
+    "SLOT-NY-0103": "Tuesday March 16 at 12:00",     # 16:00Z
+}
+#: clinic A's offerable slots at the FakeClock start (PR-2 ineligible, fold slots outside hours)
+LIST_A: Final = frozenset({"SLOT-NY-0001", "SLOT-NY-0002", "SLOT-AZ-0001"})
+#: T3's second list: three different slots that replace list A's in the simulator
+LIST_B_SLOTS: Final = {
+    ref: Slot(ref, v.PRACTICE_A, datetime(2027, 3, 16, hh, 0, tzinfo=UTC),
+              datetime(2027, 3, 16, hh, 30, tzinfo=UTC), "D-NY", "PR-1", "L-1", ("VVT-1",))
+    for ref, hh in (("SLOT-NY-0101", 14), ("SLOT-NY-0102", 15), ("SLOT-NY-0103", 16))}
+#: identifiers that must never be spoken
+NEVER_SPOKEN: Final = ("PR-1", "PR-2", "L-1", "D-NY", "D-AZ", "SLOT-", "VVT-1", "VT-1",
+                       v.CLINIC_A, v.PRACTICE_A, "handle", "vapi:")
+
+new_call = w.new_call
+pcid = w.pcid
+
+
+# --- workers over the shared ports (vbc_support) -------------------------------------------------
+
+
+@dataclass
+class Worker:
+    t: Any
+    vb1_gws: w.FaultGateways
+    vbc_gws: w.VbcGateways
+
+    def effects(self) -> list[str]:
+        """The effect-carrying VB1 gateways this worker attempted, in order."""
+        return [g for g, _c in self.vb1_gws.commands if g in EFFECT_GWS]
+
+    def b1_commands(self) -> list[dict[str, Any]]:
+        return [c for g, c in self.vb1_gws.commands if g == B1]
+
+
+def worker(inst: Any, sim: Any, clock: v.FakeClock, *, name: str = "w1", pause: Any = None,
+           display_map: dict[str, Any] | None = None) -> Worker:
+    vb1_gws, vbc_gws = w.FaultGateways(inst), w.VbcGateways(inst)
+    vb1 = VoiceBookingService(vb1_gws, sim, worker_id=name, clock=clock)
+    if display_map is None:
+        t = w.translator(vbc_gws, vb1, clock, pause=pause)
+    else:
+        from haloflow.m05.vbc_vapi import Translator
+
+        t = Translator(vbc_gws, vb1, settings=w.settings(), display_map=display_map,
+                       clock=clock, pause=pause)
+    return Worker(t, vb1_gws, vbc_gws)
+
+
+async def call_tool(wk: Worker, call_id: str, tc: str, name: str, args: dict[str, Any]) -> str:
+    reply = await w.handle(wk.t, w.tool_calls(call_id, [(tc, name, args)]))
+    return w.only_result(reply, tc, name)
+
+
+async def verified(wk: Worker, call_id: str) -> str:
+    """lookup then verify; returns the VB1 session id (VERIFIED)."""
+    assert await call_tool(wk, call_id, "tc-lookup", "lookup", {}) == vb_text.VERIFY_PROMPT_TEXT
+    sid = sid_of(wk.vb1_gws.inst, call_id)
+    assert v.session_row(wk.vb1_gws.inst, sid)["status"] == "OPEN"
+    assert await call_tool(wk, call_id, "tc-verify", "verify", {"dob": DOB_OK}) == \
+        vb_text.VERIFIED_TEXT
+    assert v.session_row(wk.vb1_gws.inst, sid)["status"] == "VERIFIED"
+    return sid
+
+
+async def reach(p: w.VbcPauses, name: str, *tasks: asyncio.Task[Any],
+                timeout: float = 20.0) -> None:
+    """Wait until pause `name` is reached; if a task ends first, re-raise its outcome (so the
+    skeleton's SCAFFOLDING failure surfaces at once instead of after the timeout)."""
+    waiter = asyncio.ensure_future(p.reached(name))
+    done, _ = await asyncio.wait({waiter, *tasks}, timeout=timeout,
+                                 return_when=asyncio.FIRST_COMPLETED)
+    if waiter in done:
+        return
+    waiter.cancel()
+    for t in tasks:
+        if t in done:
+            t.result()
+    raise AssertionError(f"pause {name!r} not reached")
+
+
+async def until(pred: Callable[[], bool], *tasks: asyncio.Task[Any], what: str,
+                timeout: float = 20.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not pred():
+        for t in tasks:
+            if t.done():
+                t.result()
+                raise AssertionError(f"request finished before {what}")
+        assert loop.time() < deadline, f"timed out waiting for {what}"
+        await asyncio.sleep(0.02)
+
+
+# --- database reads ------------------------------------------------------------------------------
+
+
+def sid_of(inst: Any, call_id: str) -> str:
+    rows = w.q(inst, "SELECT session_id::text FROM {schema}.m05_vb_call_sessions"
+               " WHERE provider_call_id = %s", (pcid(call_id),))
+    assert len(rows) == 1, f"expected one VB1 session for the call, got {rows}"
+    return str(rows[0][0])
+
+
+def options_state(inst: Any, call_id: str) -> tuple[int, int]:
+    """(next_option_no, offer_generation) of the binding row."""
+    rows = w.q(inst, "SELECT next_option_no, offer_generation FROM {schema}.m05_vbc_calls"
+               " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (ORG, call_id))
+    assert len(rows) == 1, f"expected one binding row, got {rows}"
+    return int(rows[0][0]), int(rows[0][1])
+
+
+def choices(inst: Any, call_id: str) -> list[dict[str, Any]]:
+    rows = w.q(inst, "SELECT option_no, generation, handle, fields"
+               " FROM {schema}.m05_vbc_offer_choices WHERE provider = 'vapi' AND org_id = %s"
+               " AND call_id = %s ORDER BY option_no", (ORG, call_id))
+    return [{"option_no": int(n), "generation": int(g), "handle": str(h), "fields": f}
+            for n, g, h, f in rows]
+
+
+def choice(inst: Any, call_id: str, option_no: int) -> dict[str, Any]:
+    found = [c for c in choices(inst, call_id) if c["option_no"] == option_no]
+    assert len(found) == 1, f"option {option_no} not mapped: {choices(inst, call_id)}"
+    return found[0]
+
+
+def ledger(inst: Any, call_id: str, tc: str) -> dict[str, Any] | None:
+    rows = w.q(inst, "SELECT state, reply_text, resolved_payload, claim_token::text, tool_name"
+               " FROM {schema}.m05_vbc_tool_calls WHERE provider = 'vapi' AND org_id = %s"
+               " AND call_id = %s AND tool_call_id = %s", (ORG, call_id, tc))
+    assert len(rows) <= 1, rows
+    if not rows:
+        return None
+    return dict(zip(("state", "reply_text", "resolved_payload", "claim_token", "tool_name"),
+                    rows[0], strict=True))
+
+
+def must_ledger(inst: Any, call_id: str, tc: str) -> dict[str, Any]:
+    row = ledger(inst, call_id, tc)
+    assert row is not None, f"no ledger row for {tc}"
+    return row
+
+
+def minted(inst: Any, sid: str) -> dict[str, dict[str, Any]]:
+    """VB1's minted offers of the session, by handle_sha256."""
+    rows = w.q(inst, "SELECT handle_sha256, visit_type_id, provider_id, department_id,"
+               " location_id, slot_ref, start_utc, end_utc FROM {schema}.m05_vb_offers"
+               " WHERE session_id = %s", (sid,))
+    return {str(r[0]): dict(zip(("visit_type_id", "provider_id", "department_id", "location_id",
+                                 "slot_ref", "start_utc", "end_utc"), r[1:], strict=True))
+            for r in rows}
+
+
+def booked(inst: Any, sid: str) -> list[dict[str, Any]]:
+    """Each VB1 operation of the session with the offer it booked."""
+    rows = w.q(inst, "SELECT op.op_id::text, op.client_op_id, op.state, o.handle_sha256,"
+               " o.slot_ref FROM {schema}.m05_vb_operations op JOIN {schema}.m05_vb_offers o"
+               " ON o.offer_id = op.offer_id WHERE op.session_id = %s ORDER BY op.created_at",
+               (sid,))
+    return [dict(zip(("op_id", "client_op_id", "state", "handle_sha256", "slot_ref"), r,
+                     strict=True)) for r in rows]
+
+
+def n_ops(inst: Any) -> int:
+    return int(w.q(inst, "SELECT count(*) FROM {schema}.m05_vb_operations")[0][0])
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def utc_z(t: datetime) -> str:
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- oracles -------------------------------------------------------------------------------------
+
+
+def expected_options(rows: list[dict[str, Any]],
+                     display: dict[str, Any] | None = None) -> str:
+    """The pinned availability reply for mapping rows (option_no order)."""
+    d = display if display is not None else w.DISPLAY_MAP
+    lines = []
+    for r in sorted(rows, key=lambda r: r["option_no"]):
+        f = r["fields"]
+        prov, loc = d["providers"].get(f["provider_id"]), d["locations"].get(f["location_id"])
+        lines.append(OPTION_LINE.format(
+            n=r["option_no"], when=WHEN[f["slot_ref"]],
+            with_=f"with {prov}" if prov is not None else GENERIC_WITH,
+            at=f"at {loc}" if loc is not None else GENERIC_AT))
+    return " ".join(lines)
+
+
+def assert_mapping(inst: Any, call_id: str, sid: str, *, generation: int, numbers: list[int],
+                   slots: frozenset[str]) -> list[dict[str, Any]]:
+    """The rows of `generation` are exactly `numbers`, each a minted VB1 offer of the session
+    (raw handle -> handle_sha256) carrying exactly that offer's book fields, over `slots`."""
+    rows = [c for c in choices(inst, call_id) if c["generation"] == generation]
+    assert [c["option_no"] for c in rows] == numbers, rows
+    offers = minted(inst, sid)
+    for c in rows:
+        f = c["fields"]
+        assert isinstance(f, dict) and set(f) == set(BOOK_FIELDS), f
+        o = offers.get(sha(c["handle"]))
+        assert o is not None, f"option {c['option_no']}: handle is not a minted VB1 offer"
+        assert f == {**{k: o[k] for k in ("visit_type_id", "provider_id", "department_id",
+                                          "location_id", "slot_ref")},
+                     "start_utc": utc_z(o["start_utc"]), "end_utc": utc_z(o["end_utc"])}, (f, o)
+    assert {c["fields"]["slot_ref"] for c in rows} == slots, rows
+    return rows
+
+
+def assert_not_exposed(inst: Any, call_id: str, text: str, *extra: str) -> None:
+    for c in choices(inst, call_id):
+        assert c["handle"] not in text, "a raw VB1 handle reached the model"
+    for ident in (*NEVER_SPOKEN, call_id, *extra):
+        assert ident not in text, f"the reply exposes {ident!r}: {text!r}"
+
+
+def assert_booked_option(inst: Any, sim: Any, call_id: str, sid: str, tc: str, option_no: int,
+                         reply: str, slots: dict[str, Slot]) -> dict[str, Any]:
+    """Exactly one operation, which booked option `option_no`'s handle (pinned client_op_id);
+    one appointment at that slot's time; the model reply is VB1's stored text."""
+    opt = choice(inst, call_id, option_no)
+    ops = booked(inst, sid)
+    assert len(ops) == 1, ops
+    assert ops[0]["client_op_id"] == client_op_id(pcid(call_id), tc), ops
+    assert ops[0]["handle_sha256"] == sha(opt["handle"]), "booked another option's offer"
+    assert ops[0]["slot_ref"] == opt["fields"]["slot_ref"], ops
+    slot = slots[opt["fields"]["slot_ref"]]
+    appts = sim.active_appointments(v.CLINIC_A)
+    assert [(a.start_utc, a.provider_id, a.department_id) for a in appts] == [
+        (slot.start_utc, slot.provider_id, slot.department_id)], appts
+    stored = json.loads(v.stored_response(inst, ops[0]["op_id"]))
+    assert stored["kind"] == "OP_BOOKED", stored
+    assert reply == stored["text"], (reply, stored["text"])
+    assert reply.startswith(vb_text.BOOKED_SENTENCE.format(
+        provider=v.PROVIDER_DISPLAY, location=v.LOCATION_DISPLAY,
+        day=WHEN[slot.slot_ref].split(" at ")[0], time=WHEN[slot.slot_ref].split(" at ")[1])), \
+        reply
+    assert v.session_row(inst, sid)["status"] == "BOOKED_VERIFIED"
+    row = must_ledger(inst, call_id, tc)
+    assert (row["state"], row["reply_text"], row["claim_token"]) == ("DONE", reply, None), row
+    payload = row["resolved_payload"]
+    assert isinstance(payload, dict), payload
+    blob = json.dumps(payload)
+    assert opt["handle"] in blob, "resolved_payload does not carry the option's handle"
+    assert all(str(val) in blob for val in opt["fields"].values()), payload
+    return ops[0]
+
+
+# --- fixtures ------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def install(request: pytest.FixtureRequest, m02_ids: m02_support.Identities,
+            m05_reset: Any) -> Iterator[w.VbcInstall]:
+    yield from w.t_vbc_install(request, m02_ids, m05_reset)
+
+
+@pytest.fixture
+def sim() -> Any:
+    return v.simulator("athena-sim")
+
+
+@pytest.fixture
+def clock() -> v.FakeClock:
+    return v.FakeClock()
+
+
+def slots_a(sim: Any) -> dict[str, Slot]:
+    return dict(sim.clinics[v.CLINIC_A].slots)
+
+
+# --- T1 ------------------------------------------------------------------------------------------
+
+
+def test_vbc_t1_conversation_books_exactly_option_two(install: Any, sim: Any,
+                                                      clock: v.FakeClock) -> None:
+    """T1. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        sid = await verified(wk, call)
+        assert must_ledger(install, call, "tc-lookup")["reply_text"] == vb_text.VERIFY_PROMPT_TEXT
+        assert options_state(install, call) == (1, 0)
+        text = await call_tool(wk, call, "tc-avail", "availability", VT1)
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        assert text == expected_options(rows), text
+        assert_not_exposed(install, call, text, sid)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["resolved_payload"]) == ("DONE", text, None)
+        assert (n_ops(install), sim.calls["book"]) == (0, 0)
+        out = await call_tool(wk, call, "tc-book", "book", {"option": 2})
+        assert_booked_option(install, sim, call, sid, "tc-book", 2, out, slots_a(sim))
+        assert f"Option 2: {WHEN[choice(install, call, 2)['fields']['slot_ref']]} " in text
+        assert_not_exposed(install, call, out, sid)
+        assert sim.calls["book"] == 1
+        assert options_state(install, call) == (4, 1)     # a book publishes nothing
+
+    asyncio.run(scenario())
+
+
+# --- T2 ------------------------------------------------------------------------------------------
+
+
+def test_vbc_t2_availability_replay_keeps_reply_generation_and_numbers(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T2. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        call = new_call()
+        w0 = worker(install, sim, clock, name="w0")
+        sid = await verified(w0, call)
+        first = await call_tool(w0, call, "tc-avail", "availability", VT1)
+        mapping, state = choices(install, call), options_state(install, call)
+        offers, searches = minted(install, sid), sim.calls["search_open_slots"]
+        assert state == (4, 1) and len(offers) == 3
+        w1 = worker(install, sim, clock, name="w1")
+        again = await call_tool(w1, call, "tc-avail", "availability", VT1)
+        assert again == first
+        assert choices(install, call) == mapping
+        assert options_state(install, call) == state
+        assert minted(install, sid) == offers and sim.calls["search_open_slots"] == searches
+        assert MINT not in w1.effects() and w1.effects() == []
+        assert must_ledger(install, call, "tc-avail")["reply_text"] == first
+        out = await call_tool(w1, call, "tc-book", "book", {"option": 3})
+        assert_booked_option(install, sim, call, sid, "tc-book", 3, out, slots_a(sim))
+
+    asyncio.run(scenario())
+
+
+# --- T3 ------------------------------------------------------------------------------------------
+
+
+def test_vbc_t3_delayed_book_from_earlier_list_refused_later_option_books(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T3. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        sid = await verified(wk, call)
+        text_a = await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
+                                slots=LIST_A)
+        assert text_a == expected_options(rows_a)
+        # the clinic's open slots change: list B has three different slots
+        clinic = sim.clinics[v.CLINIC_A]
+        all_slots = {**clinic.slots, **LIST_B_SLOTS}
+        for ref in LIST_A:
+            del clinic.slots[ref]
+        clinic.slots.update(LIST_B_SLOTS)
+        text_b = await call_tool(wk, call, "tc-avail-b", "availability", VT1)
+        rows_b = assert_mapping(install, call, sid, generation=2, numbers=[4, 5, 6],
+                                slots=frozenset(LIST_B_SLOTS))
+        assert text_b == expected_options(rows_b), text_b
+        assert text_b.startswith("Option 4: ")
+        assert options_state(install, call) == (7, 2)
+        assert [c for c in choices(install, call) if c["generation"] == 1] == rows_a  # kept
+        # the delayed book(2) from list A: refused at claim, no VB1 book call
+        stale = await call_tool(wk, call, "tc-book-old", "book", {"option": 2})
+        assert stale == LATEST_TEXT, stale
+        assert wk.b1_commands() == [] and n_ops(install) == 0
+        assert sim.calls["book"] == 0 and sim.active_appointments(v.CLINIC_A) == []
+        row = must_ledger(install, call, "tc-book-old")
+        assert (row["state"], row["reply_text"], row["resolved_payload"]) == (
+            "DONE", LATEST_TEXT, None), row
+        assert v.session_row(install, sid)["status"] == "VERIFIED"
+        # book(5): list B's second slot
+        out = await call_tool(wk, call, "tc-book-new", "book", {"option": 5})
+        op = assert_booked_option(install, sim, call, sid, "tc-book-new", 5, out, all_slots)
+        assert op["slot_ref"] == rows_b[1]["fields"]["slot_ref"]
+        assert f"Option 5: {WHEN[op['slot_ref']]} " in text_b
+        assert len(wk.b1_commands()) == 1
+
+    asyncio.run(scenario())
+
+
+# --- T3b -----------------------------------------------------------------------------------------
+
+
+def test_vbc_t3b_book_takeover_uses_stored_payload_after_new_list(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T3b. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        call = new_call()
+        w0 = worker(install, sim, clock, name="w0")
+        sid = await verified(w0, call)
+        await call_tool(w0, call, "tc-avail", "availability", VT1)
+        opt2 = choice(install, call, 2)
+        dying = w.VbcPauses()
+        dying.kill("after_effect")
+        wa = worker(install, sim, clock, name="wa", pause=dying)
+        with pytest.raises(v.WorkerKilled):
+            await call_tool(wa, call, "tc-book", "book", {"option": 2})
+        row = must_ledger(install, call, "tc-book")
+        assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+        payload, dead_token = row["resolved_payload"], row["claim_token"]
+        assert isinstance(payload, dict) and opt2["handle"] in json.dumps(payload), payload
+        [first_b1] = wa.b1_commands()
+        assert first_b1["handle_sha256"] == sha(opt2["handle"])
+        assert first_b1["client_op_id"] == client_op_id(pcid(call), "tc-book")
+        ops = booked(install, sid)
+        assert len(ops) == 1 and ops[0]["slot_ref"] == opt2["fields"]["slot_ref"], ops
+        assert len(sim.active_appointments(v.CLINIC_A)) == 1
+        # a NEW availability: generation 2, options 4-5 (the booked slot is taken)
+        w1 = worker(install, sim, clock, name="w1")
+        text_b = await call_tool(w1, call, "tc-avail-2", "availability", VT1)
+        rows_b = assert_mapping(install, call, sid, generation=2, numbers=[4, 5],
+                                slots=LIST_A - {opt2["fields"]["slot_ref"]})
+        assert text_b == expected_options(rows_b)
+        assert options_state(install, call) == (6, 2)
+        # the redelivery after the lease: takeover with the STORED payload
+        clock.advance(seconds=LEASE_S + 1)
+        wb = worker(install, sim, clock, name="wb")
+        out = await call_tool(wb, call, "tc-book", "book", {"option": 2})
+        [again_b1] = wb.b1_commands()
+        assert (again_b1["handle_sha256"], again_b1["digest"], again_b1["client_op_id"]) == (
+            first_b1["handle_sha256"], first_b1["digest"], first_b1["client_op_id"])
+        assert out not in (LATEST_TEXT, HOLDING_TEXT, CALLBACK_TEXT), out
+        assert H1 not in wb.effects()
+        assert sim.calls["book"] == 1
+        op = assert_booked_option(install, sim, call, sid, "tc-book", 2, out, slots_a(sim))
+        assert op["op_id"] == ops[0]["op_id"]
+        assert must_ledger(install, call, "tc-book")["resolved_payload"] == payload  # immutable
+        fenced = w.gw(install, "finish", {**w.tool_key(call, "tc-book"),
+                                          "claim_token": dead_token, "reply_text": "late"})
+        assert fenced["outcome"] == "success" and fenced["value"]["outcome"] == "VBC_FENCED", \
+            fenced
+        assert must_ledger(install, call, "tc-book")["reply_text"] == out
+        assert v.session_row(install, sid)["handoff_reasons"] in (None, [])
+
+    asyncio.run(scenario())
+
+
+# --- T3c -----------------------------------------------------------------------------------------
+
+
+def test_vbc_t3c_availability_crash_before_publish_leaves_no_mapping(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T3c. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        call = new_call()
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        dying = w.VbcPauses()
+        dying.kill("after_effect")
+        with pytest.raises(v.WorkerKilled):
+            await call_tool(worker(install, sim, clock, name="wa", pause=dying), call,
+                            "tc-avail", "availability", VT1)
+        offers, searches = minted(install, sid), sim.calls["search_open_slots"]
+        assert len(offers) == 3                          # VB1 minted ...
+        assert choices(install, call) == []              # ... but nothing was published
+        assert options_state(install, call) == (1, 0)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+        clock.advance(seconds=LEASE_S + 1)
+        wb = worker(install, sim, clock, name="wb")
+        out = await call_tool(wb, call, "tc-avail", "availability", VT1)
+        assert out == CALLBACK_TEXT, out                  # the non-book rule: handoff
+        assert MINT not in wb.effects() and H1 in wb.effects()
+        assert minted(install, sid) == offers and sim.calls["search_open_slots"] == searches
+        assert choices(install, call) == [] and options_state(install, call) == (1, 0)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "RECOVERED", CALLBACK_TEXT, None), row
+        s = v.session_row(install, sid)
+        assert (s["handoff_reasons"], s["handoff_done"]) == ([REASON], [REASON]), s
+        assert v.items(install, sid) == {(REASON, "")}
+        # the lost list cannot be booked from: no mapping exists
+        stale = await call_tool(wb, call, "tc-book", "book", {"option": 1})
+        assert stale == LATEST_TEXT, stale
+        assert wb.b1_commands() == [] and n_ops(install) == 0
+
+    asyncio.run(scenario())
+
+
+# --- T4 ------------------------------------------------------------------------------------------
+
+
+def test_vbc_t4_several_tool_calls_in_order_failure_does_not_skip(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T4. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        call = new_call()
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        wk = worker(install, sim, clock, name="w4")
+        wk.vb1_gws.plan[MINT] = "before"                 # the first mint is lost before commit
+        entries: list[tuple[str, str, dict[str, Any]]] = [
+            ("tc-a", "availability", VT1),
+            ("tc-b", "availability", VT1),
+            ("tc-x", "book", {"option": 1, "slot_ref": "SLOT-NY-0001"}),
+            ("tc-c", "book", {"option": 2}),
+        ]
+        reply = await w.handle(wk.t, w.tool_calls(call, entries))
+        assert [(e.get("toolCallId"), e.get("name")) for e in reply["results"]] == [
+            (tc, name) for tc, name, _a in entries], reply
+        out = {tc: w.result(reply, tc, name) for tc, name, _a in entries}
+        # tc-a: VB1 returned its unavailable reply; nothing published
+        assert out["tc-a"] == vb_text.temporarily_unavailable_text()
+        row = must_ledger(install, call, "tc-a")
+        assert (row["state"], row["reply_text"]) == ("DONE", out["tc-a"]), row
+        # tc-b: the next entry ran: options 1-3, generation 1
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert out["tc-b"] == expected_options(rows)
+        assert options_state(install, call) == (4, 1)
+        # tc-x: refused without reaching VB1; tc-c still ran
+        assert "SLOT-NY-0001" not in out["tc-x"] and out["tc-x"] != out["tc-c"]
+        assert len(wk.b1_commands()) == 1
+        assert_booked_option(install, sim, call, sid, "tc-c", 2, out["tc-c"], slots_a(sim))
+        assert wk.effects() == [MINT, MINT, B1], wk.effects()   # list order
+        assert wk.vb1_gws.calls.count(MINT + ":lost-before") == 1
+        # the whole request redelivered: every result replays, no VB1 effect
+        wr = worker(install, sim, clock, name="w4r")
+        again = await w.handle(wr.t, w.tool_calls(call, entries))
+        assert again == reply
+        assert wr.effects() == [] and n_ops(install) == 1 and sim.calls["book"] == 1
+        assert options_state(install, call) == (4, 1)
+
+    asyncio.run(scenario())
+
+
+# --- T5 ------------------------------------------------------------------------------------------
+
+
+def test_vbc_t5_request_budget_unstarted_entries_get_budget_text_no_row(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T5. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        call = new_call()
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        pa = w.VbcPauses()
+        pa.hold("after_effect")
+        wa = worker(install, sim, clock, name="wa", pause=pa)
+        wb = worker(install, sim, clock, name="wb")
+        entries: list[tuple[str, str, dict[str, Any]]] = [
+            ("tc-1", "availability", VT1), ("tc-2", "book", {"option": 1}),
+            ("tc-3", "availability", VT1)]
+        task_a = asyncio.create_task(call_tool(wa, call, "tc-1", "availability", VT1))
+        tasks: list[asyncio.Task[Any]] = [task_a]
+        try:
+            await reach(pa, "after_effect", task_a)
+            row = must_ledger(install, call, "tc-1")
+            assert row["state"] == "CLAIMED", row
+            token_a, searches = row["claim_token"], sim.calls["search_open_slots"]
+            task_b = asyncio.create_task(w.handle(wb.t, w.tool_calls(call, entries)))
+            tasks.append(task_b)
+            # B WAITs on A's live claim: it re-calls claim and does not finish
+            await until(lambda: wb.vbc_gws.calls.count("m05_vbc_claim") >= 2, task_b,
+                        what="B re-polling the claim of tc-1")
+            assert not task_b.done()
+            assert ledger(install, call, "tc-2") is None and ledger(install, call, "tc-3") is None
+            clock.advance(seconds=BUDGET_S + 1)          # the injected clock passes the budget
+            reply_b = await asyncio.wait_for(task_b, 10)  # never 15 s of real time
+            assert [e.get("toolCallId") for e in reply_b["results"]] == ["tc-1", "tc-2", "tc-3"]
+            assert w.result(reply_b, "tc-1", "availability") == HOLDING_TEXT
+            assert w.result(reply_b, "tc-2", "book") == BUDGET_TEXT
+            assert w.result(reply_b, "tc-3", "availability") == BUDGET_TEXT
+            assert ledger(install, call, "tc-2") is None and ledger(install, call, "tc-3") is None
+            row = must_ledger(install, call, "tc-1")
+            assert (row["state"], row["claim_token"], row["reply_text"]) == (
+                "CLAIMED", token_a, None), row
+            assert wb.effects() == [] and sim.calls["search_open_slots"] == searches
+            assert n_ops(install) == 0 and options_state(install, call) == (1, 0)
+        finally:
+            pa.release_all()
+        a_out = (await v.settle(*tasks))[0]
+        assert isinstance(a_out, str), a_out
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert a_out == expected_options(rows)
+        assert must_ledger(install, call, "tc-1")["reply_text"] == a_out
+        # the re-ask: tc-1 replays, tc-2 and tc-3 execute once each
+        wc = worker(install, sim, clock, name="wc")
+        reply_c = await w.handle(wc.t, w.tool_calls(call, entries))
+        assert w.result(reply_c, "tc-1", "availability") == a_out
+        assert_booked_option(install, sim, call, sid, "tc-2", 1,
+                             w.result(reply_c, "tc-2", "book"), slots_a(sim))
+        rows_2 = assert_mapping(install, call, sid, generation=2, numbers=[4, 5],
+                                slots=LIST_A - {choice(install, call, 1)["fields"]["slot_ref"]})
+        assert w.result(reply_c, "tc-3", "availability") == expected_options(rows_2)
+        assert wc.effects() == [B1, MINT], wc.effects()
+        state, offers = options_state(install, call), minted(install, sid)
+        # a second re-ask is pure replay
+        wd = worker(install, sim, clock, name="wd")
+        reply_d = await w.handle(wd.t, w.tool_calls(call, entries))
+        assert reply_d == reply_c
+        assert wd.effects() == [] and n_ops(install) == 1 and sim.calls["book"] == 1
+        assert options_state(install, call) == state and minted(install, sid) == offers
+
+    asyncio.run(scenario())
+
+
+# --- T6 ------------------------------------------------------------------------------------------
+
+PROVIDER_ONLY: Final = {"providers": {"PR-1": v.PROVIDER_DISPLAY}, "locations": {}}
+EMPTY_MAP: Final = {"providers": {}, "locations": {}}
+
+
+@pytest.mark.parametrize("display", [w.DISPLAY_MAP, PROVIDER_ONLY, EMPTY_MAP],
+                         ids=["full", "provider_only", "empty"])
+def test_vbc_t6_option_text_uses_display_map_never_ids(install: Any, sim: Any,
+                                                       clock: v.FakeClock,
+                                                       display: dict[str, Any]) -> None:
+    """T6. SCAFFOLDING at red (Translator.handle raises NotImplementedError)."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock, display_map=display), new_call()
+        sid = await verified(wk, call)
+        text = await call_tool(wk, call, "tc-avail", "availability", VT1)
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert text == expected_options(rows, display), text
+        lines = text.split("Option ")[1:]
+        assert len(lines) == 3, text
+        for line in lines:
+            if display["providers"]:
+                assert f"with {v.PROVIDER_DISPLAY} " in line, line
+            else:
+                assert f" {GENERIC_WITH} " in line, line
+            if display["locations"]:
+                assert line.rstrip().endswith(f"at {v.LOCATION_DISPLAY}."), line
+            else:
+                assert line.rstrip().endswith(f"{GENERIC_AT}."), line
+        assert_not_exposed(install, call, text, sid)
+        assert must_ledger(install, call, "tc-avail")["reply_text"] == text
+
+    asyncio.run(scenario())
