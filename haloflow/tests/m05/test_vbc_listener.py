@@ -69,7 +69,8 @@ MINIMAL = b'{"message":{"type":"status-update","status":"ended","call":{"id":"ca
 # (/tmp/vbc_l3_vec/hm.py and /tmp/cf-tools/l3_check.py, both: hmac.new(key, msg, sha256)).
 # Independent openssl cross-check (2026-12-18, OpenSSL, same 91-byte file), identical hex:
 #   openssl dgst -sha256 -hmac 'vbc-l3-known-answer-key' /tmp/vbc_l3_vec/msg.bin
-#   HMAC-SHA2-256(/tmp/vbc_l3_vec/msg.bin)= 6b8c44c80c80834fca9df4ac19dedd16b424bcef5b45ee76ebf26095b43d06d4
+#   HMAC-SHA2-256(/tmp/vbc_l3_vec/msg.bin)=
+#   6b8c44c80c80834fca9df4ac19dedd16b424bcef5b45ee76ebf26095b43d06d4
 L3_KEY = b"vbc-l3-known-answer-key"
 L3_TS = "1766059200000"
 L3_BODY = b'{"message":{"type":"status-update","status":"ended","call":{"id":"call-l3"}}}'
