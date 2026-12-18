@@ -23,7 +23,11 @@ Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C
 - The PRIVATE provenance ledger (`ledger_path`) keeps raw ids: it is what reconciliation and
   cancel read back against, and it is never masked.
 - Write mode only with `writes=True` and `write_exception == WRITE_EXCEPTION_VALUE` (from the
-  `--writes` flag and `VBC_PREVIEW_WRITE_EXCEPTION`).
+  `--writes` flag and `VBC_PREVIEW_WRITE_EXCEPTION`). This write gate is the FIRST check of BOTH
+  write entry points, `book` and `cancel`: `writes` False is refused `ProbeRefused("READ_ONLY")`;
+  `writes` True with a missing, empty or different exception is refused
+  `ProbeRefused("WRITE_EXCEPTION")`; either refusal comes before ANY request (for cancel, not even
+  the read-back GET) and leaves the ledger byte-identical.
 - Write-ahead provenance: before each write a `ProvenanceRecord` is appended to the JSONL ledger
   and fsynced. If that fails, no request is sent. The ledger RESULT of a booking is the
   appointment id returned by the booking reply, never the slot id. A reply without exactly one
@@ -31,23 +35,58 @@ Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C
   `ProbeRefused("RESULT_UNKNOWN")` and the operation is held (it can never be cancelled).
   "RESULT_UNKNOWN" is raised ONLY for that original ambiguous reply.
 - Unresolved-write hold: an ambiguous reply is not proof that no appointment was created. While
-  the ledger holds ANY outstanding RESULT_UNKNOWN record or ANY open (unreconciled) record, every
-  new write (a `book` of any probe) is refused with `ProbeRefused("UNRECONCILED")` before any
-  request and before any new intent is appended; the held provenance stays in the ledger
-  unchanged. The hold is read from the ledger, so it survives restart, and it does not depend on
+  the ledger holds ANY outstanding RESULT_UNKNOWN record, ANY open (unreconciled) record, or ANY
+  uncertain cancellation (`cancel_state` "CANCEL_PENDING" or "CANCEL_UNKNOWN"), every new booking
+  (a `book` of any probe) is refused with `ProbeRefused("UNRECONCILED")` before any request and
+  before any new intent is appended; the held provenance stays in the ledger unchanged. The hold
+  is read from the ledger, so it survives restart, and it does not depend on
   `slot_ref_becomes_appointment_ref`: a RESULT_UNKNOWN record has a result, so it is never
   "open", `reconcile_open` never reads it back, and nothing in the runner converts it. There is
   no automatic resolution and no operator override; it is resolved by a human outside the
-  runner. Read-only calls stay available while held. A conclusive BOOKED result does not hold.
-- Restart: every record without a result is reconciled before any new write. Slot id and
+  runner. Read-only calls stay available while held. A conclusive BOOKED result does not hold,
+  and neither does a conclusive CANCELLED cancellation.
+- Cleanup exception (the ONLY write allowed while held): while the outstanding holds are
+  RESULT_UNKNOWN records only, a `cancel` of a DIFFERENT, conclusively BOOKED record (result
+  appointment id present, no cancel entry) is allowed, subject to the same write gate, the same
+  durable cancellation intent and the same complete independent read-back match as any cancel.
+  It never clears, converts or alters a held record (its ledger lines stay byte-identical, it
+  stays RESULT_UNKNOWN) and later new bookings stay refused "UNRECONCILED". Cancelling the
+  RESULT_UNKNOWN record itself is refused `ProbeRefused("NO_RESULT")` (it has no result
+  appointment id) with no request. While any open record or any uncertain cancellation is
+  outstanding, every cancel of a record that passes the record checks is refused
+  `ProbeRefused("UNRECONCILED")` before any request.
+- Restart: every record without a result is reconciled before any new booking. Slot id and
   appointment id are DISTINCT identifiers. Only when `slot_ref_becomes_appointment_ref` is True
   (a capability gated on P1b evidence, default False) may reconciliation read back
   `appointments/{slot_id}`; this is the ONLY place the runner assumes slot id == appointment id.
   With the capability False an open record cannot be linked to an appointment: no request is
-  sent, it stays open, and every new write is refused (`ProbeRefused("UNRECONCILED")`).
+  sent, it stays open, and every new booking is refused (`ProbeRefused("UNRECONCILED")`).
 - Cancel: only for a ledger record with a result appointment id whose independent read-back of
   `appointments/{result appointment id}` matches EVERY recorded attribute plus that appointment
   id; the cancel goes to the result appointment id only. Otherwise refused and held for review.
+- Cancellation durability transition (SYNTHETIC contract; a cancellation is recorded in its own
+  ledger entries and NEVER overwrites or reuses the booking intent/result: `find` and `outcome`
+  keep returning the original booking record, result appointment id and "BOOKED"). In order:
+  (1) write gate ("READ_ONLY" / "WRITE_EXCEPTION"), no request;
+  (2) record checks: unknown operation "NO_RECORD"; no result appointment id (open or
+      RESULT_UNKNOWN) "NO_RESULT"; then hold checks ("UNRECONCILED", see above); no request;
+  (3) the read-back GET `appointments/{result appointment id}` (it MAY and does precede the
+      intent; the ledger is unchanged at the time of the GET); any difference is refused
+      "MISMATCH" and an unreadable read-back "READBACK", both with no PUT and no cancel entry;
+  (4) append a durable CANCEL INTENT line `{"kind": CANCEL_INTENT_KIND, "operation_id",
+      "appointment_id"}` and fsync it; if the append or the fsync fails the cancel is refused
+      `ProbeRefused("LEDGER")` and NO cancel PUT is sent (never "CANCELLED");
+  (5) the cancel PUT, sent only after (4) has returned;
+  (6) append and fsync a CANCEL RESULT line `{"kind": CANCEL_RESULT_KIND, "operation_id",
+      "outcome"}`: "CANCELLED" only for HTTP 200 with a JSON object body whose "status" is
+      "cancelled"; any other reply (non-200, unparseable body, other shape) or a transport
+      error (lost response: connect error, timeout) records "CANCEL_UNKNOWN" and raises
+      `ProbeRefused("CANCEL_UNKNOWN")`.
+  `ProvenanceLedger.cancel_state(op)` is None (no cancel entry), "CANCEL_PENDING" (intent without
+  result, e.g. a crash between (4) and (6)), "CANCELLED" or "CANCEL_UNKNOWN". PENDING and UNKNOWN
+  are uncertain cancellations: unresolved writes that hold (above), are never treated as
+  confirmed, and are never resent: `reconcile_open` sends no request for them and changes
+  nothing, and a repeated cancel of that operation is refused "UNRECONCILED" with no request.
 
 SYNTHETIC transport/normalization contract. The HTTP shapes below are the P1a safety shell's
 synthetic contract, exercised only against `httpx.MockTransport` in the red tests. They are NOT
@@ -84,7 +123,9 @@ from typing import Final
 import httpx
 
 __all__ = [
-    "ID_PATTERN", "MASKED_ID_KEYS", "MASKED_ID_VALUE", "MAX_PAGES", "MAX_WINDOW_DAYS", "OUTCOMES",
+    "CANCEL_INTENT_KIND", "CANCEL_OUTCOMES", "CANCEL_RESULT_KIND", "CANCEL_STATES",
+    "UNCERTAIN_CANCEL_STATES", "ID_PATTERN", "MASKED_ID_KEYS", "MASKED_ID_VALUE", "MAX_PAGES",
+    "MAX_WINDOW_DAYS", "OUTCOMES",
     "PAGE_SIZE", "PREVIEW_HOST", "READBACK_KEYS", "REDACTED_KEYS", "REDACTED_VALUE",
     "REFUSAL_REASONS", "WRITE_EXCEPTION_ENV", "WRITE_EXCEPTION_VALUE", "BookProbe", "ProbeConfig",
     "ProbeRefused", "ProbeRunner", "ProvenanceLedger", "ProvenanceRecord", "main",
@@ -128,11 +169,21 @@ READBACK_KEYS: Final[Mapping[str, str]] = {
 REFUSAL_REASONS: Final = frozenset({
     "HOST", "PRACTICE", "PATIENT", "ID", "WINDOW", "PAGE_LIMIT", "PAGE_SIZE", "READ_ONLY",
     "WRITE_EXCEPTION", "UNRECONCILED", "RESULT_UNKNOWN", "NO_RECORD", "NO_RESULT", "READBACK",
-    "MISMATCH",
+    "MISMATCH", "LEDGER", "CANCEL_UNKNOWN",
 })
 
-#: Ledger result outcomes.
-OUTCOMES: Final = frozenset({"BOOKED", "RESULT_UNKNOWN", "RECONCILED", "CANCELLED"})
+#: Ledger result outcomes of a BOOKING (a cancellation never writes a booking result).
+OUTCOMES: Final = frozenset({"BOOKED", "RESULT_UNKNOWN", "RECONCILED"})
+
+#: Ledger entry kinds of the cancellation transition (separate from the booking entries).
+CANCEL_INTENT_KIND: Final = "cancel_intent"
+CANCEL_RESULT_KIND: Final = "cancel_result"
+#: Outcomes a cancel RESULT line may carry.
+CANCEL_OUTCOMES: Final = frozenset({"CANCELLED", "CANCEL_UNKNOWN"})
+#: `ProvenanceLedger.cancel_state` values (None when the operation has no cancel entry).
+CANCEL_STATES: Final = frozenset({"CANCEL_PENDING", "CANCELLED", "CANCEL_UNKNOWN"})
+#: Cancel states that are unresolved writes (they hold new bookings and every cancel).
+UNCERTAIN_CANCEL_STATES: Final = frozenset({"CANCEL_PENDING", "CANCEL_UNKNOWN"})
 
 
 class ProbeRefused(Exception):
@@ -203,7 +254,19 @@ class ProvenanceLedger:
         raise NotImplementedError("VBC skeleton")
 
     def open_records(self) -> list[ProvenanceRecord]:
-        """Intents without a result."""
+        """Booking intents without a result (cancel entries are never open records)."""
+        raise NotImplementedError("VBC skeleton")
+
+    def append_cancel_intent(self, operation_id: str, appointment_id: str) -> None:
+        """Append and fsync a `CANCEL_INTENT_KIND` line; raises (OSError) on failure."""
+        raise NotImplementedError("VBC skeleton")
+
+    def append_cancel_result(self, operation_id: str, outcome: str) -> None:
+        """Append and fsync a `CANCEL_RESULT_KIND` line (outcome in `CANCEL_OUTCOMES`)."""
+        raise NotImplementedError("VBC skeleton")
+
+    def cancel_state(self, operation_id: str) -> str | None:
+        """None, or one of `CANCEL_STATES`; never alters the booking `find` / `outcome`."""
         raise NotImplementedError("VBC skeleton")
 
 
@@ -234,12 +297,14 @@ class ProbeRunner:
     def book(self, probe: BookProbe) -> str:
         """Write-ahead record, then the booking PUT; returns the reply's appointment id.
 
-        Refused ("UNRECONCILED") with no request and no intent while any RESULT_UNKNOWN or open
-        record is held in the ledger."""
+        Refused ("UNRECONCILED") with no request and no intent while any RESULT_UNKNOWN record,
+        open record or uncertain cancellation (CANCEL_PENDING / CANCEL_UNKNOWN) is held."""
         raise NotImplementedError("VBC skeleton")
 
     def cancel(self, operation_id: str) -> None:
-        """Cancel only on a full read-back match; else ProbeRefused (held for review)."""
+        """Gate, record and hold checks, read-back GET, full match, durable cancel intent
+        (append + fsync), cancel PUT, cancel result. See the module docstring's cancellation
+        durability transition; an uncertain result raises ProbeRefused("CANCEL_UNKNOWN")."""
         raise NotImplementedError("VBC skeleton")
 
 
