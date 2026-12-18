@@ -531,7 +531,15 @@ def test_b4_concurrent_conflicting_first_events_one_binding(install: Any, sim: A
             tasks = [asyncio.create_task(ra.t.handle(w.tool_calls(c, [("tc-a", "lookup", {})]))),
                      asyncio.create_task(rb.t.handle(w.tool_calls(c, [("tc-b", "lookup", {})],
                                                               ASSIST_B1, phone=PHONE_B1)))]
-            await barrier.wait_for(2, timeout=10.0)
+            try:
+                await barrier.wait_for(2, timeout=10.0)
+            except AssertionError:
+                # a bind that already ended never blocked: surface its own error as the cause
+                for t in tasks:
+                    exc = t.exception() if t.done() and not t.cancelled() else None
+                    if exc is not None:
+                        raise exc from None
+                raise
         finally:
             barrier.release()
         outs = await v.settle(*tasks)

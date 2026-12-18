@@ -321,9 +321,11 @@ def _l4b_cases() -> list[tuple[str, list[tuple[bytes, bytes]]]]:
         ("empty-signature", [ct, (b"x-timestamp", ts.encode()), (b"x-signature", b""), cl]),
         ("empty-timestamp", [ct, (b"x-timestamp", b""), (b"x-signature", good), cl]),
         ("duplicate-signature-bad-first", [ct, (b"x-timestamp", ts.encode()),
-                                           (b"x-signature", b"0" * 64), (b"x-signature", good), cl]),
+                                           (b"x-signature", b"0" * 64), (b"x-signature", good),
+                                           cl]),
         ("duplicate-signature-bad-last", [ct, (b"x-timestamp", ts.encode()),
-                                          (b"x-signature", good), (b"x-signature", b"0" * 64), cl]),
+                                          (b"x-signature", good), (b"x-signature", b"0" * 64),
+                                          cl]),
         ("duplicate-timestamp", [ct, (b"x-timestamp", ts.encode()), (b"x-timestamp", ts.encode()),
                                  (b"x-signature", good), cl]),
     ]
