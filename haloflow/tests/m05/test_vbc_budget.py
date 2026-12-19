@@ -91,16 +91,24 @@ C6g Rule G (lead 2026-12-18, review F1 on e4bf2cf): completion authority is the 
     refuses "not_owner" without writing, without touching the new lock, without creating one.
     Control: B exists but does nothing, A finishes durably, B then reserves.
     Red: SCAFFOLDING.
-C1h Rule H (lead 2026-12-19, review F1 on 087ffdd): reserve() with "", None, 0, True, b"r1",
-    ["r1"] or {"r1": 1} raises ValueError with no write / fsync, no lock open or removal, ledger
-    bytes, lock identity, bound and reservations unchanged, not poisoned - both when the lock
-    is free (a valid reserve then succeeds and reloads intact) and while another reservation
-    holds it (ValueError, not "lock"; the holder then completes). Order: ValueError before
-    ledger_torn (torn ledger), undurable (poisoned instance) and max_calls (ten recorded), each
-    followed by the valid-id refusal it pins. Round trip: ids " ", "  r 1 ", non-ASCII, emoji,
-    quote and backslash, newline, tab, NUL, U+2028 and a lone surrogate reserve, complete and
-    reload with torn_tail None, the identical id, one physical line per record, and the id is
-    then a duplicate.
+C1h Rule H (lead 2026-12-19, review F1 on 087ffdd and F1 on b500fd4): reserve() with "", None, 0,
+    True, b"r1", ["r1"], {"r1": 1}, or a str containing a surrogate code point (lone high
+    "a\\ud800b", lone low "a\\udc00b", reversed pair "\\ude00\\ud83d", adjacent pair
+    "\\ud83d\\ude00", that pair inside text) raises ValueError with no write / fsync, no lock open
+    or removal, ledger bytes, lock identity, bound and reservations unchanged, not poisoned - both
+    when the lock is free (a valid reserve then succeeds and reloads intact) and while another
+    reservation holds it (ValueError, not "lock"; the holder then completes). Order: ValueError
+    before ledger_torn (torn ledger), undurable (poisoned instance) and max_calls (ten recorded),
+    each followed by the valid-id refusal it pins. Round trip: ids " ", " r 1 ", non-ASCII, the
+    scalar emoji U+1F600 alone and inside text, U+D7FF / U+E000 (the scalars next to the surrogate
+    block), quote and backslash, newline, tab, NUL and U+2028 reserve, complete and reload with
+    torn_tail None, the identical id (equal str and length), one physical line per record, and the
+    id is then a duplicate. Adjacent pair vs scalar: with U+1F600 recorded,
+    reserve("\\ud83d\\ude00") is ValueError (not duplicate_id), before and after a restart, with no
+    I/O; on an empty ledger the refused pair records nothing and the scalar then reserves, completes
+    and reloads as the one-code-point id. Record schema: a ledger line whose id decodes to a lone /
+    reversed surrogate, or holds raw surrogate bytes (invalid UTF-8), is malformed (rule B, with and
+    without the lock); a line with the escaped pair is intact and is the scalar id.
     Red: SCAFFOLDING.
 """
 
@@ -2066,10 +2074,19 @@ def test_c6g_owner_finishes_while_another_instance_exists(
 
 # ---------------------------------------------------------------- C1h rule H (lead 2026-12-19)
 
+SCALAR = chr(0x1F600)  # one code point
+PAIR = chr(0xD83D) + chr(0xDE00)  # two code points, the UTF-16 spelling of SCALAR
+_HI, _LO = chr(0xD800), chr(0xDC00)
+
 BAD_IDS: list[tuple[str, object]] = [
     ("empty", ""), ("none", None), ("int-0", 0), ("bool-true", True), ("bytes", b"r1"),
     ("list", ["r1"]), ("dict", {"r1": 1}),
+    # F1 on b500fd4: a str containing a surrogate code point is outside the id domain.
+    ("lone-high-surrogate", "a" + _HI + "b"), ("lone-low-surrogate", "a" + _LO + "b"),
+    ("reversed-pair", PAIR[1] + PAIR[0]), ("adjacent-pair", PAIR),
+    ("adjacent-pair-in-text", "r-" + PAIR + "-1"),
 ]
+assert [len(v) for _, v in BAD_IDS[7:] if isinstance(v, str)] == [3, 3, 2, 2, 6]
 
 
 def _assert_bad_id_unchanged(
@@ -2217,39 +2234,164 @@ def test_c1h_invalid_id_at_the_call_limit_is_value_error(
 
 ODD_IDS: list[tuple[str, str]] = [
     ("space", " "), ("padded", "  r 1 "), ("non-ascii", "caf\u00e9-r\u00f6"),
-    ("emoji", "\U0001f600"), ("quote-backslash", 'q"b\\s'), ("newline", "line\nbreak"),
-    ("tab", "a\tb"), ("nul", "a\x00b"), ("u2028", "a\u2028b"), ("lone-surrogate", "a\ud800b"),
+    ("emoji", SCALAR), ("emoji-in-text", "r-" + SCALAR + "-1"),
+    ("bmp-edges", chr(0xD7FF) + chr(0xE000)), ("quote-backslash", 'q"b\\s'),
+    ("newline", "line\nbreak"), ("tab", "a\tb"), ("nul", "a\x00b"), ("u2028", "a\u2028b"),
 ]
 
 
+def _ids(b: Budget) -> list[str]:
+    return [r.reservation_id for r in b.reservations()]
+
+
 @pytest.mark.parametrize("case", ODD_IDS, ids=lambda c: c[0])
-def test_c1h_every_non_empty_str_id_round_trips(
+def test_c1h_every_valid_id_round_trips(
     tmp_path: Path, case: tuple[str, str]
 ) -> None:
     """Rule H round trip (writer and schema agree): reserve(odd) succeeds and is not trimmed
     or normalised; the RESERVED line is one physical line; complete(odd, 0.20) succeeds; a
-    fresh instance reloads with torn_tail None, the identical id and exact bound 1.50, refuses
-    reserve(odd) as "duplicate_id" and reserves a fresh id."""
+    fresh instance reloads with torn_tail None, the identical id (equal str and equal length,
+    checked after each step) and exact bound 1.50, refuses reserve(odd) as "duplicate_id" and
+    reserves a fresh id."""
     _, rid = case
     rates = _rates({"platform": Decimal("0.10")}, "1.00")
     b, io = _io_budget(tmp_path, rates)
     ledger, _ = _paths(tmp_path)
     r = b.reserve(rid)
-    assert r.reservation_id == rid
+    assert r.reservation_id == rid and len(r.reservation_id) == len(rid)
     data = ledger.read_bytes()
     assert data.endswith(b"\n") and data.count(b"\n") == 1, data
     assert _line(data)["reservation_id"] == rid
     reloaded = _budget(tmp_path, rates)
     assert reloaded.torn_tail is None
     assert _rows(reloaded) == [(rid, ReservationState.RESERVED, None)]
+    assert [len(i) for i in _ids(reloaded)] == [len(rid)]
     b.complete(rid, Decimal("0.20"))
     data = ledger.read_bytes()
     assert data.count(b"\n") == 2, data
     reloaded = _budget(tmp_path, rates)
     assert reloaded.torn_tail is None
     assert _rows(reloaded) == [(rid, ReservationState.COMPLETED, Decimal("0.20"))]
+    assert [len(i) for i in _ids(reloaded)] == [len(rid)]
     assert reloaded.bound() == Decimal("1.50")  # 1.00 + max(0.20, worst 0.50)
     with pytest.raises(BudgetRefused) as exc:
         reloaded.reserve(rid)
     assert exc.value.reason == DUP
     assert reloaded.reserve("fresh").state == ReservationState.RESERVED
+
+
+def test_c1h_adjacent_surrogate_pair_is_refused_not_the_scalar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 on b500fd4 (Codex's counterexample). SCALAR reserved and completed at 0.20. Each step
+    asserted where it happens: reserve(PAIR) -> ValueError (not "duplicate_id": the pair is not
+    combined into SCALAR) with no write / fsync, no lock event, ledger bytes, bound and
+    reservations unchanged; reserve(SCALAR) -> "duplicate_id". After a restart the reload is
+    intact with the one-code-point id SCALAR, reserve(PAIR) is still ValueError with no I/O,
+    reserve(SCALAR) "duplicate_id", and a fresh id reserves."""
+    assert len(SCALAR) == 1 and len(PAIR) == 2 and SCALAR != PAIR
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    assert b.reserve(SCALAR).reservation_id == SCALAR
+    b.complete(SCALAR, Decimal("0.20"))
+    expected: list[Row] = [(SCALAR, ReservationState.COMPLETED, Decimal("0.20"))]
+    assert b.bound() == Decimal("1.50")
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_bad_id_unchanged(b, PAIR, io, spy, tmp_path)
+    assert _rows(b) == expected
+    assert b.bound() == Decimal("1.50")
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve(SCALAR)
+    assert exc.value.reason == DUP
+    reloaded, io2 = _io_budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _rows(reloaded) == expected
+    assert _ids(reloaded) == [SCALAR] and len(_ids(reloaded)[0]) == 1
+    _assert_bad_id_unchanged(reloaded, PAIR, io2, spy, tmp_path)
+    with pytest.raises(BudgetRefused) as exc2:
+        reloaded.reserve(SCALAR)
+    assert exc2.value.reason == DUP
+    assert reloaded.reserve("fresh").state == ReservationState.RESERVED
+
+
+def test_c1h_refused_pair_records_nothing_then_the_scalar_reserves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty ledger: reserve(PAIR) -> ValueError with no ledger file, no lock and no I/O; then
+    reserve(SCALAR) succeeds (not "duplicate_id"), the line carries SCALAR, complete(SCALAR)
+    succeeds, and a fresh instance reloads the one-code-point id SCALAR, not PAIR."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_bad_id_unchanged(b, PAIR, io, spy, tmp_path)
+    assert not ledger.exists() and not lock.exists()
+    assert _rows(b) == []
+    r = b.reserve(SCALAR)
+    assert r.reservation_id == SCALAR and len(r.reservation_id) == 1
+    assert _line(ledger.read_bytes())["reservation_id"] == SCALAR
+    b.complete(SCALAR, Decimal("0.20"))
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _ids(reloaded) == [SCALAR]
+    assert _ids(reloaded) != [PAIR]
+
+
+# (case id, the bad RESERVED line's bytes for id "r1") - F1 on b500fd4, the schema side of the
+# id domain. json.dumps escapes a lone surrogate as \\udXXX; the raw bytes are invalid UTF-8.
+_SURR_LINE_RAW = (
+    b'{"reservation_id": "r1-\xed\xa0\x80", "state": "RESERVED", "worst_case": "0.50", '
+    b'"final_cost": null}\n'
+)
+SURROGATE_ID_LINES: list[tuple[str, bytes]] = [
+    ("escaped-lone-high", _rec("r1-" + _HI, "RESERVED", "0.50", None)),
+    ("escaped-lone-low", _rec("r1-" + _LO, "RESERVED", "0.50", None)),
+    ("escaped-reversed-pair", _rec(PAIR[1] + PAIR[0], "RESERVED", "0.50", None)),
+    ("raw-surrogate-bytes", _SURR_LINE_RAW),
+]
+
+
+@pytest.mark.parametrize("lock_present", [False, True], ids=["no-lock", "lock"])
+@pytest.mark.parametrize("case", SURROGATE_ID_LINES, ids=lambda c: c[0])
+def test_c1h_surrogate_id_record_is_a_malformed_ledger(
+    tmp_path: Path, case: tuple[str, bytes], lock_present: bool
+) -> None:
+    """Record schema = rule H's id domain: after a valid prefix (r0 RESERVED + COMPLETED at
+    0.20), a RESERVED line whose id decodes to an unpaired or reversed surrogate, or carries
+    raw surrogate bytes, is malformed (rule B): constructor ok, torn_tail = that line,
+    reservations() = the prefix, reserve / complete / mark / bound -> "ledger_torn" with no
+    write, fsync or lock change, the file unchanged."""
+    _, bad = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    ledger, lock = _paths(tmp_path)
+    ledger.write_bytes(
+        _rec("r0", "RESERVED", "0.50", None) + _rec("r0", "COMPLETED", "0.50", "0.20") + bad
+    )
+    if lock_present:
+        lock.write_bytes(b"")
+    rows: list[Row] = [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    _assert_torn(tmp_path, rates, rows, bad, lock_present=lock_present)
+
+
+def test_c1h_escaped_pair_record_is_the_scalar_id(tmp_path: Path) -> None:
+    """Control for the schema rows: a line whose id is the escaped pair "\\ud83d\\ude00" (as
+    json.dumps writes SCALAR) is intact and loads as the one-code-point SCALAR; reserve(SCALAR)
+    is "duplicate_id", reserve(PAIR) ValueError, and a fresh id reserves."""
+    line = _rec(SCALAR, "RESERVED", "0.50", None) + _rec(SCALAR, "COMPLETED", "0.50", "0.20")
+    assert b"\\ud83d\\ude00" in line
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    ledger, _ = _paths(tmp_path)
+    ledger.write_bytes(line)
+    b = _budget(tmp_path, rates)
+    assert b.torn_tail is None
+    assert _rows(b) == [(SCALAR, ReservationState.COMPLETED, Decimal("0.20"))]
+    assert len(_ids(b)[0]) == 1
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve(SCALAR)
+    assert exc.value.reason == DUP
+    with pytest.raises(ValueError):
+        b.reserve(PAIR)
+    assert ledger.read_bytes() == line
+    assert b.reserve("fresh").state == ReservationState.RESERVED

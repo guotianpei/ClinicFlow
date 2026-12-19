@@ -102,7 +102,12 @@ syscall ordering only.
 Record schema (lead decision answering review F1 on ee0aab8; part of rule B "valid record").
 Every ledger line - the RESERVED line written by reserve and the transition line written by
 complete / mark alike - is ONE JSON object carrying all four keys:
-- "reservation_id": a non-empty JSON string;
+- "reservation_id": a non-empty JSON string whose decoded value contains no surrogate code
+  point U+D800..U+DFFF (rule H's id domain, lead decision 2026-12-19 answering review F1 on
+  b500fd4): an escape that decodes to an unpaired surrogate ("\\ud800", "\\udc00", the
+  reversed "\\ude00\\ud83d") makes the line not a valid record, and so does a line that is not
+  valid UTF-8 (raw surrogate bytes ED A0 80 included); an escaped PAIR "\\ud83d\\ude00" is
+  JSON's spelling of the one scalar U+1F600 and is valid, decoding to that scalar;
 - "state": a JSON string, one of the ReservationState values;
 - "worst_case": a JSON STRING holding an amount;
 - "final_cost": when "state" is "COMPLETED", a JSON STRING holding an amount; for "RESERVED",
@@ -229,14 +234,27 @@ Rule H - the reservation id argument (lead decision 2026-12-19, answering review
 id, lock, count, cap) and before any I/O: no write, no fsync, no lock open, creation or unlink
 (another reservation's held lock stays exactly as it is), the ledger bytes unchanged, the
 instance NOT poisoned, accounting unchanged (bound() and reservations() unchanged); a later
-reserve with a valid id proceeds normally. The id grammar is otherwise the record schema's
-"non-empty JSON string": every non-empty `str` is valid and is NOT trimmed, normalised or
-restricted (whitespace-only, non-ASCII, quotes, backslashes, control characters including
-newline and NUL, U+2028 and a lone surrogate are all valid ids). The writer renders the id so
-that the reader recovers the identical `str` and the record stays one line (JSON escaping with
-ASCII output, e.g. `json.dumps` with its default `ensure_ascii=True`, does both for every
-`str`): a reservation that reserve() returned always reloads as an intact record with
-`torn_tail` None and the same id, and that id is then a duplicate (rule D). Check order in
+reserve with a valid id proceeds normally.
+Id domain (lead decision 2026-12-19, answering review F1 on b500fd4). A valid id is a non-empty
+`str` of Unicode scalar values: it contains NO surrogate code point U+D800..U+DFFF. A `str`
+containing one - unpaired (high "a\\ud800b", low "a\\udc00b"), a reversed pair
+("\\ude00\\ud83d"), or an ADJACENT high/low pair ("\\ud83d\\ude00", two code points) - is
+refused with the same `ValueError` and the same no-change guarantees and check order as an
+empty or non-str id. The adjacent pair is refused, never combined into the scalar it would
+spell: JSON (RFC 8259) has no representation that keeps two surrogate code points apart from
+that scalar, so accepting it would change the id on reload, and reserve("\\ud83d\\ude00")
+with "\\U0001f600" already recorded is ValueError, not REFUSE_DUPLICATE_ID. Every valid id is
+otherwise accepted exactly and NOT trimmed, normalised or restricted (whitespace-only,
+non-ASCII, astral characters such as "\\U0001f600", the scalars U+D7FF and U+E000 next to the
+surrogate block, quotes, backslashes, control characters including newline and NUL, U+2028
+are all valid ids). The writer renders the id so that the reader recovers the identical `str`
+and the record stays one line (JSON escaping with ASCII output, `json.dumps` with its default
+`ensure_ascii=True`, does both for every valid id: a BMP scalar is one escape or character, an
+astral scalar is one escaped pair that JSON decodes back to that scalar): a reservation that
+reserve() returned always reloads as an intact record with `torn_tail` None and the same id
+(equal `str`, equal length), and that id is then a duplicate (rule D). The record schema's
+"reservation_id" has the same domain, so a ledger line can only carry an id reserve() could
+have accepted. Check order in
 reserve: argument validation (rule H) -> torn (rule B) -> poison -> duplicate id (rule D) ->
 lock -> under-lock re-read -> count -> cap -> write -> fsync. complete() / mark() are
 unchanged: an id that is not RESERVED in the view (whatever its value) is rule F's
@@ -352,7 +370,8 @@ class Budget:
 
     def reserve(self, reservation_id: str) -> Reservation:
         """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
-        return; raises ValueError for an empty or non-str id before anything else (rule H);
+        return; raises ValueError for an empty or non-str id, or one containing a surrogate
+        code point, before anything else (rule H);
         then BudgetRefused (REFUSE_LEDGER_TORN, rule B; then a poisoned
         instance's REFUSE_UNDURABLE; then REFUSE_DUPLICATE_ID for an already recorded id,
         rule D, before the lock; under the lock, on a re-read of the ledger file,
