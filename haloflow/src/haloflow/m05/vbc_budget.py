@@ -20,8 +20,8 @@ Durability rule (lead decision answering review F1 on d9d47dc; C6 "written with 
 - Persistence port. `Budget` takes two keyword-only seams, defaulting to the real os functions:
   `write: Callable[[int, bytes], int] = os.write` and `fsync: Callable[[int], None] = os.fsync`.
   Every ledger line goes through `write(ledger_fd, line)` as ONE call carrying the full line
-  (one JSON object with at least "reservation_id" and "state", UTF-8, terminated by exactly one
-  "\\n"); the ledger fd is opened with O_APPEND. Every ledger fsync goes through
+  (one JSON object of the record schema below, UTF-8, terminated by exactly one "\\n"); the
+  ledger fd is opened with O_APPEND. Every ledger fsync goes through
   `fsync(ledger_fd)` on that same fd. Every directory fsync (rule C) goes through the same
   `fsync` seam, on a directory fd opened with `os.open(directory, os.O_RDONLY)`. The lock file is
   created with `os.open(lock_path, O_CREAT|O_EXCL|...)` and released with `os.unlink` (not
@@ -30,7 +30,10 @@ Durability rule (lead decision answering review F1 on d9d47dc; C6 "written with 
   file is created now: fsync its parent directory] -> write the full RESERVED line -> fsync the
   ledger fd -> only then return the Reservation. A Reservation is usable (the operator may dial)
   only after that ledger fsync completed. Count / cap refusals happen before any write and
-  release the lock (C1, C4).
+  release the lock (C1, C4). Refusal check order in reserve: torn (rule B) -> poison ->
+  duplicate id in the instance's view (rule D) -> lock -> under the lock, on a re-read of the
+  ledger file: torn, then duplicate id (rule D, stale views) -> count -> cap; the first that
+  applies is the reason.
 - complete(id, final_cost) and mark(id, state): write the transition line -> fsync -> only then
   release (unlink) the lock.
 - Persistence failure. If the write, the ledger fsync or a directory fsync raises, or the write
@@ -60,12 +63,15 @@ ledger content is a prefix of the file); a positive partial write leaves a torn 
 
 Rule B - torn or malformed ledger (fail closed, non-destructive; F1 on fbf41a4). The ledger is
 TORN when its content does not end with "\\n" (an incomplete final record) or when any line is
-not a valid record (not a JSON object, or missing / invalid "reservation_id", "state" or the
-amounts). An empty or absent ledger is intact. On a torn ledger:
+not a valid record (the record schema below, F1 on ee0aab8: not a JSON object, a missing /
+invalid "reservation_id" or "state", a missing / invalid amount, or a RESERVED record repeating
+an id). An empty or absent ledger is intact. On a torn ledger:
 - the constructor does NOT raise (RatesError stays its only raise) and does NOT modify,
   truncate, rename or otherwise repair the ledger, and creates no lock;
 - `reserve`, `complete` and `mark` raise `BudgetRefused(REFUSE_LEDGER_TORN)` with no write, no
-  fsync and no lock change (no lock taken, none released). This check comes before the poison
+  fsync and no lock change (no lock taken, none released; the one exception is rule D's
+  under-lock re-read, where reserve removes the lock it created itself). This check comes
+  before the poison
   check and before the lock check, so a torn ledger with a retained lock refuses
   REFUSE_LEDGER_TORN, not REFUSE_LOCK;
 - `bound()` raises `BudgetRefused(REFUSE_LEDGER_TORN)`: an incomplete bound is never presented as
@@ -92,6 +98,99 @@ the lock after a host crash, which is fail-closed (a restarted process refuses R
 an operator resolves it). No host-crash experiment is part of P1a: host-crash readiness of the
 deployed filesystem and storage is a separate gate (connected readiness); the P1a tests pin the
 syscall ordering only.
+
+Record schema (lead decision answering review F1 on ee0aab8; part of rule B "valid record").
+Every ledger line - the RESERVED line written by reserve and the transition line written by
+complete / mark alike - is ONE JSON object carrying all four keys:
+- "reservation_id": a non-empty JSON string;
+- "state": a JSON string, one of the ReservationState values;
+- "worst_case": a JSON STRING holding an amount;
+- "final_cost": when "state" is "COMPLETED", a JSON STRING holding an amount; for "RESERVED",
+  "INCONCLUSIVE" and "UNRESOLVED" the key is PRESENT with the value JSON null.
+Amount grammar (lead decision 2026-12-18, closing the lenient-Decimal gap). An amount is a JSON
+string matching `^(0|[1-9][0-9]*)(\\.[0-9]+)?$` in full: no sign, no exponent, no whitespace,
+no underscores, no leading zeros except a single "0" before the point, and at least one digit
+on each side of a point ("0", "0.00", "0.50", "12.345" are valid). Such a string always parses
+with `Decimal` to a finite, non-negative value. Writers render an amount `d` as
+`format(d, "f")`, which for a finite, not-signed Decimal always yields this form
+(Decimal("5E+1") -> "50", Decimal("7.3E-1") -> "0.73"); `str(d)` is NOT a valid rendering
+("5E+1"). Invalid, each making the line not a valid record: a missing "worst_case"; a missing
+or null "final_cost" on COMPLETED; a missing "final_cost" key or a non-null "final_cost" on
+RESERVED / INCONCLUSIVE / UNRESOLVED; an amount that is a JSON number (integer or float), bool,
+null (for "worst_case"), array or object; a string Decimal cannot parse ("abc"); "NaN", "sNaN",
+"Infinity", "-Infinity"; any negative value ("-100", "-0.01") and negative zero ("-0"); and
+strings Decimal WOULD parse but the grammar refuses: " 1", "1_000", "1E+2", "+0.5", "01.5",
+"1.", ".5". A RESERVED record whose "reservation_id" already appears in an EARLIER record of
+the ledger is also invalid (rule D), so a history in which one id was reserved twice can never
+be loaded as one reservation.
+
+Transition records (lead decision 2026-12-18). A COMPLETED, INCONCLUSIVE or UNRESOLVED record
+is valid only if (a) an EARLIER record of the ledger is the RESERVED record of the same
+"reservation_id" (a transition for an unknown id, or one placed before its RESERVED record, is
+invalid); (b) that reservation's latest state before this record is RESERVED: one transition
+per reservation, never a transition out of COMPLETED / INCONCLUSIVE / UNRESOLVED (COMPLETED
+then COMPLETED and COMPLETED then UNRESOLVED are both invalid); and (c) its "worst_case" string
+equals the RESERVED record's "worst_case" string exactly (string equality, not numeric: "0.5"
+does not match "0.50"). Otherwise the record is invalid. Extra keys are not pinned by P1a. Any
+invalid record makes the ledger malformed with the full rule B behaviour (constructor succeeds;
+reserve / complete / mark / bound refuse REFUSE_LEDGER_TORN; reservations() is the valid
+prefix; torn_tail is the raw bytes from the first invalid record to end of file; no write, no
+fsync, no lock change; the file is not modified).
+
+Rule D - reservation identity (lead decision answering review F2 on ee0aab8; enforces C1's
+count). A reservation id is used once. `reserve(reservation_id)` with an id that already
+appears in the ledger in ANY state (RESERVED and still active, COMPLETED, INCONCLUSIVE,
+UNRESOLVED), whether recorded by this instance or before a restart (the check reads the ledger
+records, not only this instance's memory), raises `BudgetRefused(REFUSE_DUPLICATE_ID)` with no
+write, no fsync, no lock creation or removal (an active reservation's lock stays exactly as
+it is) and no change to accounting (bound() and reservations() unchanged). The check comes
+after the torn and poison checks and BEFORE the lock is taken, so a duplicate of the active
+reservation refuses REFUSE_DUPLICATE_ID, not REFUSE_LOCK, and when both a duplicate id and the
+count limit apply (an 11th attempt reusing an old id) the reason is REFUSE_DUPLICATE_ID. A
+refused duplicate does not affect later reservations with fresh ids.
+
+Stale views (lead decision 2026-12-18). The duplicate check above runs on the instance's view
+of the ledger records (loaded by the constructor and kept current by its own writes; an
+implementation may also re-read the file there) and comes BEFORE the lock, so a duplicate that
+is already in the view never touches the lock (the single-instance rows that assert no lock
+creation). Another instance may have appended records since the view was taken. The lock
+serialises writers across instances, so after creating the lock reserve RE-READS the ledger
+file and decides on that re-read:
+- the ledger is now torn (rule B): reserve removes (unlinks) the lock it just created and
+  raises REFUSE_LEDGER_TORN; the instance adopts the re-read, so rule B applies to its later
+  calls (bound() refuses, torn_tail is the bad bytes);
+- the id is now recorded, in any state: reserve removes the lock it just created and raises
+  REFUSE_DUPLICATE_ID;
+- in both cases no write and no fsync; the lock file ends as it was (absent);
+- otherwise count and cap are evaluated on the re-read records.
+
+Rule E - the final cost argument (lead decision 2026-12-18). `complete(reservation_id,
+final_cost)` first checks its argument: `final_cost` must be a `Decimal` (bool, int, float and
+str are refused) that is finite and not signed (Decimal("-0.01"), Decimal("-0"),
+Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity") are refused); its rendering
+`format(final_cost, "f")` then matches the amount grammar. Anything else raises `ValueError` -
+for every case, a non-Decimal type included (not TypeError, not BudgetRefused) - BEFORE any
+other check (torn, poison) and before any write or fsync: the lock file, the ledger and the
+instance are unchanged (not poisoned; the reservation stays RESERVED; bound() and
+reservations() unchanged), and a later complete with a valid final cost succeeds.
+
+Rule F - only a RESERVED reservation transitions (lead decision 2026-12-18). `complete(id,
+final_cost)` and `mark(id, state)` require that `id` is in the instance's view of the ledger
+records with latest state RESERVED. Otherwise - an unknown id, or an id whose latest state is
+already COMPLETED, INCONCLUSIVE or UNRESOLVED (recorded by this instance or before a restart) -
+they raise `BudgetRefused(REFUSE_NOT_RESERVED)` with no write, no fsync and no lock change (no
+lock opened, created or removed: another reservation's held lock stays exactly as it is); the
+instance is NOT poisoned and accounting is unchanged (bound() and reservations() unchanged), so a
+later complete / mark of a RESERVED id and a later reserve of a fresh id proceed normally.
+`mark(id, state)` with a `state` other than INCONCLUSIVE or UNRESOLVED (RESERVED, COMPLETED)
+raises `ValueError` first, before any other check and before any I/O, with the same no-change
+guarantees as rule E.
+Check order in complete / mark: argument validation (rule E for complete; the state check for
+mark) -> torn (rule B, REFUSE_LEDGER_TORN) -> poison (REFUSE_UNDURABLE) -> not reserved (rule F,
+REFUSE_NOT_RESERVED) -> write the transition line; the first that applies is the reason. So an
+invalid final cost on a torn ledger or a poisoned instance raises ValueError (not
+REFUSE_LEDGER_TORN / REFUSE_UNDURABLE), and a terminal id on a torn ledger or a poisoned instance
+refuses REFUSE_LEDGER_TORN / REFUSE_UNDURABLE (not REFUSE_NOT_RESERVED).
 """
 
 from __future__ import annotations
@@ -106,9 +205,10 @@ from typing import Final
 
 __all__ = [
     "CAP", "MAX_CALLS", "RATE_CEILING_PER_MINUTE", "REFUSE_CAP", "REFUSE_COUNT",
-    "REFUSE_LEDGER_TORN", "REFUSE_LOCK", "REFUSE_UNDURABLE", "WORST_CASE_MINUTES",
-    "WORST_CASE_SECONDS", "Budget", "BudgetRefused", "Rates", "RatesError", "Reservation",
-    "ReservationState",
+    "REFUSE_DUPLICATE_ID", "REFUSE_LEDGER_TORN", "REFUSE_LOCK", "REFUSE_NOT_RESERVED",
+    "REFUSE_UNDURABLE",
+    "WORST_CASE_MINUTES", "WORST_CASE_SECONDS", "Budget", "BudgetRefused", "Rates", "RatesError",
+    "Reservation", "ReservationState",
 ]
 
 CAP: Final = Decimal("50.00")
@@ -125,6 +225,10 @@ REFUSE_LOCK: Final = "lock"
 REFUSE_UNDURABLE: Final = "undurable"
 #: The ledger has an incomplete final record or a malformed line (rule B); operator recovery.
 REFUSE_LEDGER_TORN: Final = "ledger_torn"
+#: reserve() with an id already recorded in the ledger, in any state (rule D).
+REFUSE_DUPLICATE_ID: Final = "duplicate_id"
+#: complete() / mark() on an id that is not RESERVED in the instance's view (rule F).
+REFUSE_NOT_RESERVED: Final = "not_reserved"
 
 
 class ReservationState(StrEnum):
@@ -195,20 +299,28 @@ class Budget:
 
     def reserve(self, reservation_id: str) -> Reservation:
         """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
-        return; raises BudgetRefused (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a
-        persistence failure or short write: lock retained, instance poisoned)."""
+        return; raises BudgetRefused (REFUSE_LEDGER_TORN first, rule B; then a poisoned
+        instance's REFUSE_UNDURABLE; then REFUSE_DUPLICATE_ID for an already recorded id,
+        rule D, before the lock; under the lock, on a re-read of the ledger file,
+        REFUSE_LEDGER_TORN / REFUSE_DUPLICATE_ID with the own lock removed, rule D stale views;
+        REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
+        poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def complete(self, reservation_id: str, final_cost: Decimal) -> None:
         """RESERVED -> COMPLETED with a final Decimal cost: write + fsync, then release the lock
-        (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a persistence failure or short
-        write: lock retained, instance poisoned)."""
+        (ValueError for an invalid final_cost before anything else, rule E; then
+        REFUSE_LEDGER_TORN, rule B; then a poisoned instance's REFUSE_UNDURABLE; then
+        REFUSE_NOT_RESERVED for an id not RESERVED in the view, rule F; REFUSE_UNDURABLE on a
+        persistence failure or short write: lock retained, instance poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def mark(self, reservation_id: str, state: ReservationState) -> None:
         """RESERVED -> INCONCLUSIVE or UNRESOLVED: write + fsync, then release the lock
-        (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a persistence failure or short
-        write: lock retained, instance poisoned)."""
+        (ValueError for any other state first, rule F; then REFUSE_LEDGER_TORN, rule B; then a
+        poisoned instance's REFUSE_UNDURABLE; then REFUSE_NOT_RESERVED for an id not RESERVED
+        in the view, rule F; REFUSE_UNDURABLE on a persistence failure or short write: lock
+        retained, instance poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def reservations(self) -> list[Reservation]:

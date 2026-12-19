@@ -42,6 +42,40 @@ C6d Durability (review F1 on d9d47dc; the durability rule in vbc_budget's module
     with no I/O and no lock change, reservations() is the valid prefix, torn_tail the exact bad
     bytes, the file unchanged. Rule C: directory fsync after the lock / ledger creation and
     before the first write (fresh and existing ledger); a directory fsync failure is undurable.
+    Record schema (F1 on ee0aab8): a syntactically valid JSON line with an invalid amount
+    (negative incl. "-0", NaN / sNaN / +-Infinity, a JSON number, bool, null, array, object,
+    non-decimal string, missing) or an invalid final_cost / state pairing is malformed: the
+    same rule B assertions, with and without the lock; finite non-negative amounts ("0",
+    "0.00", "12.345") are an intact control with an exact bound.
+    Amount grammar (lead 2026-12-18): strings Decimal would parse but the grammar refuses
+    (" 1", "1_000", "1E+2", "+0.5", "01.5", "1.", ".5") as a RESERVED worst_case or a COMPLETED
+    final_cost are malformed; writers render with format(d, "f") (worst case 5E+1 -> "50",
+    final 7.3E-1 -> "0.73"). Transition records: a transition for an unknown id or before its
+    RESERVED record, a second transition, or a worst_case string differing from the RESERVED
+    record's ("0.60", "0.5" vs "0.50") is malformed. Rule E: complete() with a final cost of
+    Decimal("-0.01"), NaN, Infinity, -0 or a float raises ValueError before any I/O; the lock,
+    ledger and instance are unchanged and a valid complete then succeeds.
+    Red: SCAFFOLDING.
+C1d Reservation identity (rule D, F2 on ee0aab8): reserve() with an id already recorded in any
+    state (COMPLETED, INCONCLUSIVE, UNRESOLVED; same instance and after a restart; the active
+    RESERVED one with its lock held) refuses "duplicate_id" with no write / fsync, no lock
+    created or removed, bound and reservations unchanged; a fresh id then succeeds; at the
+    ten/eleven boundary a fresh 11th refuses max_calls and a reused id refuses duplicate_id;
+    eleven reserve/complete cycles of one id (Codex's counterexample) stop at the 2nd reserve;
+    a ledger with a second RESERVED record for one id reloads as torn. Stale views (lead
+    2026-12-18): an instance loaded before another instance recorded the id refuses
+    duplicate_id with no write and no lock left; when the other instance records the id (or
+    tears the ledger) between the in-view check and the lock creation, the under-lock re-read
+    refuses duplicate_id (or ledger_torn) and removes the lock it created.
+    Red: SCAFFOLDING.
+C6f Rule F (lead 2026-12-18): complete / mark on an unknown id or on a COMPLETED, INCONCLUSIVE
+    or UNRESOLVED id (same instance; for complete also after a restart) while another
+    reservation holds the lock refuses "not_reserved" with no write / fsync, no lock open or
+    removal, ledger bytes, bound and reservations unchanged, the instance not poisoned (the
+    active reservation then completes and a fresh id reserves). mark with RESERVED or
+    COMPLETED raises ValueError before any I/O. Order: rule E's ValueError precedes the torn
+    and the poison checks (a torn ledger or a poisoned instance + an invalid final cost ->
+    ValueError, then a valid final cost -> ledger_torn / undurable).
     Red: SCAFFOLDING.
 """
 
@@ -319,6 +353,9 @@ def test_c6_unit_constants() -> None:
     assert Decimal(vbc_budget.WORST_CASE_SECONDS) / 60 == vbc_budget.WORST_CASE_MINUTES
     assert vbc_budget.CAP == CAP
     assert vbc_budget.MAX_CALLS == 10
+    assert vbc_budget.REFUSE_DUPLICATE_ID == "duplicate_id"
+    assert vbc_budget.REFUSE_NOT_RESERVED == "not_reserved"
+    assert "REFUSE_NOT_RESERVED" in vbc_budget.__all__
 
 
 def test_c6_worst_case_is_exact_decimal(tmp_path: Path) -> None:
@@ -357,7 +394,7 @@ def test_c6_final_cost_must_be_decimal(tmp_path: Path) -> None:
     rates = _rates({"model": Decimal("0.1")}, "0")
     b = _budget(tmp_path, rates)
     b.reserve("r0")
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(ValueError):  # rule E: ValueError for every invalid final cost
         b.complete("r0", 0.3)  # type: ignore[arg-type]
 
 
@@ -961,3 +998,763 @@ def test_c6d_intact_ledger_has_no_torn_tail(tmp_path: Path) -> None:
     assert reloaded.torn_tail is None
     assert reloaded.bound() == Decimal("1.00") + Decimal("0.73") + Decimal("0.50")
     assert reloaded.reserve("r2").state == ReservationState.RESERVED
+
+
+# ---------------------------------------------------------------- C6d record schema (F1 on ee0aab8)
+
+_MISSING = object()  # the key is removed from the record
+
+
+def _rec(rid: str, state: str, worst_case: object, final_cost: object) -> bytes:
+    """One ledger line of the record schema, written directly (not through Budget)."""
+    obj = {"reservation_id": rid, "state": state, "worst_case": worst_case,
+           "final_cost": final_cost}
+    return (json.dumps(obj) + "\n").encode("utf-8")
+
+
+_NEG_NONFINITE: list[tuple[str, object]] = [
+    ("neg-100", "-100"), ("neg-0.01", "-0.01"), ("neg-zero", "-0"), ("nan", "NaN"),
+    ("snan", "sNaN"), ("inf", "Infinity"), ("neg-inf", "-Infinity"),
+]
+_WRONG_TYPE: list[tuple[str, object]] = [
+    ("json-float", 0.5), ("json-int", 1), ("bool", True), ("list", ["0.50"]),
+    ("object", {"amount": "0.50"}), ("not-decimal", "abc"),
+]
+# (line kind the invalid record replaces, field, value id, value)
+AmountCase = tuple[str, str, str, object]
+BAD_AMOUNTS: list[AmountCase] = (
+    [("RESERVED", "worst_case", i, v) for i, v in _NEG_NONFINITE + _WRONG_TYPE]
+    + [("RESERVED", "worst_case", "null", None), ("RESERVED", "worst_case", "missing", _MISSING)]
+    + [("COMPLETED", "worst_case", i, v) for i, v in _NEG_NONFINITE if i != "neg-0.01"]
+    + [("COMPLETED", "worst_case", "json-float", 0.5), ("COMPLETED", "worst_case", "missing",
+                                                       _MISSING)]
+    + [("COMPLETED", "final_cost", i, v) for i, v in _NEG_NONFINITE + _WRONG_TYPE]
+    + [("COMPLETED", "final_cost", "json-float-0.73", 0.73)]
+    + [("COMPLETED", "final_cost", "null", None),
+       ("COMPLETED", "final_cost", "missing", _MISSING)]
+    + [("RESERVED", "final_cost", "non-null", "0.20"),
+       ("RESERVED", "final_cost", "missing", _MISSING),
+       ("INCONCLUSIVE", "final_cost", "non-null", "0.20"),
+       ("UNRESOLVED", "final_cost", "non-null", "0.20"),
+       ("UNRESOLVED", "final_cost", "missing", _MISSING)]
+)
+
+
+def _malformed_amount(tmp_path: Path, rates: Rates, case: AmountCase) -> tuple[list[Row], bytes]:
+    """A valid prefix (r0 RESERVED + COMPLETED at 0.20; for a transition kind also r1's valid
+    RESERVED line), then r1's `kind` line as Budget wrote it with `field` replaced by `value`
+    (or removed): a syntactically valid JSON object with an invalid amount / pairing."""
+    kind, field, _, value = case
+    ledger, _ = _paths(tmp_path)
+    b = _budget(tmp_path, rates)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    rows: list[Row] = [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    if kind == "RESERVED":
+        prefix = ledger.read_bytes()
+        b.reserve("r1")
+    else:
+        b.reserve("r1")
+        prefix = ledger.read_bytes()
+        rows.append(("r1", ReservationState.RESERVED, None))
+        if kind == "COMPLETED":
+            b.complete("r1", Decimal("0.73"))
+        else:
+            b.mark("r1", ReservationState(kind))
+    obj = json.loads(ledger.read_bytes()[len(prefix):].decode("utf-8"))
+    assert isinstance(obj, dict) and (obj["reservation_id"], obj["state"]) == ("r1", kind), obj
+    if value is _MISSING:
+        obj.pop(field, None)
+    else:
+        obj[field] = value
+    bad = (json.dumps(obj) + "\n").encode("utf-8")
+    ledger.write_bytes(prefix + bad)
+    return rows, bad
+
+
+@pytest.mark.parametrize("lock_present", [False, True], ids=["no-lock", "lock"])
+@pytest.mark.parametrize(
+    "case", BAD_AMOUNTS, ids=lambda c: f"{c[0].lower()}-{c[1]}-{c[2]}"
+)
+def test_c6d_invalid_amount_record_is_a_malformed_ledger(
+    tmp_path: Path, case: AmountCase, lock_present: bool
+) -> None:
+    """Record schema (F1 on ee0aab8): an invalid amount or final_cost / state pairing in an
+    otherwise valid JSON line is malformed (rule B): constructor ok, torn_tail = that line,
+    reservations() = the valid prefix, reserve / complete / mark / bound -> "ledger_torn" with
+    no write, fsync or lock change, the file unchanged. Worst case 0.50, fixed 1.00."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    rows, tail = _malformed_amount(tmp_path, rates, case)
+    _, lock = _paths(tmp_path)
+    if lock_present and not lock.exists():
+        lock.write_bytes(b"")
+    if not lock_present and lock.exists():
+        lock.unlink()
+    _assert_torn(tmp_path, rates, rows, tail, lock_present=lock_present)
+
+
+def test_c6d_finite_non_negative_amounts_are_intact(tmp_path: Path) -> None:
+    """Control row for the record schema: "0", "0.00", "12.345", "0.50", "1.25" are valid
+    amounts and null final_cost is valid on non-COMPLETED states; the ledger is intact, the
+    reloaded bound is exact and a fresh id reserves normally."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    ledger, lock = _paths(tmp_path)
+    ledger.write_bytes(
+        _rec("a", "RESERVED", "0", None) + _rec("a", "COMPLETED", "0", "0.00")
+        + _rec("b", "RESERVED", "12.345", None) + _rec("b", "COMPLETED", "12.345", "0")
+        + _rec("c", "RESERVED", "0.00", None) + _rec("c", "UNRESOLVED", "0.00", None)
+        + _rec("d", "RESERVED", "0.50", None) + _rec("d", "COMPLETED", "0.50", "1.25")
+        + _rec("e", "RESERVED", "0.50", None) + _rec("e", "INCONCLUSIVE", "0.50", None)
+    )
+    b = _budget(tmp_path, rates)
+    assert b.torn_tail is None
+    assert _rows(b) == [
+        ("a", ReservationState.COMPLETED, Decimal("0.00")),
+        ("b", ReservationState.COMPLETED, Decimal("0")),
+        ("c", ReservationState.UNRESOLVED, None),
+        ("d", ReservationState.COMPLETED, Decimal("1.25")),
+        ("e", ReservationState.INCONCLUSIVE, None),
+    ]
+    expected = Decimal("1.00") + Decimal("12.345") + Decimal("1.25") + Decimal("0.50")
+    assert b.bound() == expected  # 15.095
+    assert isinstance(b.bound(), Decimal)
+    assert b.reserve("f").state == ReservationState.RESERVED
+    assert b.bound() == expected + Decimal("0.50")
+    assert lock.exists()
+
+
+# ------------------------------------------------------ C6d amount grammar (lead 2026-12-18)
+
+# Strings Decimal() parses but the amount grammar ^(0|[1-9][0-9]*)(\.[0-9]+)?$ refuses.
+_GRAMMAR: list[tuple[str, str]] = [
+    ("space-1", " 1"), ("underscore-1_000", "1_000"), ("exponent-1E+2", "1E+2"),
+    ("plus-0.5", "+0.5"), ("leading-zero-01.5", "01.5"), ("trailing-point-1.", "1."),
+    ("leading-point-.5", ".5"),
+]
+_GRAMMAR_NO_LOCK = ("exponent-1E+2", "leading-zero-01.5")
+GRAMMAR_CASES: list[tuple[AmountCase, bool]] = (
+    [(("RESERVED", "worst_case", i, v), True) for i, v in _GRAMMAR]
+    + [(("COMPLETED", "final_cost", i, v), True) for i, v in _GRAMMAR]
+    + [(("RESERVED", "worst_case", i, v), False) for i, v in _GRAMMAR if i in _GRAMMAR_NO_LOCK]
+    + [(("COMPLETED", "final_cost", i, v), False) for i, v in _GRAMMAR if i in _GRAMMAR_NO_LOCK]
+)
+
+
+@pytest.mark.parametrize(
+    "case_lock",
+    GRAMMAR_CASES,
+    ids=lambda c: f"{c[0][0].lower()}-{c[0][1]}-{c[0][2]}-{'lock' if c[1] else 'no-lock'}",
+)
+def test_c6d_amount_outside_the_grammar_is_a_malformed_ledger(
+    tmp_path: Path, case_lock: tuple[AmountCase, bool]
+) -> None:
+    """Amount grammar: a RESERVED worst_case or a COMPLETED final_cost that Decimal() would
+    parse but the grammar refuses makes the line malformed (rule B, the same assertions as the
+    record-schema rows). Worst case 0.50, fixed 1.00."""
+    case, lock_present = case_lock
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    rows, tail = _malformed_amount(tmp_path, rates, case)
+    _, lock = _paths(tmp_path)
+    if lock_present and not lock.exists():
+        lock.write_bytes(b"")
+    if not lock_present and lock.exists():
+        lock.unlink()
+    _assert_torn(tmp_path, rates, rows, tail, lock_present=lock_present)
+
+
+def test_c6d_amounts_are_written_in_the_grammar(tmp_path: Path) -> None:
+    """Control row: writers render with format(d, "f"). Rate Decimal("1E+1") (the ceiling),
+    fixed 0: the worst case 5 x 1E+1 = Decimal("5E+1") is written "50" (str() would give
+    "5E+1"); final Decimal("6E+1") is written "60". The reload is intact at 0 + max(60, 50)."""
+    rates = Rates.parse({"platform": Decimal("1E+1")}, Decimal("0"))
+    b = _budget(tmp_path, rates)
+    assert b.worst_case() == Decimal("50")
+    b.reserve("r0")  # 0 + 50 = CAP exactly
+    b.complete("r0", Decimal("6E+1"))
+    lines = [json.loads(ln) for ln in _ledger_lines(tmp_path)]
+    assert [(o["state"], o["worst_case"], o["final_cost"]) for o in lines] == [
+        ("RESERVED", "50", None),
+        ("COMPLETED", "50", "60"),
+    ]
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _rows(reloaded) == [("r0", ReservationState.COMPLETED, Decimal("60"))]
+    assert reloaded.bound() == Decimal("60")
+
+
+# ---------------------------------------------------------------- C6d rule E (lead 2026-12-18)
+
+BAD_FINALS: list[tuple[str, object]] = [
+    ("neg-0.01", Decimal("-0.01")), ("nan", Decimal("NaN")), ("inf", Decimal("Infinity")),
+    ("neg-zero", Decimal("-0")), ("float-0.73", 0.73),
+]
+
+
+@pytest.mark.parametrize("case", BAD_FINALS, ids=lambda c: c[0])
+def test_c6d_complete_refuses_an_invalid_final_cost_before_any_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[str, object]
+) -> None:
+    """Rule E: complete("r0", bad) raises ValueError (every case, the float included) with no
+    write / fsync and no lock open or removal; the ledger, the lock file (same inode / mtime),
+    bound 1.50 and reservations are unchanged; the instance is not poisoned (a second reserve
+    refuses "lock", not "undurable"); complete("r0", 0.73) then succeeds and reloads at 1.73."""
+    _, bad = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    before = ledger.read_bytes()
+    st = lock.stat()
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    with pytest.raises(ValueError):
+        b.complete("r0", bad)  # type: ignore[arg-type]
+    assert io.io_calls() == 0, "an invalid final cost reached the ledger write or fsync"
+    assert spy == [], f"an invalid final cost changed the lock: {spy}"
+    assert ledger.read_bytes() == before
+    assert lock.exists()
+    st2 = lock.stat()
+    assert (st2.st_ino, st2.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    assert b.torn_tail is None
+    assert b.bound() == Decimal("1.50")
+    assert _rows(b) == [("r0", ReservationState.RESERVED, None)]
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r1")
+    assert exc.value.reason == "lock", "the instance was poisoned by an invalid argument"
+    b.complete("r0", Decimal("0.73"))
+    assert not lock.exists()
+    assert b.bound() == Decimal("1.73")
+    assert _rows(_budget(tmp_path, rates)) == [
+        ("r0", ReservationState.COMPLETED, Decimal("0.73"))
+    ]
+
+
+# ---------------------------------------------------------------- C1d reservation identity (F2)
+
+DUP = "duplicate_id"
+
+
+def _lock_spy(monkeypatch: pytest.MonkeyPatch, lock: Path) -> list[str]:
+    """Record every os.open / os.unlink / os.remove of the lock path (lock creation or removal,
+    even a transient create-then-remove that leaves no trace on the filesystem)."""
+    events: list[str] = []
+    target = os.fspath(lock)
+    real_open, real_unlink, real_remove = os.open, os.unlink, os.remove
+
+    def spy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == target:
+            events.append("open")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_unlink(path: object, *args: object, **kwargs: object) -> None:
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == target:
+            events.append("unlink")
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_remove(path: object, *args: object, **kwargs: object) -> None:
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == target:
+            events.append("remove")
+        real_remove(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "unlink", spy_unlink)
+    monkeypatch.setattr(os, "remove", spy_remove)
+    return events
+
+
+def _assert_duplicate(b: Budget, rid: str, io: IORecorder | None, spy: list[str]) -> None:
+    """reserve(rid) refuses "duplicate_id" with no write / fsync and no lock open / removal."""
+    calls = io.io_calls() if io is not None else 0
+    seen = len(spy)
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve(rid)
+    assert exc.value.reason == DUP
+    assert vbc_budget.REFUSE_DUPLICATE_ID == DUP
+    if io is not None:
+        assert io.io_calls() == calls, "a duplicate-id refusal wrote or fsynced"
+    assert spy[seen:] == [], f"a duplicate-id refusal created or removed the lock: {spy[seen:]}"
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-instance", "after-restart"])
+@pytest.mark.parametrize("final", ["COMPLETED", "INCONCLUSIVE", "UNRESOLVED"])
+def test_c1d_reserving_a_recorded_id_again_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, final: str, restart: bool
+) -> None:
+    """Rule D: r0 reserved then COMPLETED (0.73) / INCONCLUSIVE / UNRESOLVED; reserve("r0")
+    again (same instance, or a new instance after a restart) -> "duplicate_id": no write or
+    fsync, no lock created or removed, ledger bytes, bound and reservations unchanged; again
+    after a further restart; a fresh id then reserves normally."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    if final == "COMPLETED":
+        b.complete("r0", Decimal("0.73"))
+    else:
+        b.mark("r0", ReservationState(final))
+    if restart:
+        b, io = _io_budget(tmp_path, rates)
+    assert not lock.exists()
+    before = ledger.read_bytes()
+    bound_before = b.bound()
+    assert bound_before == (Decimal("1.73") if final == "COMPLETED" else Decimal("1.50"))
+    rows_before = _rows(b)
+    assert rows_before == [
+        ("r0", ReservationState(final), Decimal("0.73") if final == "COMPLETED" else None)
+    ]
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_duplicate(b, "r0", io, spy)
+    assert not lock.exists(), "a duplicate-id refusal left a lock"
+    assert ledger.read_bytes() == before
+    assert b.bound() == bound_before
+    assert _rows(b) == rows_before
+    _assert_duplicate(b, "r0", io, spy)  # still refused, still nothing changed
+    _assert_duplicate(_budget(tmp_path, rates), "r0", None, spy)
+    assert ledger.read_bytes() == before
+    assert not lock.exists()
+    r = b.reserve("r1")  # fresh-id control after the refusals
+    assert r.state == ReservationState.RESERVED
+    assert _rows(b) == rows_before + [("r1", ReservationState.RESERVED, None)]
+    assert lock.exists()
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-instance", "after-restart"])
+def test_c1d_reserving_the_active_id_again_is_duplicate_not_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool
+) -> None:
+    """Rule D: r0 RESERVED with its lock held; reserve("r0") again -> "duplicate_id" (the
+    duplicate check precedes the lock check), the lock file untouched (same inode, mtime and
+    bytes, never opened or removed), no write / fsync, bound and reservations unchanged; r0
+    then completes and a fresh id reserves."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    owner, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    owner.reserve("r0")
+    assert lock.exists()
+    st = lock.stat()
+    lock_bytes = lock.read_bytes()
+    b = owner
+    if restart:
+        b, io = _io_budget(tmp_path, rates)
+    before = ledger.read_bytes()
+    assert b.bound() == Decimal("1.50")
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_duplicate(b, "r0", io, spy)
+    assert lock.exists(), "a duplicate-id refusal removed the active reservation's lock"
+    st2 = lock.stat()
+    assert (st2.st_ino, st2.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    assert lock.read_bytes() == lock_bytes
+    assert ledger.read_bytes() == before
+    assert b.bound() == Decimal("1.50")
+    assert _rows(b) == [("r0", ReservationState.RESERVED, None)]
+    owner.complete("r0", Decimal("0.20"))
+    assert not lock.exists()
+    _assert_duplicate(owner, "r0", None, spy)
+    assert owner.reserve("r1").state == ReservationState.RESERVED
+
+
+def test_c1d_eleventh_attempt_fresh_id_is_max_calls_reused_id_is_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ten fresh reserve / complete cycles succeed (bound 6.00); an 11th fresh id refuses
+    max_calls; an 11th attempt reusing r3 or r9 refuses duplicate_id (the duplicate check comes
+    first); the same after a restart; no 11th row, no lock left."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b = _budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    for i in range(10):
+        assert b.reserve(f"r{i}").state == ReservationState.RESERVED
+        b.complete(f"r{i}", Decimal("0.01"))
+    assert b.bound() == Decimal("6.00")
+    before = ledger.read_bytes()
+    spy = _lock_spy(monkeypatch, lock)
+    for budget in (b, _budget(tmp_path, rates)):
+        with pytest.raises(BudgetRefused) as exc:
+            budget.reserve("r10")
+        assert exc.value.reason == "max_calls"
+        _assert_duplicate(budget, "r3", None, spy)
+        _assert_duplicate(budget, "r9", None, spy)
+        assert len(budget.reservations()) == 10
+        assert budget.bound() == Decimal("6.00")
+    assert ledger.read_bytes() == before
+    assert not lock.exists()
+
+
+def test_c1d_one_id_cannot_be_reserved_eleven_times(tmp_path: Path) -> None:
+    """Codex's counterexample (F2 on ee0aab8): eleven reserve("same-id") / complete("same-id",
+    0.20) cycles. The first succeeds; every later reserve refuses duplicate_id, so a restarted
+    instance sees ONE reservation, bound 1.00 + max(0.20, 0.50) = 1.50, and refuses it too."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b = _budget(tmp_path, rates)
+    ledger, _ = _paths(tmp_path)
+    b.reserve("same-id")
+    b.complete("same-id", Decimal("0.20"))
+    before = ledger.read_bytes()
+    for _ in range(10):
+        with pytest.raises(BudgetRefused) as exc:
+            b.reserve("same-id")
+        assert exc.value.reason == DUP
+    assert ledger.read_bytes() == before
+    restarted = _budget(tmp_path, rates)
+    assert _rows(restarted) == [("same-id", ReservationState.COMPLETED, Decimal("0.20"))]
+    assert restarted.bound() == Decimal("1.50")
+    with pytest.raises(BudgetRefused) as exc2:
+        restarted.reserve("same-id")
+    assert exc2.value.reason == DUP
+
+
+_R0 = _rec("r0", "RESERVED", "0.50", None)
+DUPLICATE_HISTORIES: dict[str, tuple[bytes, bytes, list[Row]]] = {
+    # name: (valid prefix, invalid tail starting at the repeated RESERVED record, prefix rows)
+    "reserved-twice": (_R0, _R0, [("r0", ReservationState.RESERVED, None)]),
+    "reserved-again-after-completed": (
+        _R0 + _rec("r0", "COMPLETED", "0.50", "0.20"),
+        _R0 + _rec("r0", "COMPLETED", "0.50", "0.20"),
+        [("r0", ReservationState.COMPLETED, Decimal("0.20"))],
+    ),
+    "reserved-again-after-unresolved": (
+        _R0 + _rec("r0", "UNRESOLVED", "0.50", None),
+        _R0,
+        [("r0", ReservationState.UNRESOLVED, None)],
+    ),
+}
+
+
+@pytest.mark.parametrize("lock_present", [False, True], ids=["no-lock", "lock"])
+@pytest.mark.parametrize("case", sorted(DUPLICATE_HISTORIES))
+def test_c1d_ledger_reserving_one_id_twice_is_torn(
+    tmp_path: Path, case: str, lock_present: bool
+) -> None:
+    """Rule D on reload: a RESERVED record repeating an earlier record's id is invalid, so an
+    overwrite-by-id history is never loaded as one reservation: rule B (torn_tail starts at the
+    repeated record, reservations() is the prefix, every operation refuses "ledger_torn")."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    prefix, tail, rows = DUPLICATE_HISTORIES[case]
+    ledger, lock = _paths(tmp_path)
+    ledger.write_bytes(prefix + tail)
+    if lock_present:
+        lock.write_bytes(b"")
+    _assert_torn(tmp_path, rates, rows, tail, lock_present=lock_present)
+
+
+# ------------------------------------------------- C6d transition records (lead 2026-12-18)
+
+_C0 = _rec("r0", "COMPLETED", "0.50", "0.20")
+_U0 = _rec("r0", "UNRESOLVED", "0.50", None)
+TRANSITION_HISTORIES: dict[str, tuple[bytes, bytes, list[Row]]] = {
+    # name: (valid prefix, invalid tail starting at the bad transition record, prefix rows)
+    "unknown-id-completed": (
+        _R0, _rec("zz", "COMPLETED", "0.50", "0.20"), [("r0", ReservationState.RESERVED, None)]
+    ),
+    "unknown-id-unresolved": (
+        _R0, _rec("zz", "UNRESOLVED", "0.50", None), [("r0", ReservationState.RESERVED, None)]
+    ),
+    "completed-before-its-reserved": (b"", _C0 + _R0, []),
+    "completed-then-completed": (
+        _R0 + _C0, _rec("r0", "COMPLETED", "0.50", "0.30"),
+        [("r0", ReservationState.COMPLETED, Decimal("0.20"))],
+    ),
+    "completed-then-unresolved": (
+        _R0 + _C0, _U0, [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    ),
+    "unresolved-then-completed": (_R0 + _U0, _C0, [("r0", ReservationState.UNRESOLVED, None)]),
+    "worst-case-differs-0.60": (
+        _R0, _rec("r0", "COMPLETED", "0.60", "0.20"), [("r0", ReservationState.RESERVED, None)]
+    ),
+    "worst-case-same-value-other-string-0.5": (
+        _R0, _rec("r0", "COMPLETED", "0.5", "0.20"), [("r0", ReservationState.RESERVED, None)]
+    ),
+}
+
+
+@pytest.mark.parametrize("lock_present", [False, True], ids=["no-lock", "lock"])
+@pytest.mark.parametrize("case", sorted(TRANSITION_HISTORIES))
+def test_c6d_invalid_transition_record_is_a_malformed_ledger(
+    tmp_path: Path, case: str, lock_present: bool
+) -> None:
+    """Transition records: a COMPLETED / INCONCLUSIVE / UNRESOLVED record needs an earlier
+    RESERVED record of its id whose latest state is still RESERVED, and the identical worst_case
+    string; otherwise the ledger is malformed (rule B: torn_tail starts at the bad transition,
+    reservations() is the prefix, every operation refuses "ledger_torn")."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    prefix, tail, rows = TRANSITION_HISTORIES[case]
+    ledger, lock = _paths(tmp_path)
+    ledger.write_bytes(prefix + tail)
+    if lock_present:
+        lock.write_bytes(b"")
+    _assert_torn(tmp_path, rates, rows, tail, lock_present=lock_present)
+
+
+# ---------------------------------------------------------------- C1d stale views (lead 2026-12-18)
+
+
+def test_c1d_stale_view_duplicate_is_refused_and_leaves_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B is loaded before A reserves and completes "x" on the same files. B.reserve("x") ->
+    "duplicate_id" with no write / fsync by B, the ledger unchanged and no lock left (B may
+    have created and removed its own lock: the spy shows nothing or open + unlink); B then
+    reserves a fresh id on the current records (bound 1.00 + 0.50 + 0.50)."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a = _budget(tmp_path, rates)
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    a.reserve("x")
+    a.complete("x", Decimal("0.20"))
+    before = ledger.read_bytes()
+    spy = _lock_spy(monkeypatch, lock)
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("x")
+    assert exc.value.reason == DUP
+    assert io.io_calls() == 0, "a stale-view duplicate wrote or fsynced"
+    assert spy in ([], ["open", "unlink"], ["open", "remove"]), spy
+    assert not lock.exists(), "a stale-view duplicate left the lock"
+    assert ledger.read_bytes() == before
+    assert b.reserve("y").state == ReservationState.RESERVED
+    assert b.bound() == Decimal("2.00")
+    assert [r.reservation_id for r in _budget(tmp_path, rates).reservations()] == ["x", "y"]
+
+
+def _race_at_lock_creation(
+    monkeypatch: pytest.MonkeyPatch, lock: Path, action: Callable[[], None]
+) -> tuple[list[str], list[int]]:
+    """Spy on the lock path (as _lock_spy) and run `action` (another instance's writes) once,
+    at the first os.open of the lock path: after reserve's in-view checks, before its lock
+    exists. Returns (spy events, [spy length when the action ran])."""
+    spy = _lock_spy(monkeypatch, lock)
+    inner = os.open
+    target = os.fspath(lock)
+    fired: list[int] = []
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if not fired and isinstance(path, (str, os.PathLike)) and os.fspath(path) == target:
+            fired.append(len(spy))
+            action()
+        return inner(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", racing_open)
+    return spy, fired
+
+
+def test_c1d_id_recorded_between_view_check_and_lock_is_refused_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rule D stale views: A reserves and completes "x" after B's in-view check and before B
+    creates the lock. B re-reads under its lock: "duplicate_id", B removes the lock it created
+    (last lock event an unlink, no lock left), no write / fsync by B, the ledger holds only A's
+    two lines; B's view is the re-read (bound 1.50) and a fresh id then reserves."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a = _budget(tmp_path, rates)
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    after_a: list[bytes] = []
+
+    def other_instance() -> None:
+        a.reserve("x")
+        a.complete("x", Decimal("0.20"))
+        after_a.append(ledger.read_bytes())
+
+    spy, fired = _race_at_lock_creation(monkeypatch, lock, other_instance)
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("x")
+    assert fired, "reserve never tried to create the lock"
+    assert exc.value.reason == DUP
+    assert io.io_calls() == 0, "B wrote or fsynced a duplicate"
+    assert spy[-1] in ("unlink", "remove"), f"B did not remove the lock it created: {spy}"
+    assert not lock.exists()
+    assert ledger.read_bytes() == after_a[0]
+    assert _rows(b) == [("x", ReservationState.COMPLETED, Decimal("0.20"))]
+    assert b.bound() == Decimal("1.50")
+    assert b.reserve("y").state == ReservationState.RESERVED
+
+
+def test_c1d_ledger_torn_between_view_check_and_lock_is_refused_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rule D stale views: another writer leaves a half RESERVED line after B's in-view check
+    and before B creates the lock. B re-reads under its lock: "ledger_torn", B removes the lock
+    it created, no write / fsync by B, the file is unchanged after the half line, and B adopts
+    the torn view (torn_tail is the half line, bound() refuses, reservations() the prefix)."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    ledger, lock = _paths(tmp_path)
+    a = _budget(tmp_path, rates)
+    a.reserve("r0")
+    a.complete("r0", Decimal("0.20"))
+    b, io = _io_budget(tmp_path, rates)
+    prefix = ledger.read_bytes()
+    half = _rec("r1", "RESERVED", "0.50", None)[:20]
+
+    def other_writer() -> None:
+        with ledger.open("ab") as f:
+            f.write(half)
+
+    spy, fired = _race_at_lock_creation(monkeypatch, lock, other_writer)
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r2")
+    assert fired, "reserve never tried to create the lock"
+    assert exc.value.reason == TORN
+    assert io.io_calls() == 0, "B wrote or fsynced over a torn ledger"
+    assert spy[-1] in ("unlink", "remove"), f"B did not remove the lock it created: {spy}"
+    assert not lock.exists()
+    assert ledger.read_bytes() == prefix + half
+    assert b.torn_tail == half
+    assert _rows(b) == [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    with pytest.raises(BudgetRefused) as exc_bound:
+        b.bound()
+    assert exc_bound.value.reason == TORN
+
+
+# ---------------------------------------------------------------- C6f rule F (lead 2026-12-18)
+
+NOT_RESERVED = "not_reserved"
+# (operation, target, after_restart): target "unknown" is an id never recorded; otherwise r0's
+# terminal state. The restart variants are pinned for complete on the three terminal ids.
+NOT_RESERVED_CASES: list[tuple[str, str, bool]] = [
+    (op, target, False)
+    for op in ("complete", "mark")
+    for target in ("unknown", "COMPLETED", "INCONCLUSIVE", "UNRESOLVED")
+] + [("complete", target, True) for target in ("COMPLETED", "INCONCLUSIVE", "UNRESOLVED")]
+
+
+@pytest.mark.parametrize(
+    "case",
+    NOT_RESERVED_CASES,
+    ids=lambda c: f"{c[0]}-{c[1]}" + ("-after_restart" if c[2] else ""),
+)
+def test_c6f_complete_or_mark_on_a_non_reserved_id_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[str, str, bool]
+) -> None:
+    """Rule F: r0 is reserved and moved to COMPLETED (0.73) / INCONCLUSIVE / UNRESOLVED (or
+    never exists: target id "zz"), then r1 is reserved and holds the lock. complete(target,
+    0.10) / mark(target, UNRESOLVED) -> "not_reserved": no write or fsync, the lock never
+    opened or removed (r1's lock file same inode / mtime), ledger bytes, bound and
+    reservations unchanged; the instance is not poisoned: r1 then completes durably (lock
+    released) and a fresh id r2 reserves. after_restart: the refusing instance is a new one
+    loaded after r1 was reserved; r1's owner completes r1, then the new instance reserves r2."""
+    op, target, restart = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")  # worst case 0.50
+    owner, owner_io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    rows: list[Row] = []
+    rid = "zz"
+    if target != "unknown":
+        rid = "r0"
+        owner.reserve("r0")
+        if target == "COMPLETED":
+            owner.complete("r0", Decimal("0.73"))
+        else:
+            owner.mark("r0", ReservationState(target))
+        final = Decimal("0.73") if target == "COMPLETED" else None
+        rows.append(("r0", ReservationState(target), final))
+    owner.reserve("r1")
+    rows.append(("r1", ReservationState.RESERVED, None))
+    assert lock.exists()
+    b, io = _io_budget(tmp_path, rates) if restart else (owner, owner_io)
+    expected_bound = Decimal("1.00") + Decimal("0.50") + (
+        Decimal("0") if target == "unknown"
+        else Decimal("0.73") if target == "COMPLETED" else Decimal("0.50")
+    )
+    assert b.bound() == expected_bound
+    assert _rows(b) == rows
+    before = ledger.read_bytes()
+    st = lock.stat()
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    attempt: Callable[[], object] = (
+        functools.partial(b.complete, rid, Decimal("0.10")) if op == "complete"
+        else functools.partial(b.mark, rid, ReservationState.UNRESOLVED)
+    )
+    for _ in range(2):  # refused again: the first refusal changed nothing
+        with pytest.raises(BudgetRefused) as exc:
+            attempt()
+        assert exc.value.reason == NOT_RESERVED
+    assert vbc_budget.REFUSE_NOT_RESERVED == NOT_RESERVED
+    assert io.io_calls() == 0, "a not_reserved refusal wrote or fsynced"
+    assert spy == [], f"a not_reserved refusal opened or removed the lock: {spy}"
+    assert ledger.read_bytes() == before, "a not_reserved refusal wrote a transition"
+    assert lock.exists(), "a not_reserved refusal released another reservation's lock"
+    st2 = lock.stat()
+    assert (st2.st_ino, st2.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    assert b.torn_tail is None
+    assert b.bound() == expected_bound
+    assert _rows(b) == rows
+    owner.complete("r1", Decimal("0.20"))  # not poisoned (same instance) / owner unaffected
+    assert not lock.exists()
+    r2 = b.reserve("r2")  # not poisoned: a fresh reserve succeeds
+    assert r2.state == ReservationState.RESERVED
+    assert [r.reservation_id for r in _budget(tmp_path, rates).reservations()] == (
+        [x[0] for x in rows] + ["r2"]
+    )
+
+
+@pytest.mark.parametrize("state", [ReservationState.RESERVED, ReservationState.COMPLETED])
+def test_c6f_mark_refuses_a_non_terminal_state_before_any_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: ReservationState
+) -> None:
+    """Rule F: mark("r0", RESERVED / COMPLETED) on the RESERVED r0 raises ValueError with no
+    write / fsync and no lock open or removal; ledger, bound 1.50 and reservations unchanged;
+    not poisoned: mark("r0", INCONCLUSIVE) then succeeds and releases the lock."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    before = ledger.read_bytes()
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    with pytest.raises(ValueError):
+        b.mark("r0", state)
+    assert io.io_calls() == 0
+    assert spy == [], spy
+    assert ledger.read_bytes() == before
+    assert lock.exists()
+    assert b.bound() == Decimal("1.50")
+    assert _rows(b) == [("r0", ReservationState.RESERVED, None)]
+    b.mark("r0", ReservationState.INCONCLUSIVE)
+    assert not lock.exists()
+    assert _rows(_budget(tmp_path, rates)) == [("r0", ReservationState.INCONCLUSIVE, None)]
+
+
+def test_c6f_invalid_final_cost_on_a_torn_ledger_is_value_error(tmp_path: Path) -> None:
+    """Order (rule E before rule B): on a torn ledger (r0's COMPLETED line half written) every
+    invalid final cost of BAD_FINALS raises ValueError, not "ledger_torn", with no write or
+    fsync and the file unchanged; a valid final cost then refuses "ledger_torn"."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    _, tail = _torn_completed(tmp_path, rates, "half")
+    ledger, _ = _paths(tmp_path)
+    data = ledger.read_bytes()
+    b, io = _io_budget(tmp_path, rates)
+    assert b.torn_tail == tail
+    for _, bad in BAD_FINALS:
+        with pytest.raises(ValueError):
+            b.complete("r0", bad)  # type: ignore[arg-type]
+    assert io.io_calls() == 0
+    assert ledger.read_bytes() == data
+    with pytest.raises(BudgetRefused) as exc:
+        b.complete("r0", Decimal("0.10"))
+    assert exc.value.reason == TORN
+
+
+def test_c6f_invalid_final_cost_on_a_poisoned_instance_is_value_error(tmp_path: Path) -> None:
+    """Order (rule E before the poison check): after a failed complete write poisoned the
+    instance, every invalid final cost of BAD_FINALS raises ValueError, not "undurable", with
+    no write or fsync; a valid final cost then refuses "undurable"."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    io.fail = "write"
+    with pytest.raises(BudgetRefused) as exc0:
+        b.complete("r0", Decimal("0.73"))
+    assert exc0.value.reason == UNDURABLE
+    io.fail = None
+    before = ledger.read_bytes()
+    calls = io.io_calls()
+    for _, bad in BAD_FINALS:
+        with pytest.raises(ValueError):
+            b.complete("r0", bad)  # type: ignore[arg-type]
+    assert io.io_calls() == calls
+    assert ledger.read_bytes() == before
+    assert lock.exists()
+    with pytest.raises(BudgetRefused) as exc:
+        b.complete("r0", Decimal("0.10"))
+    assert exc.value.reason == UNDURABLE
