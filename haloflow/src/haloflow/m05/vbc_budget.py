@@ -221,6 +221,26 @@ rule B.
   finish the old record (not_owner if it is still RESERVED in its view, not_reserved if the
   transition line reached disk, ledger_torn if a partial line did) and cannot reserve (REFUSE_LOCK
   on the retained lock, or REFUSE_LEDGER_TORN).
+
+Rule H - the reservation id argument (lead decision 2026-12-19, answering review F1 on
+087ffdd). `reserve(reservation_id)` first checks its argument: `reservation_id` must be a `str`
+(`isinstance`) and non-empty. Anything else - "", None, an int, a bool, bytes, a list - raises
+`ValueError` (not TypeError, not BudgetRefused) BEFORE any other check (torn, poison, duplicate
+id, lock, count, cap) and before any I/O: no write, no fsync, no lock open, creation or unlink
+(another reservation's held lock stays exactly as it is), the ledger bytes unchanged, the
+instance NOT poisoned, accounting unchanged (bound() and reservations() unchanged); a later
+reserve with a valid id proceeds normally. The id grammar is otherwise the record schema's
+"non-empty JSON string": every non-empty `str` is valid and is NOT trimmed, normalised or
+restricted (whitespace-only, non-ASCII, quotes, backslashes, control characters including
+newline and NUL, U+2028 and a lone surrogate are all valid ids). The writer renders the id so
+that the reader recovers the identical `str` and the record stays one line (JSON escaping with
+ASCII output, e.g. `json.dumps` with its default `ensure_ascii=True`, does both for every
+`str`): a reservation that reserve() returned always reloads as an intact record with
+`torn_tail` None and the same id, and that id is then a duplicate (rule D). Check order in
+reserve: argument validation (rule H) -> torn (rule B) -> poison -> duplicate id (rule D) ->
+lock -> under-lock re-read -> count -> cap -> write -> fsync. complete() / mark() are
+unchanged: an id that is not RESERVED in the view (whatever its value) is rule F's
+REFUSE_NOT_RESERVED.
 """
 
 from __future__ import annotations
@@ -332,7 +352,8 @@ class Budget:
 
     def reserve(self, reservation_id: str) -> Reservation:
         """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
-        return; raises BudgetRefused (REFUSE_LEDGER_TORN first, rule B; then a poisoned
+        return; raises ValueError for an empty or non-str id before anything else (rule H);
+        then BudgetRefused (REFUSE_LEDGER_TORN, rule B; then a poisoned
         instance's REFUSE_UNDURABLE; then REFUSE_DUPLICATE_ID for an already recorded id,
         rule D, before the lock; under the lock, on a re-read of the ledger file,
         REFUSE_LEDGER_TORN / REFUSE_DUPLICATE_ID with the own lock removed, rule D stale views;

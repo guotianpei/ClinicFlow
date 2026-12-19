@@ -91,6 +91,17 @@ C6g Rule G (lead 2026-12-18, review F1 on e4bf2cf): completion authority is the 
     refuses "not_owner" without writing, without touching the new lock, without creating one.
     Control: B exists but does nothing, A finishes durably, B then reserves.
     Red: SCAFFOLDING.
+C1h Rule H (lead 2026-12-19, review F1 on 087ffdd): reserve() with "", None, 0, True, b"r1",
+    ["r1"] or {"r1": 1} raises ValueError with no write / fsync, no lock open or removal, ledger
+    bytes, lock identity, bound and reservations unchanged, not poisoned - both when the lock
+    is free (a valid reserve then succeeds and reloads intact) and while another reservation
+    holds it (ValueError, not "lock"; the holder then completes). Order: ValueError before
+    ledger_torn (torn ledger), undurable (poisoned instance) and max_calls (ten recorded), each
+    followed by the valid-id refusal it pins. Round trip: ids " ", "  r 1 ", non-ASCII, emoji,
+    quote and backslash, newline, tab, NUL, U+2028 and a lone surrogate reserve, complete and
+    reload with torn_tail None, the identical id, one physical line per record, and the id is
+    then a duplicate.
+    Red: SCAFFOLDING.
 """
 
 from __future__ import annotations
@@ -2051,3 +2062,194 @@ def test_c6g_owner_finishes_while_another_instance_exists(
     assert not lock.exists()
     assert b.reserve("b").state == ReservationState.RESERVED
     assert [r.reservation_id for r in _budget(tmp_path, rates).reservations()] == ["a", "b"]
+
+
+# ---------------------------------------------------------------- C1h rule H (lead 2026-12-19)
+
+BAD_IDS: list[tuple[str, object]] = [
+    ("empty", ""), ("none", None), ("int-0", 0), ("bool-true", True), ("bytes", b"r1"),
+    ("list", ["r1"]), ("dict", {"r1": 1}),
+]
+
+
+def _assert_bad_id_unchanged(
+    b: Budget, bad: object, io: IORecorder, spy: list[str], tmp_path: Path
+) -> None:
+    """b.reserve(bad) raises ValueError twice (the first changed nothing and did not poison):
+    no write / fsync, no lock open / unlink / remove, ledger bytes, lock identity, torn view,
+    bound and reservations unchanged."""
+    ledger, lock = _paths(tmp_path)
+    before = ledger.read_bytes() if ledger.exists() else b""
+    lock_before = _lock_identity(lock)
+    rows_before = _rows(b)
+    torn_before = b.torn_tail
+    calls = io.io_calls()
+    seen = len(spy)
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            b.reserve(bad)  # type: ignore[arg-type]
+    assert io.io_calls() == calls, f"reserve({bad!r}) wrote or fsynced"
+    assert spy[seen:] == [], f"reserve({bad!r}) opened or removed the lock: {spy[seen:]}"
+    assert (ledger.read_bytes() if ledger.exists() else b"") == before
+    assert _lock_identity(lock) == lock_before, f"reserve({bad!r}) changed the lock file"
+    assert _rows(b) == rows_before
+    assert b.torn_tail == torn_before
+
+
+@pytest.mark.parametrize("lock_held", [False, True], ids=["lock-free", "lock-held"])
+@pytest.mark.parametrize("case", BAD_IDS, ids=lambda c: c[0])
+def test_c1h_reserve_refuses_an_invalid_id_before_any_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[str, object], lock_held: bool
+) -> None:
+    """Rule H: r0 reserved and completed at 0.20; with lock_held, r1 reserved (its lock held).
+    reserve(bad) -> ValueError (not "lock" while r1 holds the lock) with nothing changed and
+    bound exact; not poisoned. Control: lock-free -> reserve("r2") succeeds; lock-held -> r1
+    completes durably, then reserve("r2") succeeds; a fresh instance reloads every record
+    intact (torn_tail None) with exactly the valid ids."""
+    _, bad = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    expected: list[Row] = [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    if lock_held:
+        b.reserve("r1")
+        expected.append(("r1", ReservationState.RESERVED, None))
+        assert lock.exists()
+    else:
+        assert not lock.exists()
+    bound = b.bound()
+    assert bound == (Decimal("2.00") if lock_held else Decimal("1.50"))
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_bad_id_unchanged(b, bad, io, spy, tmp_path)
+    assert b.bound() == bound
+    assert _rows(b) == expected
+    assert lock.exists() is lock_held
+    if lock_held:
+        b.complete("r1", Decimal("0.20"))  # the holder is unaffected
+        expected[1] = ("r1", ReservationState.COMPLETED, Decimal("0.20"))
+    assert b.reserve("r2").state == ReservationState.RESERVED  # not poisoned
+    expected.append(("r2", ReservationState.RESERVED, None))
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _rows(reloaded) == expected
+
+
+def test_c1h_invalid_id_on_a_torn_ledger_is_value_error(tmp_path: Path) -> None:
+    """Order (rule H before rule B): on a torn ledger (r0's COMPLETED line half written) every
+    BAD_IDS value raises ValueError, not "ledger_torn", with no write / fsync and the file and
+    torn_tail unchanged; a valid fresh id then refuses "ledger_torn"."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    _, tail = _torn_completed(tmp_path, rates, "half")
+    ledger, _ = _paths(tmp_path)
+    data = ledger.read_bytes()
+    b, io = _io_budget(tmp_path, rates)
+    assert b.torn_tail == tail
+    for _, bad in BAD_IDS:
+        with pytest.raises(ValueError):
+            b.reserve(bad)  # type: ignore[arg-type]
+    assert io.io_calls() == 0
+    assert ledger.read_bytes() == data
+    assert b.torn_tail == tail
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r1")
+    assert exc.value.reason == TORN
+
+
+def test_c1h_invalid_id_on_a_poisoned_instance_is_value_error(tmp_path: Path) -> None:
+    """Order (rule H before the poison check): after a failed complete write poisoned the
+    instance, every BAD_IDS value raises ValueError, not "undurable", with no write / fsync,
+    the ledger and the retained lock unchanged; a valid fresh id then refuses "undurable"."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    io.fail = "write"
+    with pytest.raises(BudgetRefused) as exc0:
+        b.complete("r0", Decimal("0.73"))
+    assert exc0.value.reason == UNDURABLE
+    io.fail = None
+    before = ledger.read_bytes()
+    held = _lock_identity(lock)
+    calls = io.io_calls()
+    for _, bad in BAD_IDS:
+        with pytest.raises(ValueError):
+            b.reserve(bad)  # type: ignore[arg-type]
+    assert io.io_calls() == calls
+    assert ledger.read_bytes() == before
+    assert _lock_identity(lock) == held
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r1")
+    assert exc.value.reason == UNDURABLE
+
+
+def test_c1h_invalid_id_at_the_call_limit_is_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Order (rule H before lock and count): ten reservations recorded (each completed); every
+    BAD_IDS value raises ValueError, not "max_calls", with no write / fsync and no lock open or
+    removal; a valid fresh id then refuses "max_calls" and a recorded id "duplicate_id"."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    for i in range(10):
+        b.reserve(f"r{i}")
+        b.complete(f"r{i}", Decimal("0.20"))
+    before = ledger.read_bytes()
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    for _, bad in BAD_IDS:
+        with pytest.raises(ValueError):
+            b.reserve(bad)  # type: ignore[arg-type]
+    assert io.io_calls() == 0
+    assert spy == [], spy
+    assert ledger.read_bytes() == before
+    assert not lock.exists()
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r10")
+    assert exc.value.reason == "max_calls"
+    with pytest.raises(BudgetRefused) as exc2:
+        b.reserve("r3")
+    assert exc2.value.reason == DUP
+
+
+ODD_IDS: list[tuple[str, str]] = [
+    ("space", " "), ("padded", "  r 1 "), ("non-ascii", "caf\u00e9-r\u00f6"),
+    ("emoji", "\U0001f600"), ("quote-backslash", 'q"b\\s'), ("newline", "line\nbreak"),
+    ("tab", "a\tb"), ("nul", "a\x00b"), ("u2028", "a\u2028b"), ("lone-surrogate", "a\ud800b"),
+]
+
+
+@pytest.mark.parametrize("case", ODD_IDS, ids=lambda c: c[0])
+def test_c1h_every_non_empty_str_id_round_trips(
+    tmp_path: Path, case: tuple[str, str]
+) -> None:
+    """Rule H round trip (writer and schema agree): reserve(odd) succeeds and is not trimmed
+    or normalised; the RESERVED line is one physical line; complete(odd, 0.20) succeeds; a
+    fresh instance reloads with torn_tail None, the identical id and exact bound 1.50, refuses
+    reserve(odd) as "duplicate_id" and reserves a fresh id."""
+    _, rid = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, _ = _paths(tmp_path)
+    r = b.reserve(rid)
+    assert r.reservation_id == rid
+    data = ledger.read_bytes()
+    assert data.endswith(b"\n") and data.count(b"\n") == 1, data
+    assert _line(data)["reservation_id"] == rid
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _rows(reloaded) == [(rid, ReservationState.RESERVED, None)]
+    b.complete(rid, Decimal("0.20"))
+    data = ledger.read_bytes()
+    assert data.count(b"\n") == 2, data
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert _rows(reloaded) == [(rid, ReservationState.COMPLETED, Decimal("0.20"))]
+    assert reloaded.bound() == Decimal("1.50")  # 1.00 + max(0.20, worst 0.50)
+    with pytest.raises(BudgetRefused) as exc:
+        reloaded.reserve(rid)
+    assert exc.value.reason == DUP
+    assert reloaded.reserve("fresh").state == ReservationState.RESERVED
