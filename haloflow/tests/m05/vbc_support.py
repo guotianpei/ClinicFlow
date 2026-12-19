@@ -43,13 +43,26 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
 - Gateway commands are ONE flat JSON object: the call key `{"provider": "vapi", "org_id",
   "call_id", "clinic_id", "now"}` (`call_key()`), plus `"tool_call_id"` for ledger gateways
   (`tool_key()`), plus per gateway: claim `tool_name`, `digest`; finish `claim_token`,
-  `reply_text`; recovered `kind`, `reply_text`; end_done `kind`.
+  `reply_text`; recovered `claim_token`, `kind`, `reply_text`; recovery_attempt `claim_token`;
+  end_done `kind`.
 - Gateway returned values (the `value` of a successful `gw()` call):
   claim on a DONE row with the same digest `{"outcome": "REPLAY", "reply_text"}`;
   finish `{"outcome": "FINISHED"}` or `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`;
-  recovered `{"outcome": "RECOVERED" | "NOOP", "reply_text": <stored>}`.
+  recovered `{"outcome": "RECOVERED" | "NOOP", "reply_text": <stored>}` or
+  `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`;
+  recovery_attempt `{"outcome": "ATTEMPTED", "recovery_attempts": <the new count>}` or
+  `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`.
   Raised errors: P0001 `VBC_NOT_COMPLETE` / `VBC_PAYLOAD_MISMATCH` / `VBC_BINDING_CONFLICT`,
   P0002 `VBC_NOT_FOUND`. Other success values are not pinned by these files.
+- Recovery ownership is FENCED (`vbc_vapi` docstring rule 6): `recovered` and `recovery_attempt`
+  mutate only a RECOVERY_PENDING row whose CURRENT token equals the command's `claim_token`;
+  `recovered` then also needs kind `HANDOFF` (else P0001 VBC_NOT_COMPLETE, nothing changed). A
+  stale or foreign token RETURNS `VBC_FENCED` (never raised), whatever the kind, and changes
+  nothing (state, recovery_attempts, lease_until, claim_token, reply_text). `recovery_attempt`
+  with the current token adds 1 to `recovery_attempts` and keeps `claim_token` and `lease_until`.
+  The ONE token-independent case: `recovered` on a row already RECOVERED returns `NOOP` with the
+  stored reply whatever its token and changes nothing (completion is terminal);
+  `recovery_attempt` on a RECOVERED row returns `VBC_FENCED` with the stored reply.
 - Request digest: sha256 of canonical JSON `{"arguments", "name"}` (sorted keys, no spaces,
   ASCII) (`request_digest()`).
 """

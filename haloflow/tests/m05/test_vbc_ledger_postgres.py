@@ -1,5 +1,5 @@
 """vbc (connected booking P1a) replay ledger: frozen-candidate RED tests, design v1r3 C3 and 2b,
-section 3 rows R1-R3, R4, R4b, R4c, R4d, R4d2, R4e, R4h, R4f, R4g, R5-R8. SYNTHETIC ONLY.
+section 3 rows R1-R3, R4, R4b, R4c, R4d, R4d2, R4e, R4h, R4i, R4f, R4g, R5-R8. SYNTHETIC ONLY.
 
 RECOVERY_PENDING replay rule (lead decision on Codex F1; stated in full in the `vbc_vapi` module
 docstring): a RECOVERY_PENDING row carries a recovery lease (`claim_token`, `lease_until = now +
@@ -11,6 +11,10 @@ second attempt in the request). A WAIT re-claims every WAIT_POLL_S until BUDGET_
 the INJECTED clock, then HOLDING_TEXT with no effect; nothing is decided by the wall clock.
 `recovery_sweep` attempts only rows whose recovery lease has expired. BUDGET_S (15 s) < LEASE_S
 (30 s), so a replay that starts as the lease is taken exhausts its budget inside the lease.
+Recovery ownership is fenced (rule 6, Codex F1 on 5829988): `m05_vbc_recovered` and
+`m05_vbc_recovery_attempt` carry the attempt's `claim_token` and mutate only a RECOVERY_PENDING
+row holding that CURRENT token; a stale token RETURNS VBC_FENCED and changes nothing. The only
+token-independent case is a repeat `recovered` on a RECOVERED row (NOOP, stored reply).
 Rows observe WAIT through the gateway spy (`VbcGateways.calls`: at least two `m05_vbc_claim`
 calls while the task is still running), then advance the FakeClock past BUDGET_S; GUARD_S and
 PROMPT_S are real-time hang guards, never contract timings.
@@ -61,8 +65,11 @@ gateway raises P0001 "VBC skeleton" where the row expects a specific outcome.
   lease_until = death time + LEASE_S); a healthy replay WAITs (>= 2 claims, no handoff), and after
   the injected clock passes BUDGET_S returns HOLDING_TEXT (no promise) with the lease columns
   unchanged; a sweep inside the lease returns 0 with no handoff; after the lease the redelivery
-  (or the sweep) calls handoff once: RECOVERED with VB1's text, one reason, one item; the dead
-  recovery token is FENCED; a later replay returns the stored text. Red: SCAFFOLDING.
+  (or the sweep) calls handoff once: RECOVERED with VB1's text, one reason, one item; an
+  ordinary finish with the dead recovery token on the completed row is FENCED (stored reply); the
+  dead token's `recovered` is the terminal NOOP (stored reply, nothing changed) and its
+  `recovery_attempt` is FENCED, nothing changed; a later replay returns the stored text.
+  Red: SCAFFOLDING.
 - R4c[h2_fault] (Translator): H2 item fault armed: the 503 is NOT complete: HOLDING_TEXT at once,
   one handoff call, RECOVERY_PENDING, lease kept, reason recorded, done empty, 0 items,
   recovery_attempts 1; a replay inside that lease WAITs then HOLDING_TEXT after the injected
@@ -88,9 +95,23 @@ gateway raises P0001 "VBC skeleton" where the row expects a specific outcome.
   lease never calls handoff, is still WAITing after BUDGET_S + 1 s of REAL time (no wall-clock
   budget) and returns HOLDING_TEXT only after the injected clock passes BUDGET_S; after the lease
   a healthy replay converges: one handoff, RECOVERED, one item. Red: SCAFFOLDING.
-- R4f (gateway): m05_vbc_recovered with TEMPORARILY_UNAVAILABLE, HANDOFF_QUEUED (and other
-  non-predicate kinds) raises P0001 VBC_NOT_COMPLETE, row byte-unchanged; HANDOFF completes; a
-  repeat on RECOVERED is a no-op returning the stored reply. Red: SEMANTIC (message "VBC skeleton").
+- R4i[complete|not_complete] (Translator, concurrent, F1 fencing): recovery worker A takes the
+  recovery (token tA) and is HELD at `after_handoff_return` (its handoff returned HANDOFF, or for
+  not_complete raised: H1 lost before commit); A's lease expires on the FakeClock; worker B takes
+  the recovery (tB != tA, new lease) and is HELD there too, so the row is still RECOVERY_PENDING.
+  A resumes: its `m05_vbc_recovered` (complete) / `m05_vbc_recovery_attempt` (not_complete) is
+  FENCED: A gets HOLDING_TEXT, B's row unchanged (RECOVERY_PENDING, attempts 0, B's lease_until,
+  claim_token tB, reply NULL); then tA calls of BOTH gateways directly return VBC_FENCED and
+  change nothing, all BEFORE B is terminal. Current-token control: B resumes and completes with tB:
+  RECOVERED with VB1's text, exactly one item. Red: SCAFFOLDING.
+- R4f (gateway): with the row's CURRENT token, m05_vbc_recovered with TEMPORARILY_UNAVAILABLE,
+  HANDOFF_QUEUED (and other non-predicate kinds) raises P0001 VBC_NOT_COMPLETE, row
+  byte-unchanged; a STALE token returns VBC_FENCED (reply null) for recovered (HANDOFF and a
+  non-predicate kind) and for recovery_attempt, row byte-unchanged; current-token controls:
+  recovery_attempt ATTEMPTED (attempts 1, token and lease kept), then HANDOFF completes; a repeat
+  on RECOVERED with the old or a foreign token is a NOOP returning the stored reply, and
+  recovery_attempt there is VBC_FENCED with the stored reply, nothing changed.
+  Red: SEMANTIC (message "VBC skeleton").
 - R4g (Translator): recovery handoff while a VB1 booking is held at `after_intent`: HANDOFF_QUEUED
   is not complete (HOLDING_TEXT at once after one handoff call, RECOVERY_PENDING, attempts 1,
   0 items, session BOOKING); after the booking
@@ -104,8 +125,9 @@ gateway raises P0001 "VBC skeleton" where the row expects a specific outcome.
   stored, and its caller receives the stored reply. Red: SCAFFOLDING.
 - R7 (gateway): finish with a wrong token on CLAIMED, and a repeated finish on DONE: returned
   VBC_FENCED, row unchanged; the right token finishes. Red: SEMANTIC (P0001 VBC skeleton).
-- R8 (gateway): clinic B's claim (replay read and new claim), finish and recovered on clinic A's
-  ledger rows: P0002 VBC_NOT_FOUND, nothing changed, no row inserted; clinic A's control replays.
+- R8 (gateway): clinic B's claim (replay read and new claim), finish, recovered and
+  recovery_attempt (each with the row's real token) on clinic A's ledger rows: P0002
+  VBC_NOT_FOUND, nothing changed, no row inserted; clinic A's control replays.
   Red: SEMANTIC (P0001 VBC skeleton instead of P0002).
 
 Interface assumptions (the executable freeze reviews these):
@@ -705,11 +727,28 @@ def test_vbc_r4b_crash_after_recovery_pending_waits_then_converges(
         after = effects(install, sid, sim)
         assert (after["failures"], after["reasons"], after["done"], after["items"]) == (
             1, [REASON], [REASON], [(REASON, "")])
-        # the dead worker's recovery token is fenced
+        # an ordinary finish on the completed recovery row is FENCED (this is not the recovery
+        # mutation boundary: R4f / R4i fence those)
+        completed = ledger_json(install, call)
         fenced = w.gw(install, "finish", {**key(call, "tc-c"), "claim_token": dead_token,
                                           "reply_text": "late reply"})
         assert fenced["outcome"] == "success" and fenced["value"]["outcome"] == VBC_FENCED, fenced
         assert must_ledger(install, call, "tc-c")["reply_text"] == CALLBACK_TEXT
+        assert ledger_json(install, call) == completed
+        # the dead recovery worker's own completion on the RECOVERED row: the documented terminal
+        # case (rule 6), the stored reply whatever the token, nothing changed
+        late = w.gw(install, "recovered", {**key(call, "tc-c"), "claim_token": dead_token,
+                                           "kind": "HANDOFF", "reply_text": "late reply"})
+        assert late["outcome"] == "success", late
+        assert late["value"] == {"outcome": "NOOP", "reply_text": CALLBACK_TEXT}, late
+        assert ledger_json(install, call) == completed
+        # its failed-attempt update is FENCED and changes nothing either
+        late_attempt = w.gw(install, "recovery_attempt", {**key(call, "tc-c"),
+                                                          "claim_token": dead_token})
+        assert late_attempt["outcome"] == "success", late_attempt
+        assert late_attempt["value"] == {"outcome": VBC_FENCED,
+                                         "reply_text": CALLBACK_TEXT}, late_attempt
+        assert ledger_json(install, call) == completed
         # a later replay returns the stored text with no further handoff
         we = worker(install, sim, clock, name="we")
         assert await immediate(we, call, "tc-c", *VERIFY_WRONG) == CALLBACK_TEXT
@@ -949,34 +988,175 @@ def test_vbc_r4h_no_handoff_while_recovery_lease_live_and_no_wall_clock_budget(
     asyncio.run(scenario())
 
 
+# --- R4i -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("variant", ["complete", "not_complete"])
+def test_vbc_r4i_stale_recovery_worker_is_fenced_before_the_new_owner_completes(
+        install: Any, sim: Any, clock: v.FakeClock, variant: str) -> None:
+    """R4i[complete|not_complete] (Codex F1 on 5829988, rule 6). SCAFFOLDING at red
+    (Translator.handle raises NotImplementedError).
+
+    Recovery worker A takes the recovery (token tA) and is HELD at `after_handoff_return` (its
+    VB1 handoff returned HANDOFF, or for not_complete raised: H1 lost before commit). A's recovery
+    lease expires on the injected clock; worker B takes the recovery (tB) and is HELD at the same
+    point, so the row stays RECOVERY_PENDING under B. A resumes: the gateway that ends its attempt
+    (`recovered` / `recovery_attempt`) is FENCED, A's caller gets HOLDING_TEXT, and B's row is
+    unchanged; tA at BOTH gateways directly is FENCED with nothing changed. All of that is
+    asserted BEFORE B is terminal. Current-token control: B resumes and completes with tB."""
+    async def scenario() -> None:
+        call, sid = await crashed_verify(install, sim, clock)
+        pa, pb = VbcPauses(), VbcPauses()
+        pa.hold("after_handoff_return")
+        pb.hold("after_handoff_return")
+        a = worker(install, sim, clock, name="wrec-a", pause=pa)
+        b = worker(install, sim, clock, name="wrec-b", pause=pb)
+        if variant == "not_complete":
+            a.vb1_gws.plan[H1] = "before"         # A's handoff raises; nothing committed
+        tasks: list[asyncio.Task[str]] = []
+        try:
+            # worker A takes the recovery and is held after its handoff
+            t1 = clock()
+            tasks.append(asyncio.create_task(call_tool(a, call, "tc-c", *VERIFY_WRONG)))
+            await asyncio.wait_for(pa.reached("after_handoff_return"), 20)
+            assert handoff_calls(a) == 1
+            row = must_ledger(install, call, "tc-c")
+            assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
+                "RECOVERY_PENDING", 0, None)
+            assert row["lease_until"] == t1 + timedelta(seconds=LEASE_S)
+            token_a = row["claim_token"]
+            assert token_a is not None
+            fx = effects(install, sid, sim)
+            if variant == "complete":
+                assert (fx["reasons"], fx["done"], fx["items"]) == (
+                    [REASON], [REASON], [(REASON, "")])
+            else:
+                assert (fx["reasons"], fx["items"]) == ([], [])
+            # A's recovery lease expires while A is held; worker B takes the recovery
+            clock.advance(seconds=LEASE_S + 1)
+            t2 = clock()
+            tasks.append(asyncio.create_task(call_tool(b, call, "tc-c", *VERIFY_WRONG)))
+            await asyncio.wait_for(pb.reached("after_handoff_return"), 20)
+            assert handoff_calls(b) == 1
+            row = must_ledger(install, call, "tc-c")
+            assert (row["state"], row["recovery_attempts"], row["reply_text"]) == (
+                "RECOVERY_PENDING", 0, None)
+            token_b = row["claim_token"]
+            assert token_b not in (None, token_a)
+            assert row["lease_until"] == t2 + timedelta(seconds=LEASE_S)
+            owner_b, owner_json = held(row), ledger_json(install, call)
+            # A resumes: the gateway ending its attempt is FENCED; B's row is unchanged
+            pa.release("after_handoff_return")
+            out_a = await asyncio.wait_for(tasks[0], GUARD_S)
+            assert out_a == HOLDING_TEXT, out_a           # never stored, never a promise
+            ending = "m05_vbc_recovered" if variant == "complete" else "m05_vbc_recovery_attempt"
+            assert ending in a.vbc_gws.calls, a.vbc_gws.calls
+            assert handoff_calls(a) == 1                  # no second attempt in A's request
+            assert held(must_ledger(install, call, "tc-c")) == owner_b
+            assert ledger_json(install, call) == owner_json
+            assert not tasks[1].done()                    # B is still held: not terminal
+            # tA at BOTH recovery gateways directly: FENCED (returned), nothing changed
+            stale_key = w.tool_key(call, "tc-c", now=clock().isoformat())
+            for gateway, extra in (("recovered", {"kind": "HANDOFF",
+                                                  "reply_text": "stale completion"}),
+                                   ("recovery_attempt", {})):
+                out = w.gw(install, gateway, {**stale_key, "claim_token": token_a, **extra})
+                assert out["outcome"] == "success", (gateway, out)
+                assert out["value"] == {"outcome": VBC_FENCED, "reply_text": None}, (gateway, out)
+                assert held(must_ledger(install, call, "tc-c")) == owner_b, gateway
+                assert ledger_json(install, call) == owner_json, gateway
+            assert not tasks[1].done()
+            # current-token control: B resumes and completes with tB
+            pb.release("after_handoff_return")
+            out_b = await asyncio.wait_for(tasks[1], GUARD_S)
+        finally:
+            pa.release_all()
+            pb.release_all()
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+        assert out_b == CALLBACK_TEXT, out_b
+        row = must_ledger(install, call, "tc-c")
+        assert (row["state"], row["recovery_attempts"], row["reply_text"], row["claim_token"]) == (
+            "RECOVERED", 0, CALLBACK_TEXT, None)
+        fx = effects(install, sid, sim)
+        assert (fx["failures"], fx["reasons"], fx["done"], fx["items"]) == (
+            1, [REASON], [REASON], [(REASON, "")])
+        assert handoff_calls(a) + handoff_calls(b) == 2
+
+    asyncio.run(scenario())
+
+
 # --- R4f -----------------------------------------------------------------------------------------
 
 
 def test_vbc_r4f_recovered_refuses_non_predicate_kinds_and_repeat_is_noop(install: Any) -> None:
-    """R4f at the gateway. SEMANTIC at red (message "VBC skeleton" instead of VBC_NOT_COMPLETE)."""
-    call = new_call()
+    """R4f at the gateway. SEMANTIC at red (message "VBC skeleton" instead of VBC_FENCED /
+    VBC_NOT_COMPLETE).
+
+    F1 (rule 6): both recovery mutations carry the attempt's token. A stale token is a RETURNED
+    VBC_FENCED with nothing changed, whatever the kind; with the current token the predicate
+    still refuses non-HANDOFF kinds; the current-token controls mutate; a repeat on RECOVERED is
+    the one token-independent case (NOOP, stored reply)."""
+    call, token, stale = new_call(), str(uuid.uuid4()), str(uuid.uuid4())
     seed_call(install, call)
-    seed_tool(install, call, "tc-rp", "RECOVERY_PENDING", token=str(uuid.uuid4()))
+    seed_tool(install, call, "tc-rp", "RECOVERY_PENDING", token=token)
     before = ledger_json(install, call)
+    seeded = must_ledger(install, call, "tc-rp")
+    # a stale token: completion with HANDOFF is FENCED (returned, not raised), nothing changed
+    fenced = w.gw(install, "recovered", {**key(call, "tc-rp"), "claim_token": stale,
+                                         "kind": "HANDOFF", "reply_text": "stale completion"})
+    assert fenced["outcome"] == "success", fenced
+    assert fenced["value"] == {"outcome": VBC_FENCED, "reply_text": None}, fenced
+    assert ledger_json(install, call) == before
+    # the fence is checked whatever the kind
+    fenced_kind = w.gw(install, "recovered", {**key(call, "tc-rp"), "claim_token": stale,
+                                              "kind": "TEMPORARILY_UNAVAILABLE",
+                                              "reply_text": "not a promise"})
+    assert fenced_kind["outcome"] == "success", fenced_kind
+    assert fenced_kind["value"] == {"outcome": VBC_FENCED, "reply_text": None}, fenced_kind
+    assert ledger_json(install, call) == before
+    # a stale token's failed-attempt update is FENCED: attempts, lease and token unchanged
+    stale_attempt = w.gw(install, "recovery_attempt", {**key(call, "tc-rp"),
+                                                       "claim_token": stale})
+    assert stale_attempt["outcome"] == "success", stale_attempt
+    assert stale_attempt["value"] == {"outcome": VBC_FENCED, "reply_text": None}, stale_attempt
+    assert ledger_json(install, call) == before
+    # the current token: the handoff predicate still refuses every non-HANDOFF kind
     for kind in ("TEMPORARILY_UNAVAILABLE", "HANDOFF_QUEUED", "VERIFIED", "SESSION_ENDED",
                  "BOOKING_IN_PROGRESS"):
-        out = w.gw(install, "recovered", {**key(call, "tc-rp"), "kind": kind,
-                                          "reply_text": "not a promise"})
+        out = w.gw(install, "recovered", {**key(call, "tc-rp"), "claim_token": token,
+                                          "kind": kind, "reply_text": "not a promise"})
         assert (out["outcome"], out.get("sqlstate"), out.get("message")) == (
             "error", "P0001", VBC_NOT_COMPLETE), (kind, out)
         assert ledger_json(install, call) == before, kind
-    done = w.gw(install, "recovered", {**key(call, "tc-rp"), "kind": "HANDOFF",
-                                       "reply_text": CALLBACK_TEXT})
+    # current-token control: a failed attempt adds 1 and keeps the recovery lease
+    attempt = w.gw(install, "recovery_attempt", {**key(call, "tc-rp"), "claim_token": token})
+    assert attempt["outcome"] == "success", attempt
+    assert attempt["value"] == {"outcome": "ATTEMPTED", "recovery_attempts": 1}, attempt
+    row = must_ledger(install, call, "tc-rp")
+    assert (row["state"], row["recovery_attempts"], row["reply_text"], row["claim_token"],
+            row["lease_until"]) == ("RECOVERY_PENDING", 1, None, token, seeded["lease_until"])
+    # current-token control: HANDOFF completes
+    done = w.gw(install, "recovered", {**key(call, "tc-rp"), "claim_token": token,
+                                       "kind": "HANDOFF", "reply_text": CALLBACK_TEXT})
     assert done["outcome"] == "success", done
     assert done["value"] == {"outcome": "RECOVERED", "reply_text": CALLBACK_TEXT}, done
     row = must_ledger(install, call, "tc-rp")
     assert (row["state"], row["reply_text"], row["claim_token"]) == (
         "RECOVERED", CALLBACK_TEXT, None)
     after = ledger_json(install, call)
-    repeat = w.gw(install, "recovered", {**key(call, "tc-rp"), "kind": "HANDOFF",
-                                         "reply_text": "another text"})
-    assert repeat["outcome"] == "success", repeat
-    assert repeat["value"] == {"outcome": "NOOP", "reply_text": CALLBACK_TEXT}, repeat
+    # the terminal case: a repeat with the old or a foreign token is a NOOP with the stored reply
+    for repeat_token in (token, stale):
+        repeat = w.gw(install, "recovered", {**key(call, "tc-rp"), "claim_token": repeat_token,
+                                             "kind": "HANDOFF", "reply_text": "another text"})
+        assert repeat["outcome"] == "success", repeat
+        assert repeat["value"] == {"outcome": "NOOP", "reply_text": CALLBACK_TEXT}, repeat
+        assert ledger_json(install, call) == after
+    # a failed-attempt update on the completed row is FENCED, nothing changed
+    late = w.gw(install, "recovery_attempt", {**key(call, "tc-rp"), "claim_token": token})
+    assert late["outcome"] == "success", late
+    assert late["value"] == {"outcome": VBC_FENCED, "reply_text": CALLBACK_TEXT}, late
     assert ledger_json(install, call) == after
 
 
@@ -1162,7 +1342,8 @@ def test_vbc_r8_other_clinic_cannot_claim_read_or_finish(install: Any) -> None:
     seed_call(install, call)
     seed_tool(install, call, "tc-done", "DONE", reply="clinic A reply")
     seed_tool(install, call, "tc-claimed", "CLAIMED", token=token)
-    seed_tool(install, call, "tc-rp", "RECOVERY_PENDING", token=str(uuid.uuid4()))
+    rp_token = str(uuid.uuid4())
+    seed_tool(install, call, "tc-rp", "RECOVERY_PENDING", token=rp_token)
     before = ledger_json(install, call)
     attempts = {
         "claim-replay": ("claim", {**key(call, "tc-done", v.CLINIC_B), "tool_name": "verify",
@@ -1171,8 +1352,10 @@ def test_vbc_r8_other_clinic_cannot_claim_read_or_finish(install: Any) -> None:
                                 "digest": digest}),
         "finish": ("finish", {**key(call, "tc-claimed", v.CLINIC_B), "claim_token": token,
                               "reply_text": "clinic B"}),
-        "recovered": ("recovered", {**key(call, "tc-rp", v.CLINIC_B), "kind": "HANDOFF",
-                                    "reply_text": "clinic B"}),
+        "recovered": ("recovered", {**key(call, "tc-rp", v.CLINIC_B), "claim_token": rp_token,
+                                    "kind": "HANDOFF", "reply_text": "clinic B"}),
+        "recovery_attempt": ("recovery_attempt", {**key(call, "tc-rp", v.CLINIC_B),
+                                                  "claim_token": rp_token}),
     }
     for label, (gateway, command) in attempts.items():
         out = w.gw(install, gateway, command)

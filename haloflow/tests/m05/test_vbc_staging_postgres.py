@@ -21,19 +21,31 @@ semantic assertion is reachable; "SEMANTIC at red" means a skeleton gateway answ
 - S2 (A7 reconciliation after release): `staged.release_attribution()`, then
   `svc.reconcile(...)` returns "LINKED"; exactly one `m05_vbc_reconciliations` row linking op_id,
   clinic, the op's item_id and the simulator's one appointment_ref (r10_match MATCH on the stored
-  canonical), a 64-hex attr_digest and the probe record id; adapter `book` count 1; the op row is
-  byte-unchanged (still UNRESOLVED, same response bytes); the item row is byte-unchanged (evidence
-  linkage only, the obligation stays open). Red: SCAFFOLDING.
+  canonical), an attr_digest EQUAL to `expected_attr_digest(appt)` (the vbc_controlled docstring
+  definition, computed independently here) and unequal to every one-attribute-changed control and
+  to the ref-only / json-defaults serialisations, and the probe record id; adapter `book` count 1;
+  the op row is byte-unchanged (still UNRESOLVED, same response bytes); the item row is
+  byte-unchanged (evidence linkage only, the obligation stays open). Red: SCAFFOLDING.
 - S2g (gateway): on a real VB1 UNRESOLVED op (simulator faults, no staging) the controlled port's
   `m05_vbc_read_canonical` returns the op's state, stored canonical text and item id, and
-  `m05_vbc_reconcile` returns {"outcome": "LINKED"} and inserts the row; VB1 rows unchanged.
-  Red: SEMANTIC (P0001 VBC skeleton).
+  `m05_vbc_reconcile` (given the real matched digest) returns {"outcome": "LINKED"} and inserts
+  the row with that digest verbatim; VB1 rows unchanged. Red: SEMANTIC (P0001 VBC skeleton).
+- S2g-scope[same_clinic|other_clinic] (gateway, F3): read_canonical with clinic B paired with
+  clinic A's op is P0002 VBC_NOT_FOUND with no value and no canonical text / item id in the
+  answer; control: clinic A gets them. Red: SEMANTIC.
 - S3[zero|two] (driver): zero matches (inner book refused before write) and two matching records
   (a duplicate vendor record): `svc.reconcile` returns "UNKNOWN", no row, item unchanged.
   Red: SCAFFOLDING.
+- S3m[<r10 clause>] (driver, F2): exactly ONE record reaches the driver (`ScriptedList`, the
+  inner adapter's list bypassing the simulator's own filter) and it fails one r10_match clause:
+  "UNKNOWN", the controlled port never sends `m05_vbc_reconcile` (spy), no row, VB1 op / item /
+  stored response unchanged. Red: SCAFFOLDING.
+- S3x[match_first|match_last] (driver, F2): the list holds the match and an unrelated record:
+  "LINKED", reconcile sent exactly once with the match's ref and digest, one row. Red: SCAFFOLDING.
 - S3g[other_clinic|not_unresolved|foreign_item] (gateway): reconcile with clinic B, on a VERIFIED
-  op, or with an item of another session: P0002 VBC_NOT_FOUND, no row. S3g[duplicate]: a second
-  link for the same op_id is refused and the first row stays. Red: SEMANTIC.
+  op with ITS OWN item (VB1 LO5 `late_result_contradiction`, so only the UNRESOLVED predicate can
+  refuse), or with an item of another session: P0002 VBC_NOT_FOUND, no row. S3g[duplicate]: a
+  second link for the same op_id is refused and the first row stays. Red: SEMANTIC.
 - S4 (latch open): with nothing armed, a VB1 booking through the staged adapter is OP_BOOKED with
   the exact read-back confirmation; reads through the staged adapter equal the inner adapter's and
   reach it. Red: SCAFFOLDING.
@@ -100,6 +112,7 @@ import sys
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import UTC, timedelta
 from typing import Any, Final
 
 import m02_support
@@ -167,9 +180,16 @@ class ControlGateways:
     def __init__(self, inst: Any) -> None:
         self.inst = inst
         self.calls: list[str] = []
+        #: the spy: every (gateway without the m05_vbc_ prefix, command) in call order
+        self.commands: list[tuple[str, dict[str, Any]]] = []
+
+    def called(self, name: str) -> list[dict[str, Any]]:
+        """The commands sent to `m05_vbc_<name>`, in order."""
+        return [c for g, c in self.commands if g == name]
 
     async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(gateway)
+        self.commands.append((gateway.removeprefix("m05_vbc_"), dict(command)))
         out = await asyncio.to_thread(cgw, self.inst, gateway.removeprefix("m05_vbc_"), command)
         if out["outcome"] != "success":
             raise v.GatewayError(out.get("sqlstate"), out.get("message"))
@@ -181,13 +201,15 @@ class ControlGateways:
 
 
 def controlled(inst: Any, inner: Any, clock: v.FakeClock, *,
-               environ: dict[str, str] | None = None) -> Any:
+               environ: dict[str, str] | None = None,
+               control: ControlGateways | None = None) -> Any:
     from haloflow.m05.vbc_controlled import build_controlled_test_service
 
     try:
         return build_controlled_test_service(
             vb1_gateways=w.FaultGateways(inst), vbc_gateways=w.VbcGateways(inst),
-            control_gateways=ControlGateways(inst), inner=inner, settings=w.settings(),
+            control_gateways=ControlGateways(inst) if control is None else control,
+            inner=inner, settings=w.settings(),
             display_map=w.DISPLAY_MAP, clock=clock, worker_id="w1",
             environ=ENV_ON if environ is None else environ)
     except NotImplementedError as error:
@@ -316,6 +338,89 @@ class BookSnapshot:
         return await self._inner.book(*args, **kwargs)
 
 
+class ScriptedList:
+    """The reconcile driver's input seam (F2): delegates every adapter method to `inner`; once
+    `script` is set, `list_patient_appointments` returns EXACTLY those records (the simulator's
+    own patient/clinic/window filter is bypassed, so a deliberately wrong record really reaches
+    the driver) and records each call in `list_calls`."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.script: list[Any] | None = None
+        self.list_calls: list[tuple[Any, ...]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def list_patient_appointments(self, *args: Any, **kwargs: Any) -> Any:
+        if self.script is None:
+            return await self._inner.list_patient_appointments(*args, **kwargs)
+        self.list_calls.append((args, kwargs))
+        return list(self.script)
+
+
+# --- the attr_digest oracle (F2), computed independently of the implementation ------------------
+
+#: the vendor visit type the clinic-A binding maps VT-1 to (the one r10_match finds)
+VENDOR_VT: Final = "VVT-1"
+#: the matched attributes of vb_booking.r10_match's clauses, plus the appointment ref
+DIGEST_KEYS: Final = ("appointment_ref", "status", "practice_id", "patient_ref", "provider_id",
+                      "department_id", "location_id", "vendor_visit_type_id", "start_utc",
+                      "end_utc")
+
+
+def _z(instant: Any) -> str:
+    return str(instant.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def attr_evidence(appt: Any, vendor_visit_type_id: str = VENDOR_VT) -> dict[str, str]:
+    """The matched-attribute object of the vbc_controlled docstring, from the matched record."""
+    out = {"appointment_ref": appt.appointment_ref, "status": appt.status,
+           "practice_id": appt.practice_id, "patient_ref": appt.patient_ref,
+           "provider_id": appt.provider_id, "department_id": appt.department_id,
+           "location_id": appt.location_id, "vendor_visit_type_id": vendor_visit_type_id,
+           "start_utc": _z(appt.start_utc), "end_utc": _z(appt.end_utc)}
+    assert tuple(sorted(out)) == tuple(sorted(DIGEST_KEYS))
+    return out
+
+
+def expected_attr_digest(appt: Any, vendor_visit_type_id: str = VENDOR_VT) -> str:
+    """lowercase hex SHA-256 of the UTF-8 canonical JSON (sorted keys, compact separators,
+    ensure_ascii False) of `attr_evidence`."""
+    text = json.dumps(attr_evidence(appt, vendor_visit_type_id), sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def wrong_digests(appt: Any) -> dict[str, str]:
+    """Controls: the digest with ONE attribute changed (each key), plus the two near-miss
+    serialisations (ref alone; non-compact/unsorted json.dumps defaults)."""
+    later = timedelta(minutes=5)
+    changed = {"appointment_ref": replace(appt, appointment_ref=appt.appointment_ref + "-X"),
+               "status": replace(appt, status="inactive"),
+               "practice_id": replace(appt, practice_id=v.PRACTICE_B),
+               "patient_ref": replace(appt, patient_ref="P2"),
+               "provider_id": replace(appt, provider_id="PR-2"),
+               "department_id": replace(appt, department_id="D-AZ"),
+               "location_id": replace(appt, location_id="L-2"),
+               "start_utc": replace(appt, start_utc=appt.start_utc + later),
+               "end_utc": replace(appt, end_utc=appt.end_utc + later)}
+    out = {k: expected_attr_digest(a) for k, a in changed.items()}
+    out["vendor_visit_type_id"] = expected_attr_digest(appt, "VVT-2")
+    assert set(out) == set(DIGEST_KEYS)
+    out["ref_only"] = hashlib.sha256(appt.appointment_ref.encode("utf-8")).hexdigest()
+    out["json_defaults"] = hashlib.sha256(
+        json.dumps(attr_evidence(appt)).encode("utf-8")).hexdigest()
+    return out
+
+
+def assert_digest(recorded: str, appt: Any) -> None:
+    assert len(recorded) == 64 and set(recorded) <= set("0123456789abcdef"), recorded
+    assert recorded == expected_attr_digest(appt), (recorded, attr_evidence(appt))
+    for what, other in wrong_digests(appt).items():
+        assert other != recorded, f"the recorded digest equals the {what} control"
+
+
 # --- fixtures ------------------------------------------------------------------------------------
 
 
@@ -401,6 +506,7 @@ def test_vbc_s2_release_then_reconcile_links_one_appointment(install: Any, sim: 
                 r["probe_record_id"]) == (op, v.CLINIC_A, items_before[0]["item_id"],
                                           appt.appointment_ref, "probe-s2-1"), r
         assert len(r["attr_digest"]) == 64 and set(r["attr_digest"]) <= set("0123456789abcdef")
+        assert_digest(r["attr_digest"], appt)   # F2: the matched-attribute digest, with controls
         assert sim.calls["book"] == 1
         assert op_json(install, op) == op_before, "the VB1 op changed (it must stay UNRESOLVED)"
         assert v.stored_response(install, op) == reply.body
@@ -428,10 +534,12 @@ async def _unresolved_plain(install: Any, sim: Any, clock: v.FakeClock, cop: str
     return sid, op
 
 
-def _reconcile_cmd(op: str, item_id: str, ref: str, clinic: str = v.CLINIC_A) -> dict[str, Any]:
-    return {"clinic_id": clinic, "op_id": op, "item_id": item_id, "appointment_ref": ref,
-            "attr_digest": hashlib.sha256(ref.encode()).hexdigest(), "read_at": w.NOW,
-            "probe_record_id": "probe-gw-1", "now": w.NOW}
+def _reconcile_cmd(op: str, item_id: str, appt: Any, clinic: str = v.CLINIC_A) -> dict[str, Any]:
+    """The driver's command for `appt`, with the REAL attr_digest over its matched attributes
+    (the gateway stores the digest the caller supplies; S2g pins that it is stored verbatim)."""
+    return {"clinic_id": clinic, "op_id": op, "item_id": item_id,
+            "appointment_ref": appt.appointment_ref, "attr_digest": expected_attr_digest(appt),
+            "read_at": w.NOW, "probe_record_id": "probe-gw-1", "now": w.NOW}
 
 
 def test_vbc_s2g_read_canonical_and_reconcile_gateways(install: Any, sim: Any,
@@ -446,12 +554,36 @@ def test_vbc_s2g_read_canonical_and_reconcile_gateways(install: Any, sim: Any,
     val = read["value"]
     assert (val["op_id"], val["state"], val["canonical"], val["item_id"]) == (
         op, "UNRESOLVED", stored_canonical(install, op), item["item_id"]), val
-    out = cgw(install, "reconcile", _reconcile_cmd(op, item["item_id"], appt.appointment_ref))
+    out = cgw(install, "reconcile", _reconcile_cmd(op, item["item_id"], appt))
     assert out == {"outcome": "success", "value": {"outcome": "LINKED"}}, out
     rows = recon_rows(install, op)
     assert [(r["item_id"], r["appointment_ref"]) for r in rows] == [
         (item["item_id"], appt.appointment_ref)], rows
+    assert_digest(rows[0]["attr_digest"], appt)   # stored verbatim, the real matched digest
     assert op_json(install, op) == op_before and item_rows(install, sid) == [item]
+
+
+@pytest.mark.parametrize("case", ["same_clinic", "other_clinic"])
+def test_vbc_s2g_read_canonical_is_clinic_scoped(install: Any, sim: Any, clock: v.FakeClock,
+                                                 case: str) -> None:
+    """S2g-scope (F3). SEMANTIC at red (P0001 'VBC skeleton'): clinic B paired with clinic A's
+    op is refused P0002 VBC_NOT_FOUND and returns no canonical/item data; control: clinic A
+    returns them."""
+    sid, op = run(_unresolved_plain(install, sim, clock))
+    (item,) = item_rows(install, sid)
+    canonical = stored_canonical(install, op)
+    clinic = v.CLINIC_A if case == "same_clinic" else v.CLINIC_B
+    out = cgw(install, "read_canonical", {"clinic_id": clinic, "op_id": op, "now": w.NOW})
+    if case == "same_clinic":
+        assert out["outcome"] == "success", out
+        val = out["value"]
+        assert (val["op_id"], val["state"], val["canonical"], val["item_id"]) == (
+            op, "UNRESOLVED", canonical, item["item_id"]), val
+        return
+    assert (out.get("sqlstate"), out.get("message")) == ("P0002", "VBC_NOT_FOUND"), out
+    assert "value" not in out, out
+    leaked = json.dumps(out)
+    assert canonical not in leaked and item["item_id"] not in leaked, out
 
 
 # --- S3: no linkage on zero / two matches, and gateway refusals ----------------------------------
@@ -490,6 +622,97 @@ def test_vbc_s3_zero_or_two_matches_link_nothing(install: Any, sim: Any, clock: 
     run(go())
 
 
+def _nonmatch(appt: Any, clause: str) -> Any:
+    """`appt` (the real MATCH) with exactly one r10_match clause broken (vb_booking.py:782-791)."""
+    later = timedelta(minutes=5)
+    return {"status": lambda: replace(appt, status="inactive"),
+            "practice": lambda: replace(appt, practice_id=v.PRACTICE_B),
+            "patient": lambda: replace(appt, patient_ref="P2"),
+            "department_other_bound": lambda: replace(appt, department_id="D-AZ"),
+            "department_unbound": lambda: replace(appt, department_id="D-XX"),
+            "provider": lambda: replace(appt, provider_id="PR-2"),
+            "location": lambda: replace(appt, location_id="L-2"),
+            "visit_type": lambda: replace(appt, visit_type_ids=("VVT-2",)),
+            "start": lambda: replace(appt, start_utc=appt.start_utc + later),
+            "end": lambda: replace(appt, end_utc=appt.end_utc + later)}[clause]()
+
+
+#: one id per r10_match clause (vb_booking.py:782-791); the ref clause is skipped by the driver
+#: (it has no expected ref), `binding.department(...)` is implied by department equality with a
+#: bound canonical department, and the tz-aware check is implied by instant equality
+R10_CLAUSES: Final = ("status", "practice", "patient", "department_other_bound",
+                      "department_unbound", "provider", "location", "visit_type", "start", "end")
+
+
+@pytest.mark.parametrize("clause", R10_CLAUSES)
+def test_vbc_s3m_sole_nonmatching_record_links_nothing(install: Any, sim: Any,
+                                                       clock: v.FakeClock, clause: str) -> None:
+    """S3m (F2). SCAFFOLDING at red. Exactly ONE record reaches the driver, failing one
+    r10_match clause: "UNKNOWN", the reconcile gateway is never called, no row, and the VB1 op,
+    item and stored response are unchanged."""
+    src = ScriptedList(sim)
+    control = ControlGateways(install)
+    svc = controlled(install, src, clock, control=control)
+
+    async def go() -> None:
+        sid, op, reply = await _a7_staged(install, sim, svc)
+        _assert_s1_state(install, sim, sid, op, reply)
+        (appt,) = p1_active(sim)
+        op_before, items_before = op_json(install, op), item_rows(install, sid)
+        src.script = [_nonmatch(appt, clause)]
+        svc.staged.release_attribution()
+        out = await svc.reconcile(clinic_id=v.CLINIC_A, op_id=op, probe_record_id="probe-s3m")
+        assert out == "UNKNOWN", out
+        assert src.list_calls, "the scripted record never reached the driver"
+        assert control.called("reconcile") == [], control.commands
+        assert recon_rows(install) == []
+        assert op_json(install, op) == op_before
+        assert v.stored_response(install, op) == reply.body
+        assert item_rows(install, sid) == items_before
+        assert sim.calls["book"] == 1
+
+    run(go())
+
+
+@pytest.mark.parametrize("order", ["match_first", "match_last"])
+def test_vbc_s3x_one_match_among_unrelated_links_that_one(install: Any, sim: Any,
+                                                         clock: v.FakeClock, order: str) -> None:
+    """S3x (F2). SCAFFOLDING at red. The raw list has TWO entries: the real match and an
+    unrelated record of the same patient (another day, another ref, so it fails the start/end
+    clauses). Exactly one MATCH: "LINKED", reconcile called once with the match's ref and its
+    digest, one row."""
+    src = ScriptedList(sim)
+    control = ControlGateways(install)
+    svc = controlled(install, src, clock, control=control)
+
+    async def go() -> None:
+        sid, op, reply = await _a7_staged(install, sim, svc)
+        _assert_s1_state(install, sim, sid, op, reply)
+        (appt,) = p1_active(sim)
+        day = timedelta(days=1)
+        other = replace(appt, appointment_ref=appt.appointment_ref + "-OTHER",
+                        start_utc=appt.start_utc + day, end_utc=appt.end_utc + day)
+        op_before, items_before = op_json(install, op), item_rows(install, sid)
+        src.script = [appt, other] if order == "match_first" else [other, appt]
+        svc.staged.release_attribution()
+        out = await svc.reconcile(clinic_id=v.CLINIC_A, op_id=op, probe_record_id="probe-s3x")
+        assert out == "LINKED", out
+        assert src.list_calls and len(src.script) == 2
+        sent = control.called("reconcile")
+        assert [(c["appointment_ref"], c["attr_digest"]) for c in sent] == [
+            (appt.appointment_ref, expected_attr_digest(appt))], sent
+        rows = recon_rows(install)
+        assert [(r["op_id"], r["item_id"], r["appointment_ref"]) for r in rows] == [
+            (op, items_before[0]["item_id"], appt.appointment_ref)], rows
+        assert_digest(rows[0]["attr_digest"], appt)
+        assert rows[0]["attr_digest"] != expected_attr_digest(other)
+        assert op_json(install, op) == op_before
+        assert v.stored_response(install, op) == reply.body
+        assert item_rows(install, sid) == items_before
+
+    run(go())
+
+
 @pytest.mark.parametrize("case", ["other_clinic", "not_unresolved", "foreign_item", "duplicate"])
 def test_vbc_s3g_reconcile_gateway_refusals(install: Any, sim: Any, clock: v.FakeClock,
                                             case: str) -> None:
@@ -497,7 +720,7 @@ def test_vbc_s3g_reconcile_gateway_refusals(install: Any, sim: Any, clock: v.Fak
     sid, op = run(_unresolved_plain(install, sim, clock))
     (item,) = item_rows(install, sid)
     (appt,) = p1_active(sim)
-    good = _reconcile_cmd(op, item["item_id"], appt.appointment_ref)
+    good = _reconcile_cmd(op, item["item_id"], appt)
     if case == "duplicate":
         first = cgw(install, "reconcile", good)
         assert first == {"outcome": "success", "value": {"outcome": "LINKED"}}, first
@@ -509,16 +732,31 @@ def test_vbc_s3g_reconcile_gateway_refusals(install: Any, sim: Any, clock: v.Fak
     if case == "other_clinic":
         cmd = {**good, "clinic_id": v.CLINIC_B}
     elif case == "not_unresolved":
+        # F3: a COHERENT fixture - a VERIFIED op with ITS OWN item (same op, same session, same
+        # clinic), produced by unchanged VB1 (late CONFLICT on a VERIFIED op is LO5:
+        # `late_result_contradiction` for that op), so only the UNRESOLVED predicate can refuse
         svc = v.service(install, sim, clock)
 
-        async def booked() -> str:
+        async def booked() -> tuple[str, str]:
             s2 = await verified(svc)
             await book(svc, s2, await offer(svc, s2, "SLOT-NY-0002"), "op-ok")
-            return v.op_id_of(install, s2, "op-ok")
+            ok = v.op_id_of(install, s2, "op-ok")
+            lr = v.gw(install, "late_receive", {
+                "clinic_id": v.CLINIC_A, "session_id": s2, "op_id": ok, "worker_id": "w1",
+                "kind": "CONFLICT", "appointment_ref": None, "now": "2027-03-15T13:05:00Z"})
+            assert lr["outcome"] == "success", lr
+            await v.sweepers(install, sim, clock).sweep_late()
+            return s2, ok
 
-        ok_op = run(booked())
-        assert v.op_row(install, ok_op)["state"] == "VERIFIED"
-        cmd = {**good, "op_id": ok_op}
+        s2, ok_op = run(booked())
+        ok_row = v.op_row(install, ok_op)
+        assert ok_row["state"] == "VERIFIED", ok_row
+        (ok_item,) = item_rows(install, s2)
+        assert (ok_item["reason"], ok_item["op_id"]) == ("late_result_contradiction", ok_op), \
+            ok_item
+        (ok_appt,) = [a for a in p1_active(sim) if a.appointment_ref == ok_row["appointment_ref"]]
+        cmd = {**_reconcile_cmd(ok_op, ok_item["item_id"], ok_appt),
+               "probe_record_id": good["probe_record_id"]}
     else:
         s3, _op3 = run(_unresolved_plain(install, sim, clock, "op-3", "SLOT-NY-0002"))
         (other_item,) = item_rows(install, s3)

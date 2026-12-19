@@ -27,6 +27,21 @@ RECOVERY_PENDING replay rule (lead decision on Codex F1, e2ce091 review; refines
    before that lease expires.
 5. `recovery_sweep` attempts only RECOVERY_PENDING rows whose recovery lease has expired, taking
    the token as in 2; each attempt follows 3.
+6. Recovery ownership is FENCED at both recovery mutations (lead decision on Codex F1, 5829988
+   review). The attempt that took the recovery passes ITS token to the gateway that ends the
+   attempt: `m05_vbc_recovered(key, claim_token, kind, reply_text)` on HANDOFF, otherwise
+   `m05_vbc_recovery_attempt(key, claim_token)`. Each mutates the row only when it is
+   RECOVERY_PENDING AND `claim_token` is the row's CURRENT token; `m05_vbc_recovered` then also
+   requires kind `HANDOFF` (else P0001 VBC_NOT_COMPLETE, nothing changed). A stale or foreign
+   token (an attempt whose lease expired and was taken over under 2 or 5) RETURNS the status
+   `VBC_FENCED` (never raised; the `m05_vbc_finish` convention) whatever the kind, and changes
+   NOTHING: state, `recovery_attempts`, `lease_until`, `claim_token` and `reply_text` keep the new
+   owner's values. The fenced request's reply is the row's stored reply when the row is terminal,
+   otherwise HOLDING_TEXT; it is never stored. The ONLY token-independent case: a repeat
+   `m05_vbc_recovered` on a row that is already RECOVERED returns `NOOP` with the stored reply
+   whatever token it carries and changes nothing (completion is terminal and monotonic; this is
+   not recovery-worker fencing). `m05_vbc_recovery_attempt` on a RECOVERED row is VBC_FENCED.
+   VB1's own `handoff` is idempotent per session and reason; fencing protects the vbc row only.
 
 Payload mismatch (Codex F3): when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH the model-facing
 result is `vbc_contract.MISMATCH_TEXT`, never the row's stored reply; no VB1 call is made and the

@@ -76,7 +76,8 @@ PAUSE_POINTS: Final = (
     "after_effect",
     # claim moved an expired CLAIMED row to RECOVERY_PENDING, VB1 handoff not yet called
     "after_recovery_pending",
-    # the recovery VB1 handoff RETURNED, m05_vbc_recovered not yet called
+    # the recovery VB1 handoff RETURNED (any kind) or raised, neither m05_vbc_recovered nor
+    # m05_vbc_recovery_attempt yet called
     "after_handoff_return",
     # bind committed for an end signal, m05_vbc_end_begin not yet called
     "before_end_begin",
