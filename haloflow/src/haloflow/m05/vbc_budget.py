@@ -1,4 +1,4 @@
-"""Connected booking P1 (VBC): the call budget. RED SKELETON.
+"""Connected booking P1 (VBC): the call budget.
 
 Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C6 (R7).
 
@@ -280,13 +280,15 @@ REFUSE_UNDURABLE, whatever the id.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Final, NoReturn
 
 __all__ = [
     "CAP", "MAX_CALLS", "RATE_CEILING_PER_MINUTE", "REFUSE_CAP", "REFUSE_COUNT",
@@ -318,6 +320,10 @@ REFUSE_NOT_RESERVED: Final = "not_reserved"
 #: gone or replaced (rule G).
 REFUSE_NOT_OWNER: Final = "not_owner"
 
+#: The record schema's amount grammar (lead decision 2026-12-18).
+_AMOUNT_RE: Final = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
+_TERMINAL_MARKS: Final = frozenset({"INCONCLUSIVE", "UNRESOLVED"})
+
 
 class ReservationState(StrEnum):
     RESERVED = "RESERVED"
@@ -336,6 +342,24 @@ class BudgetRefused(Exception):
         self.reason = reason
 
 
+def _valid_amount_value(value: object, *, ceiling: Decimal | None) -> bool:
+    if not isinstance(value, Decimal) or not value.is_finite() or value.is_signed():
+        return False
+    return ceiling is None or value <= ceiling
+
+
+def _validate_rates(per_minute: object, fixed: object) -> None:
+    """C5: a non-empty mapping of finite, non-negative Decimal rates up to the ceiling and a
+    finite, non-negative Decimal fixed charge; RatesError otherwise."""
+    if not isinstance(per_minute, Mapping) or not per_minute:
+        raise RatesError("per-minute rates missing")
+    if not _valid_amount_value(fixed, ceiling=None):
+        raise RatesError("fixed charge must be a finite, non-negative Decimal")
+    for name, rate in per_minute.items():
+        if not _valid_amount_value(rate, ceiling=RATE_CEILING_PER_MINUTE):
+            raise RatesError(f"rate {name!r} missing, invalid or above the ceiling")
+
+
 @dataclass(frozen=True)
 class Rates:
     """Per-minute component rates and fixed charges (number rental up to release), all Decimal."""
@@ -346,7 +370,13 @@ class Rates:
     @classmethod
     def parse(cls, per_minute: Mapping[str, object], fixed: object) -> Rates:
         """Validate and build; raises RatesError."""
-        raise NotImplementedError("VBC skeleton")
+        _validate_rates(per_minute, fixed)
+        checked: dict[str, Decimal | None] = {}
+        for name, rate in per_minute.items():
+            assert isinstance(rate, Decimal)  # validated above
+            checked[name] = rate
+        assert isinstance(fixed, Decimal)
+        return cls(checked, fixed)
 
 
 @dataclass(frozen=True)
@@ -355,6 +385,106 @@ class Reservation:
     state: ReservationState
     worst_case: Decimal
     final_cost: Decimal | None = None
+
+
+class _BadRecord(ValueError):
+    """A ledger line that is not a valid record (rule B)."""
+
+
+def _is_id(value: object) -> bool:
+    """Rule H: exactly a str (no subclass), non-empty, no surrogate code point."""
+    return (
+        type(value) is str
+        and value != ""
+        and not any(0xD800 <= ord(c) <= 0xDFFF for c in value)
+    )
+
+
+def _reject_float(text: str) -> NoReturn:
+    raise _BadRecord(f"JSON number {text!r} is not an amount")
+
+
+def _reject_constant(text: str) -> NoReturn:
+    raise _BadRecord(f"JSON constant {text!r} is not an amount")
+
+
+def _amount(value: object) -> Decimal:
+    """The amount grammar: a JSON string matching _AMOUNT_RE in full."""
+    if type(value) is not str or not _AMOUNT_RE.fullmatch(value):
+        raise _BadRecord("amount outside the grammar")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:  # unreachable for a grammar match; fail closed anyway
+        raise _BadRecord("amount") from exc
+    if not amount.is_finite() or amount.is_signed():
+        raise _BadRecord("amount must be finite and not signed")
+    return amount
+
+
+def _render(amount: Decimal) -> str:
+    """Writers render amounts with format(d, "f") (the grammar form; str() may give "5E+1")."""
+    return format(amount, "f")
+
+
+def _parse_record(segment: bytes) -> tuple[Reservation, str]:
+    """(the record, its raw worst_case string); _BadRecord for anything invalid."""
+    try:
+        text = segment.decode("utf-8")
+        obj = json.loads(text, parse_float=_reject_float, parse_int=_reject_float,
+                         parse_constant=_reject_constant)
+    except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        raise _BadRecord("not a JSON record") from exc
+    if not isinstance(obj, dict):
+        raise _BadRecord("not a JSON object")
+    rid = obj.get("reservation_id")
+    if not _is_id(rid):
+        raise _BadRecord("reservation_id")
+    assert isinstance(rid, str)
+    raw_state = obj.get("state")
+    if type(raw_state) is not str or raw_state not in ReservationState.__members__:
+        raise _BadRecord("state")
+    state = ReservationState(raw_state)
+    if "worst_case" not in obj or "final_cost" not in obj:
+        raise _BadRecord("worst_case / final_cost key missing")
+    raw_worst = obj["worst_case"]
+    worst = _amount(raw_worst)
+    assert isinstance(raw_worst, str)
+    final: Decimal | None = None
+    if state == ReservationState.COMPLETED:
+        final = _amount(obj["final_cost"])
+    elif obj["final_cost"] is not None:
+        raise _BadRecord("final_cost on a non-COMPLETED record")
+    return Reservation(rid, state, worst, final), raw_worst
+
+
+def _load(path: Path) -> tuple[dict[str, Reservation], bytes | None]:
+    """Rule B: (the reservations of the valid prefix, the raw tail from the first bad or
+    incomplete record to end of file, or None when the ledger is intact). Read-only."""
+    data = path.read_bytes() if path.exists() else b""
+    rows: dict[str, Reservation] = {}
+    raw_worst: dict[str, str] = {}
+    pos = 0
+    while pos < len(data):
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            return rows, data[pos:]  # incomplete final record
+        try:
+            record, worst = _parse_record(data[pos:nl])
+            prev = rows.get(record.reservation_id)
+            if record.state == ReservationState.RESERVED:
+                if prev is not None:
+                    raise _BadRecord("rule D: a RESERVED record repeats an id")
+                raw_worst[record.reservation_id] = worst
+            else:
+                if prev is None or prev.state != ReservationState.RESERVED:
+                    raise _BadRecord("transition without an open RESERVED record")
+                if worst != raw_worst[record.reservation_id]:
+                    raise _BadRecord("transition worst_case differs from the RESERVED record")
+        except _BadRecord:
+            return rows, data[pos:]
+        rows[record.reservation_id] = record
+        pos = nl + 1
+    return rows, None
 
 
 class Budget:
@@ -374,16 +504,51 @@ class Budget:
         write: Callable[[int, bytes], int] = os.write,
         fsync: Callable[[int], None] = os.fsync,
     ) -> None:
-        raise NotImplementedError("VBC skeleton")
+        _validate_rates(rates.per_minute, rates.fixed)
+        self._ledger = ledger_path
+        self._lock = lock_path
+        self._rates = rates
+        self._write = write
+        self._fsync = fsync
+        self._poisoned = False
+        #: rule G: id -> (st_dev, st_ino) of the lock this instance created for it
+        self._owned: dict[str, tuple[int, int]] = {}
+        self._rows, self._tail = _load(ledger_path)
+
+    # ------------------------------------------------------------------ read side
 
     def worst_case(self) -> Decimal:
         """`WORST_CASE_MINUTES` x the sum of per-minute rates."""
-        raise NotImplementedError("VBC skeleton")
+        total = Decimal(0)
+        for rate in self._rates.per_minute.values():
+            assert rate is not None  # validated by the constructor
+            total += rate
+        return WORST_CASE_MINUTES * total
 
     def bound(self) -> Decimal:
         """Fixed charges plus every recorded reservation, as in C6 (without a new one);
         raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
-        raise NotImplementedError("VBC skeleton")
+        self._check_torn()
+        total = self._rates.fixed
+        for r in self._rows.values():
+            if r.state == ReservationState.COMPLETED and r.final_cost is not None:
+                total += max(r.worst_case, r.final_cost)
+            else:
+                total += r.worst_case
+        return total
+
+    def reservations(self) -> list[Reservation]:
+        """Recorded reservations; on a torn ledger only those of the complete valid records
+        before the first bad one (rule B, read-only)."""
+        return list(self._rows.values())
+
+    @property
+    def torn_tail(self) -> bytes | None:
+        """Raw ledger bytes from the first bad or incomplete record to end of file; None when
+        the ledger is intact (rule B, read-only)."""
+        return self._tail
+
+    # ------------------------------------------------------------------ write side
 
     def reserve(self, reservation_id: str) -> Reservation:
         """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
@@ -395,7 +560,45 @@ class Budget:
         REFUSE_LEDGER_TORN / REFUSE_DUPLICATE_ID with the own lock removed, rule D stale views;
         REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
         poisoned)."""
-        raise NotImplementedError("VBC skeleton")
+        if not _is_id(reservation_id):
+            raise ValueError(
+                "reservation id must be exactly a non-empty str without surrogate code points"
+            )
+        rid = reservation_id
+        self._check_torn()
+        self._check_poison()
+        if rid in self._rows:  # rule D on the instance's view, before the lock
+            raise BudgetRefused(REFUSE_DUPLICATE_ID)
+        try:
+            fd = os.open(self._lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            raise BudgetRefused(REFUSE_LOCK) from None
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        identity = (st.st_dev, st.st_ino)
+        try:
+            # rule D stale views: decide on a re-read of the file under the lock
+            self._rows, self._tail = _load(self._ledger)
+            self._check_torn()
+            if rid in self._rows:
+                raise BudgetRefused(REFUSE_DUPLICATE_ID)
+            if len(self._rows) >= MAX_CALLS:
+                raise BudgetRefused(REFUSE_COUNT)
+            if self.bound() + self.worst_case() > CAP:
+                raise BudgetRefused(REFUSE_CAP)
+        except BaseException:
+            os.unlink(self._lock)
+            raise
+        reservation = Reservation(rid, ReservationState.RESERVED, self.worst_case())
+        try:
+            self._append(reservation, lock_created=True)
+        except OSError as exc:
+            self._fail(reservation, exc)
+        self._rows[rid] = reservation
+        self._owned[rid] = identity
+        return reservation
 
     def complete(self, reservation_id: str, final_cost: Decimal) -> None:
         """RESERVED -> COMPLETED with a final Decimal cost: write + fsync, then release the lock
@@ -406,7 +609,14 @@ class Budget:
         unless this instance reserved the id and the lock keeps its identity, rule G;
         REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
         poisoned)."""
-        raise NotImplementedError("VBC skeleton")
+        if (
+            type(final_cost) is not Decimal
+            or not final_cost.is_finite()
+            or final_cost.is_signed()
+            or not _AMOUNT_RE.fullmatch(_render(final_cost))
+        ):
+            raise ValueError("final cost must be a finite, not signed Decimal")
+        self._finish(reservation_id, ReservationState.COMPLETED, final_cost)
 
     def mark(self, reservation_id: str, state: ReservationState) -> None:
         """RESERVED -> INCONCLUSIVE or UNRESOLVED: write + fsync, then release the lock
@@ -416,15 +626,99 @@ class Budget:
         this instance reserved the id and the lock keeps its identity, rule G;
         REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
         poisoned)."""
-        raise NotImplementedError("VBC skeleton")
+        if not isinstance(state, ReservationState) or state.value not in _TERMINAL_MARKS:
+            raise ValueError("mark state must be INCONCLUSIVE or UNRESOLVED")
+        self._finish(reservation_id, state, None)
 
-    def reservations(self) -> list[Reservation]:
-        """Recorded reservations; on a torn ledger only those of the complete valid records
-        before the first bad one (rule B, read-only)."""
-        raise NotImplementedError("VBC skeleton")
+    # ------------------------------------------------------------------ internals
 
-    @property
-    def torn_tail(self) -> bytes | None:
-        """Raw ledger bytes from the first bad or incomplete record to end of file; None when
-        the ledger is intact (rule B, read-only)."""
-        raise NotImplementedError("VBC skeleton")
+    def _check_torn(self) -> None:
+        if self._tail is not None:
+            raise BudgetRefused(REFUSE_LEDGER_TORN)
+
+    def _check_poison(self) -> None:
+        if self._poisoned:
+            raise BudgetRefused(REFUSE_UNDURABLE)
+
+    def _lookup(self, reservation_id: object) -> Reservation | None:
+        """Rules F / H: a value whose type is not exactly str is never a recorded id; it is
+        never hashed or compared as a key."""
+        if type(reservation_id) is not str:
+            return None
+        return self._rows.get(reservation_id)
+
+    def _finish(self, reservation_id: object, state: ReservationState,
+                final_cost: Decimal | None) -> None:
+        self._check_torn()
+        self._check_poison()
+        old = self._lookup(reservation_id)
+        if old is None or old.state != ReservationState.RESERVED:
+            raise BudgetRefused(REFUSE_NOT_RESERVED)
+        rid = old.reservation_id
+        self._check_owner(rid)
+        new = Reservation(rid, state, old.worst_case, final_cost)
+        try:
+            self._append(new, lock_created=False)
+        except OSError as exc:
+            self._fail(new, exc)
+        self._rows[rid] = new
+        del self._owned[rid]  # rule G: ownership ends with the durable transition
+        os.unlink(self._lock)
+
+    def _check_owner(self, rid: str) -> None:
+        """Rule G: this instance reserved rid AND the lock file still has that identity."""
+        identity = self._owned.get(rid)
+        if identity is not None:
+            try:
+                st = os.stat(self._lock)
+            except FileNotFoundError:
+                pass
+            else:
+                if (st.st_dev, st.st_ino) == identity:
+                    return
+        raise BudgetRefused(REFUSE_NOT_OWNER)
+
+    def _sync_dir(self, path: Path) -> None:
+        """Rule C: fsync(dir_fd) through the seam on os.open(directory, O_RDONLY)."""
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            self._fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _append(self, reservation: Reservation, *, lock_created: bool) -> None:
+        """One write of the full line, then fsync of the ledger fd; directory fsyncs for every
+        entry created in this operation precede the write (rule C). Raises OSError on any
+        failure, a short write included (rule A: never retried)."""
+        line = (json.dumps({
+            "reservation_id": reservation.reservation_id,
+            "state": reservation.state.value,
+            "worst_case": _render(reservation.worst_case),
+            "final_cost": (None if reservation.final_cost is None
+                           else _render(reservation.final_cost)),
+        }) + "\n").encode("utf-8")
+        pending: list[Path] = [self._lock] if lock_created else []
+        try:
+            fd = os.open(self._ledger, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(self._ledger, os.O_WRONLY | os.O_APPEND)
+        else:
+            pending.append(self._ledger)
+        try:
+            synced: set[Path] = set()
+            for path in pending:
+                if path.parent not in synced:
+                    self._sync_dir(path)
+                    synced.add(path.parent)
+            written = self._write(fd, line)
+            if written != len(line):
+                raise OSError(f"short ledger write: {written} of {len(line)} bytes")
+            self._fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _fail(self, conservative: Reservation, exc: OSError) -> NoReturn:
+        """Durability rule: poison, keep the lock, count the failed operation conservatively."""
+        self._poisoned = True
+        self._rows[conservative.reservation_id] = conservative
+        raise BudgetRefused(REFUSE_UNDURABLE, str(exc)) from exc
