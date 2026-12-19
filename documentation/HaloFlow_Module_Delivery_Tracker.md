@@ -8,12 +8,13 @@ Last updated: 2026-12-19 (**Step A SH-H1 M3 merged** — PR #150: synthetic `fre
 
 | PR | Merged | Merge commit | Content |
 |---|---|---|---|
-| #150 | 12-19 08:58 | `4d8ec61` [50495934640, in progress at writing] | **Step A SH-H1 M3.** `fresh_phone` draws from a process-local unique allocator over the reserved synthetic range +1555 2000000–4999999 instead of random draws that could collide across pytest-xdist workers (SH-H1 finding M3). |
-| #151 | 12-19 08:58 | `a761a99` [50495957368, in progress at writing] | This tracker, 2026-12-18 paragraph |
+| #150 | 12-19 08:58 | `4d8ec61` [50495934640, success] | **Step A SH-H1 M3.** `fresh_phone` draws from a process-local unique allocator over the reserved synthetic range +1555 2000000–4999999 instead of random draws that could collide across pytest-xdist workers (SH-H1 finding M3). |
+| #151 | 12-19 08:58 | `a761a99` [50495957368, success] | This tracker, 2026-12-18 paragraph |
 
 - **Owner basis:** the 2026-10-25 delegation; Rachel merged both PRs.
 - **Step A review line:** proposal v1r2 aligned and tests-first frozen by Codex (`codex_stepA-shh1-m3-v1r2-freeze-2026-12-18.md`, tests at `8e81a69`); green v1r2 at `5495e3d` accepted (Codex `564c2de7`, `codex_stepA-shh1-m3-v1r2-acceptance.md`). PR CI: exact-head FULL `workflow_dispatch` run 50384983681 and the ready-triggered FULL `pull_request` run 50430896798, both success with `verify-m01-all` (`ci_identity: 9 FULL records match resolve`).
 - **Evidence:** `Work Session 2026-12-06/claude_stepA-shh1-m3-green-v1r2-2026-12-18.md` and `claude_stepA-evidence/shh1-m3/` (bundle, red / green runs, `ci-5495e3d/`, `ci-ready-50430896798/`).
+- **Main CI:** push runs 50495934640 (`4d8ec61`) and 50495957368 (`a761a99`) both completed / success on attempt 1, every required job succeeded (`pt-equivalence` and the advisory scoped job skipped by design); captured in `claude_stepA-evidence/shh1-m3/ci-main-a761a99/`.
 - **Limits carried:** unchanged from the 2026-12-18 paragraph, minus SH-H1 M3 (now fixed); the F4-sys follow-ups, the C12 cosmetic follow-up, the CP7b timing note and the VB1 limits remain.
 - **In progress (not on main):** Connected voice booking P1a (vbc, branch `feat/vbc-connected-booking-p1`): tests-first RED at `440510a` is the freeze candidate; Codex has aligned every budget correction (rules A–H, record schema, id domain, exact-`str` ids) and is completing its package-wide review before the freeze. Green preparation is on `feat/vbc-p1a-green-prep` (not evidence until the freeze). Synthetic only; no connected or external operation is authorized.
 - **Open and holds:** unchanged from the 2026-12-05 paragraph below. **Open PRs:** #36 and #79 (drafts, do not merge).
