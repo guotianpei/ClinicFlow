@@ -44,9 +44,30 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   "call_id", "clinic_id", "now"}` (`call_key()`), plus `"tool_call_id"` for ledger gateways
   (`tool_key()`), plus per gateway: claim `tool_name`, `digest`; finish `claim_token`,
   `reply_text`; recovered `claim_token`, `kind`, `reply_text`; recovery_attempt `claim_token`;
-  end_done `kind`.
+  end_done `kind`; publish_offers `claim_token`, `offers` (below).
+- Offer publication (lead decision on Codex F2, d9d47dc review; `vbc_vapi` docstring rule 7):
+  `m05_vbc_publish_offers(jsonb)` with the command
+  `{**tool_key, "claim_token": <uuid>, "offers": [{"handle": <raw VB1 handle>, "fields": <VB1's
+  seven BOOK_FIELDS of the offer>, "display_text": "<when> <with ...> <at ...>"}, ...]}` (VB1's
+  offer order, at least one offer). It is ONE transaction under the binding row's FOR UPDATE lock
+  and the ledger row's token check: option numbers `next_option_no .. next_option_no+n-1` in
+  list order, `next_option_no += n`, `offer_generation += 1`, one `m05_vbc_offer_choices` row
+  per offer (generation = the new generation, `handle`, `fields`, `display_text` as given), and
+  the ledger row CLAIMED -> DONE with `reply_text` = the options joined by one space, each
+  "Option {option_no}: {display_text}." (the gateway composes it, because only it knows the
+  numbers), `claim_token` NULL. Success returns `{"outcome": "PUBLISHED", "generation": <new>,
+  "option_nos": [...], "reply_text": <stored>}`. A stale or foreign token (the row is not
+  CLAIMED under that token: re-claimed, RECOVERY_PENDING, DONE or RECOVERED) RETURNS
+  `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}` (never raised, the `finish`
+  convention) and changes NOTHING: no option row, `next_option_no` and `offer_generation`
+  unchanged, the ledger row unchanged. The gateway does not consult VB1 tables (the handle is
+  stored as given). For an availability whose VB1 reply is OFFERS, `publish_offers` IS the
+  finish: `m05_vbc_finish` is never called for that tool call; a non-OFFERS availability reply
+  is finished by `m05_vbc_finish` and publishes nothing.
 - Gateway returned values (the `value` of a successful `gw()` call):
   claim on a DONE row with the same digest `{"outcome": "REPLAY", "reply_text"}`;
+  publish_offers `{"outcome": "PUBLISHED", ...}` or `{"outcome": "VBC_FENCED", "reply_text"}`
+  (above);
   finish `{"outcome": "FINISHED"}` or `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`;
   recovered `{"outcome": "RECOVERED" | "NOOP", "reply_text": <stored>}` or
   `{"outcome": "VBC_FENCED", "reply_text": <stored | null>}`;

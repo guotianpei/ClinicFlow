@@ -2,7 +2,8 @@
 conversational tools, availability with monotonic option numbers and `offer_generation`, atomic
 `m05_vbc_publish_offers`, `book(option)` resolved at claim into the immutable `resolved_payload`,
 replay, the model reply, several tool calls in one request and the 15 s request-wide budget, the
-display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T4, T5, T6. SYNTHETIC ONLY.
+display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T3d, T3e, T3f, T4, T5, T6.
+SYNTHETIC ONLY.
 
 Every row drives `Translator.handle` with Vapi-shaped `tool-calls` messages (the shared builders of
 `vbc_support`) over the REAL, UNCHANGED VB1 `VoiceBookingService` and the VB1 simulator, on a
@@ -18,14 +19,16 @@ Seams: worker death is `vbc_support.VbcPauses.kill("after_effect")` (the VB1 cal
 effects committed, finish / publish not yet called); lease expiry and the request budget run on
 the injected `vb1_support.FakeClock` only (no row waits 15 s or 30 s in real time). The T5 request
 is bounded by a 10 s REAL timeout after the injected clock passes the budget, so a budget measured
-in real time fails the row instead of passing slowly.
+in real time fails the row instead of passing slowly. T3d/T3e add a TEST-INSTALLED PostgreSQL
+trigger (created by the admin login, scoped by WHEN to the row's call, dropped by the row; never
+part of the product schema) as the in-transaction publication fault / barrier seam.
 
-Case ids, what each asserts, and the expected red outcome. Every row is SCAFFOLDING at red:
-`Translator.handle` raises NotImplementedError("VBC skeleton") at the first call (reported by
-`vbc_support.handle` as "SCAFFOLDING at red"), before any semantic assertion is reachable. No row
-here can fail meaningfully at red without pinning a NEW gateway command shape (claim-time option
-resolution and `m05_vbc_publish_offers` are not in the shared contract); those stay
-Translator-level and are left to the gateway files.
+Case ids, what each asserts, and the expected red outcome. Every row except the T3f gateway row is
+SCAFFOLDING at red: `Translator.handle` raises NotImplementedError("VBC skeleton") at the first
+call (reported by `vbc_support.handle` as "SCAFFOLDING at red"), before any semantic assertion is
+reachable. The `m05_vbc_publish_offers` command shape is now pinned in the shared contract
+(`vbc_support`, lead decision on Codex F2), so the T3f gateway row calls it directly and is
+SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
 - T1 lookup -> VERIFY_PROMPT_TEXT, verify -> VERIFIED_TEXT (session VERIFIED), availability ->
   options 1-3 (generation 1, next_option_no 4, fields = the minted VB1 offers' book fields, the
   exact option text, no handle or id in the reply), book(2) -> exactly the slot of option 2 (the
@@ -49,7 +52,26 @@ Translator-level and are left to the gateway files.
   next_option_no 1, ledger CLAIMED with no reply; the redelivery after the lease does NOT
   re-execute (no mint, no search) and follows the non-book rule: RECOVERY_PENDING then VB1
   handoff(staff_request) -> RECOVERED with VB1's callback text, one item; still no mapping, so a
-  later book(1) is LATEST_TEXT with no VB1 book call. Red: SCAFFOLDING.
+  later book(1) is LATEST_TEXT with no VB1 book call. T3c is the BEFORE-publication crash case
+  only; T3d-T3f cover the publication itself (Codex F2). Red: SCAFFOLDING.
+- T3d[fault_on_ledger_reply | fault_on_second_option] the publication fails AFTER some of its
+  writes (a test-installed trigger raises on (a) the ledger DONE/reply write, (b) the 2nd option
+  row): the request answers HOLDING_TEXT; zero option rows, (1, 0), ledger CLAIMED with NULL
+  reply, VB1's minted offers as VB1 left them; publish_offers attempted, finish never called;
+  after the trigger is dropped the redelivery converges as T3c. Variant (a) is M27's
+  distinguishing assertion (a split publish-then-finish leaves options and counters committed);
+  (b) kills a per-row-committed publication (M27b). Red: SCAFFOLDING.
+- T3e successful publication with an atomic-visibility barrier (a test trigger parks the ledger
+  DONE write on an advisory lock the test holds): a concurrent reader sees none of it; after
+  release, options 1-3, (4, 1) and ledger DONE + reply together; one publish_offers call and no
+  finish. Red: SCAFFOLDING.
+- T3f gateway: publish_offers with a stale token on a row re-claimed by another token returns
+  VBC_FENCED and changes nothing; the current-token control publishes; the stale token on the
+  DONE row is fenced with the stored reply. Red: SQL_SKELETON (the first publish_offers call
+  reaches the P0001 skeleton body).
+- T3f Translator: worker A held at `after_effect` past the lease, B takes the row over
+  (RECOVERED); A's publication is fenced: A answers the stored reply, options / counters / B's
+  ledger row equal B's snapshot exactly. Red: SCAFFOLDING.
 - T4 one request with four entries [availability (VB1 mint lost before commit), availability,
   book with an injected slot_ref, book(2)]: results in list order keyed by toolCallId with names;
   the failed availability answers VB1's unavailable text and publishes nothing, the next one
@@ -92,6 +114,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -99,8 +122,10 @@ from typing import Any, Final
 
 import m02_support
 import pytest
+import sa_support as sa
 import vb1_support as v
 import vbc_support as w
+from psycopg import sql
 
 from haloflow.m05 import vb_text
 from haloflow.m05.vb_booking import BOOK_FIELDS, VoiceBookingService
@@ -612,6 +637,297 @@ def test_vbc_t3c_availability_crash_before_publish_leaves_no_mapping(
         stale = await call_tool(wb, call, "tc-book", "book", {"option": 1})
         assert stale == LATEST_TEXT, stale
         assert wb.b1_commands() == [] and n_ops(install) == 0
+
+    asyncio.run(scenario())
+
+
+# --- T3d / T3e / T3f: atomic offer publication (Codex F2, d9d47dc review) ----------------------
+#
+# Fault seam: a TEST-INSTALLED trigger, created by the admin login (the fixture seam the m05 fault
+# rows already use, e.g. test_fx1_x01) on the tenant's vbc table and dropped by the row; never part
+# of the product schema. It is scoped by WHEN to this row's call (and tool call), and created
+# BEFORE the first Translator call so its setup runs (and must succeed) at red. Its function runs
+# inside the SECURITY DEFINER gateway as the m05 owner, which holds SELECT on the vbc tables.
+
+PUBLISH: Final = "m05_vbc_publish_offers"
+FINISH: Final = "m05_vbc_finish"
+FAULT_MESSAGE: Final = "VBC_TEST_PUBLICATION_FAULT"
+BARRIER_KEY: Final = 7_252_001          # the T3e advisory-lock key
+
+
+def add_trigger(inst: Any, name: str, table: str, event: str, when: sql.Composable,
+                body: str) -> None:
+    """CREATE FUNCTION {name}_fn (plpgsql `body`, `{s}` = the schema) and a BEFORE `event`
+    FOR EACH ROW trigger `name` on `table` WHEN (`when`)."""
+    s = sql.Identifier(inst.schema)
+    fn = sql.SQL("{}.{}").format(s, sql.Identifier(f"{name}_fn"))
+    sa.admin(inst, sql.SQL("CREATE FUNCTION {fn}() RETURNS trigger LANGUAGE plpgsql AS {body}")
+             .format(fn=fn, body=sql.Literal(body.replace("{s}", f'"{inst.schema}"'))))
+    sa.admin(inst, sql.SQL("CREATE TRIGGER {t} BEFORE " + event + " ON {s}.{tab} FOR EACH ROW"
+                           " WHEN ({when}) EXECUTE FUNCTION {fn}()").format(
+        t=sql.Identifier(name), s=s, tab=sql.Identifier(table), when=when, fn=fn))
+    found = w.q(inst, "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
+                " JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s"
+                " AND c.relname = %s AND t.tgname = %s", (inst.schema, table, name))
+    assert found == [(1,)], f"fault seam {name} not installed: {found}"
+
+
+def drop_trigger(inst: Any, name: str, table: str) -> None:
+    s = sql.Identifier(inst.schema)
+    sa.admin(inst, sql.SQL("DROP TRIGGER IF EXISTS {} ON {}.{}").format(
+        sql.Identifier(name), s, sql.Identifier(table)))
+    sa.admin(inst, sql.SQL("DROP FUNCTION IF EXISTS {}.{}()").format(
+        s, sql.Identifier(f"{name}_fn")))
+
+
+_RAISE: Final = (f"BEGIN RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '{FAULT_MESSAGE}';"
+                 " END")
+
+
+def fault_on_ledger_reply(inst: Any, call_id: str, tc: str) -> tuple[str, str]:
+    """Variant (a): the ledger row of (`call_id`, `tc`) becoming DONE (its reply write) raises."""
+    add_trigger(inst, "vbc_t3d_fault_a", "m05_vbc_tool_calls", "INSERT OR UPDATE",
+                sql.SQL("NEW.call_id = {} AND NEW.tool_call_id = {} AND NEW.state = 'DONE'")
+                .format(sql.Literal(call_id), sql.Literal(tc)), _RAISE)
+    return "vbc_t3d_fault_a", "m05_vbc_tool_calls"
+
+
+def fault_on_second_option(inst: Any, call_id: str, tc: str) -> tuple[str, str]:
+    """Variant (b): the 2nd option row of a generation of `call_id` raises (the 1st row of that
+    generation is already written in the same publication), in any insert order or form."""
+    del tc
+    add_trigger(inst, "vbc_t3d_fault_b", "m05_vbc_offer_choices", "INSERT",
+                sql.SQL("NEW.call_id = {}").format(sql.Literal(call_id)),
+                "BEGIN IF EXISTS (SELECT 1 FROM {s}.m05_vbc_offer_choices c"
+                " WHERE c.provider = NEW.provider AND c.org_id = NEW.org_id"
+                " AND c.call_id = NEW.call_id AND c.generation = NEW.generation) THEN "
+                + _RAISE.removeprefix("BEGIN ").removesuffix(" END")
+                + " END IF; RETURN NEW; END")
+    return "vbc_t3d_fault_b", "m05_vbc_offer_choices"
+
+
+def ledger_full(inst: Any, call_id: str, tc: str) -> tuple[Any, ...]:
+    """Every mutable column of one ledger row (byte-for-byte comparison)."""
+    rows = w.q(inst, "SELECT state, claim_token::text, lease_until, reply_text, resolved_payload,"
+               " recovery_attempts, updated_at, finished_at FROM {schema}.m05_vbc_tool_calls"
+               " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s AND tool_call_id = %s",
+               (ORG, call_id, tc))
+    assert len(rows) == 1, rows
+    return tuple(rows[0])
+
+
+def publication_snapshot(inst: Any, call_id: str, tc: str) -> tuple[Any, ...]:
+    """(option rows with display_text, (next_option_no, offer_generation), the full ledger row)."""
+    rows = w.q(inst, "SELECT option_no, generation, handle, fields, display_text"
+               " FROM {schema}.m05_vbc_offer_choices WHERE provider = 'vapi' AND org_id = %s"
+               " AND call_id = %s ORDER BY option_no", (ORG, call_id))
+    return ([tuple(r) for r in rows], options_state(inst, call_id), ledger_full(inst, call_id, tc))
+
+
+@pytest.mark.parametrize("fault", [fault_on_ledger_reply, fault_on_second_option],
+                         ids=["fault_on_ledger_reply", "fault_on_second_option"])
+def test_vbc_t3d_publication_fault_after_partial_writes_commits_nothing(
+        install: Any, sim: Any, clock: v.FakeClock,
+        fault: Callable[[Any, str, str], tuple[str, str]]) -> None:
+    """T3d. The publication itself fails AFTER some of its writes: (a) the ledger DONE/reply
+    write raises (the option rows and counters are already written in that transaction), (b) the
+    2nd option row raises (the 1st is written). Pinned outcome (`vbc_vapi` rule 7): the request
+    answers HOLDING_TEXT; in fresh sessions there are zero option rows, (next_option_no,
+    offer_generation) = (1, 0) as before, the ledger row still CLAIMED with its token and NULL
+    reply, VB1's three minted offers as VB1 left them; the Translator attempted
+    `m05_vbc_publish_offers` and never `m05_vbc_finish` for the availability. Then (trigger
+    dropped) the redelivery after the lease converges exactly as T3c (RECOVERED, CALLBACK_TEXT,
+    still no mapping).
+    M27 distinguishing assertion: a split implementation (publish commits mapping/counters, then
+    finishes the ledger in a separate call) leaves option rows and counters committed under
+    variant (a) -> `choices == []` / `(1, 0)` fail. M27b: a publication that commits per option
+    row leaves option 1 under (b). SCAFFOLDING at red (the trigger is installed first and must
+    succeed at red)."""
+    async def scenario() -> None:
+        call = new_call()
+        name, table = fault(install, call, "tc-avail")
+        try:
+            sid = await verified(worker(install, sim, clock, name="w0"), call)
+            assert options_state(install, call) == (1, 0)
+            wa = worker(install, sim, clock, name="wa")
+            out = await call_tool(wa, call, "tc-avail", "availability", VT1)
+            assert out == HOLDING_TEXT, out
+            assert PUBLISH in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls, \
+                wa.vbc_gws.calls
+            assert wa.effects() == [MINT], wa.effects()
+            # fresh sessions (each read is its own connection): nothing of the publication
+            assert choices(install, call) == []
+            assert options_state(install, call) == (1, 0)
+            row = must_ledger(install, call, "tc-avail")
+            assert (row["state"], row["reply_text"], row["resolved_payload"]) == (
+                "CLAIMED", None, None), row
+            assert row["claim_token"] is not None
+            offers = minted(install, sid)
+            assert len(offers) == 3 and {o["slot_ref"] for o in offers.values()} == LIST_A
+            assert n_ops(install) == 0
+        finally:
+            drop_trigger(install, name, table)
+        # recovery converges as T3c: the non-book rule, no re-execution, no mapping
+        clock.advance(seconds=LEASE_S + 1)
+        wb = worker(install, sim, clock, name="wb")
+        again = await call_tool(wb, call, "tc-avail", "availability", VT1)
+        assert again == CALLBACK_TEXT, again
+        assert MINT not in wb.effects() and H1 in wb.effects()
+        assert PUBLISH not in wb.vbc_gws.calls
+        assert minted(install, sid) == offers
+        assert choices(install, call) == [] and options_state(install, call) == (1, 0)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "RECOVERED", CALLBACK_TEXT, None), row
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t3e_successful_publication_visible_all_or_nothing(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T3e. Successful publication control with an atomic-visibility barrier: a test trigger makes
+    the ledger DONE write of tc-avail wait on an advisory lock the test holds, so the publication
+    transaction is parked mid-way (pg_blocking_pids proves it). A concurrent reader then sees NONE
+    of it: no option row, (1, 0), ledger CLAIMED with NULL reply. After release it sees ALL
+    together: options 1-3 (generation 1, the minted offers' fields, display_text = the option
+    text), (4, 1), ledger DONE with the exact reply, token NULL. The availability request made
+    exactly one `m05_vbc_publish_offers` call and no `m05_vbc_finish` (kills a Translator that
+    finishes separately); a split publish-then-finish shows committed options at the barrier
+    (M27). SCAFFOLDING at red (the trigger is installed first)."""
+    async def scenario() -> None:
+        call = new_call()
+        add_trigger(install, "vbc_t3e_barrier", "m05_vbc_tool_calls", "UPDATE",
+                    sql.SQL("NEW.call_id = {} AND NEW.tool_call_id = 'tc-avail'"
+                            " AND NEW.state = 'DONE'").format(sql.Literal(call)),
+                    f"BEGIN PERFORM pg_advisory_xact_lock({BARRIER_KEY}); RETURN NEW; END")
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        wa = worker(install, sim, clock, name="wa")
+        barrier = w.LockBarrier(install, "SELECT pg_advisory_xact_lock(%s)", (BARRIER_KEY,))
+        task: asyncio.Task[Any] | None = None
+        try:
+            task = asyncio.create_task(call_tool(wa, call, "tc-avail", "availability", VT1))
+            await until(lambda: len(barrier.blocked()) == 1, task,
+                        what="the publication parked at the ledger DONE write")
+            assert choices(install, call) == []
+            assert options_state(install, call) == (1, 0)
+            row = must_ledger(install, call, "tc-avail")
+            assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+        finally:
+            barrier.release()
+        assert task is not None
+        text = await asyncio.wait_for(task, 20)
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        assert text == expected_options(rows), text
+        stored = w.q(install, "SELECT option_no, display_text FROM {schema}.m05_vbc_offer_choices"
+                     " WHERE org_id = %s AND call_id = %s ORDER BY option_no", (ORG, call))
+        assert " ".join(f"Option {n}: {d}." for n, d in stored) == text, stored
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == ("DONE", text, None), row
+        assert wa.vbc_gws.calls.count(PUBLISH) == 1 and FINISH not in wa.vbc_gws.calls, \
+            wa.vbc_gws.calls
+        drop_trigger(install, "vbc_t3e_barrier", "m05_vbc_tool_calls")
+
+    asyncio.run(scenario())
+
+
+def _offer(ref: str, start: str, end: str) -> dict[str, Any]:
+    fields = {"visit_type_id": "VT-1", "provider_id": "PR-1", "department_id": "D-NY",
+              "location_id": "L-1", "slot_ref": ref, "start_utc": start, "end_utc": end}
+    assert set(fields) == set(BOOK_FIELDS)
+    return {"handle": f"vbc-t3f-synthetic-handle-{ref}", "fields": fields,
+            "display_text": f"{WHEN[ref]} with {v.PROVIDER_DISPLAY} at {v.LOCATION_DISPLAY}"}
+
+
+def test_vbc_t3f_publish_gateway_stale_token_fenced_changes_nothing(install: Any) -> None:
+    """T3f (gateway). A CLAIMED availability row re-claimed by token B (owner DML): publish_offers
+    with the stale token A RETURNS VBC_FENCED (reply_text null) and changes nothing (no option
+    row, (1, 0), the full ledger row byte-equal); the current-token control publishes options 1-2
+    (generation 1, (3, 1), DONE, the composed reply, token NULL); the stale token on the now DONE
+    row is VBC_FENCED with the stored reply and changes nothing. Kills: stale-token publish not
+    fenced; a fenced publish that still writes counters or option rows. SQL_SKELETON at red."""
+    call, tc = new_call(), "tc-avail"
+    w.seed_binding(install, call)
+    token_a, token_b = str(uuid.uuid4()), str(uuid.uuid4())
+    out = w.as_role(install, w.OWNER,
+                    "INSERT INTO {schema}.m05_vbc_tool_calls (provider, org_id, call_id,"
+                    " tool_call_id, clinic_id, digest, tool_name, state, claim_token,"
+                    " lease_until, created_at, updated_at) VALUES ('vapi', %s, %s, %s, %s, %s,"
+                    " 'availability', 'CLAIMED', %s::uuid,"
+                    " %s::timestamptz + interval '30 seconds', %s, %s)",
+                    (ORG, call, tc, v.CLINIC_A, w.request_digest("availability", VT1), token_b,
+                     w.NOW, w.NOW, w.NOW))
+    assert out["outcome"] == "success", out
+    offers = [_offer("SLOT-NY-0001", "2027-03-15T14:30:00Z", "2027-03-15T15:00:00Z"),
+              _offer("SLOT-NY-0002", "2027-03-15T15:00:00Z", "2027-03-15T15:30:00Z")]
+    before = publication_snapshot(install, call, tc)
+    assert before[0] == [] and before[1] == (1, 0)
+    stale = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_a,
+                                             "offers": offers})
+    assert stale["outcome"] == "success", stale
+    assert stale["value"] == {"outcome": "VBC_FENCED", "reply_text": None}, stale
+    assert publication_snapshot(install, call, tc) == before
+    # control: the current token publishes everything together
+    ok = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_b,
+                                          "offers": offers})
+    assert ok["outcome"] == "success", ok
+    rows = choices(install, call)
+    assert [(c["option_no"], c["generation"], c["handle"], c["fields"]) for c in rows] == [
+        (n, 1, o["handle"], o["fields"]) for n, o in ((1, offers[0]), (2, offers[1]))], rows
+    reply = expected_options(rows)
+    assert reply == " ".join(f"Option {n}: {o['display_text']}." for n, o in
+                             ((1, offers[0]), (2, offers[1])))
+    assert ok["value"] == {"outcome": "PUBLISHED", "generation": 1, "option_nos": [1, 2],
+                           "reply_text": reply}, ok
+    assert options_state(install, call) == (3, 1)
+    row = must_ledger(install, call, tc)
+    assert (row["state"], row["reply_text"], row["claim_token"]) == ("DONE", reply, None), row
+    # the stale token on the DONE row: fenced with the stored reply, nothing changed
+    after = publication_snapshot(install, call, tc)
+    late = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_a,
+                                            "offers": offers})
+    assert late == {"outcome": "success",
+                    "value": {"outcome": "VBC_FENCED", "reply_text": reply}}, late
+    assert publication_snapshot(install, call, tc) == after
+
+
+def test_vbc_t3f_translator_stale_publication_fenced(install: Any, sim: Any,
+                                                    clock: v.FakeClock) -> None:
+    """T3f (Translator). List 1 is published (tc-avail-0: options 1-3, (4, 1)). Worker A's
+    availability tc-avail-1 is held at `after_effect` (VB1 minted) past the lease; worker B's
+    redelivery takes the row over (non-book rule: RECOVERED, CALLBACK_TEXT). A is released: its
+    `m05_vbc_publish_offers` carries the stale token and is fenced; A answers the row's stored
+    reply (CALLBACK_TEXT, rule 6/7); the option rows, (4, 1) and B's full ledger row are exactly
+    B's snapshot (no generation 2, no options 4-6). Kills: stale-token publish not fenced; a fenced
+    publish that still writes counters. SCAFFOLDING at red."""
+    async def scenario() -> None:
+        call = new_call()
+        w0 = worker(install, sim, clock, name="w0")
+        sid = await verified(w0, call)
+        await call_tool(w0, call, "tc-avail-0", "availability", VT1)
+        assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        pa = w.VbcPauses()
+        pa.hold("after_effect")
+        wa = worker(install, sim, clock, name="wa", pause=pa)
+        task_a = asyncio.create_task(call_tool(wa, call, "tc-avail-1", "availability", VT1))
+        try:
+            await reach(pa, "after_effect", task_a)
+            token_a = must_ledger(install, call, "tc-avail-1")["claim_token"]
+            assert token_a is not None
+            clock.advance(seconds=LEASE_S + 1)
+            wb = worker(install, sim, clock, name="wb")
+            out_b = await call_tool(wb, call, "tc-avail-1", "availability", VT1)
+            assert out_b == CALLBACK_TEXT, out_b
+            snap_b = publication_snapshot(install, call, "tc-avail-1")
+            assert snap_b[1] == (4, 1) and snap_b[2][0] == "RECOVERED", snap_b
+        finally:
+            pa.release_all()
+        out_a = (await v.settle(task_a))[0]
+        assert out_a == CALLBACK_TEXT, out_a
+        assert PUBLISH in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls, wa.vbc_gws.calls
+        assert publication_snapshot(install, call, "tc-avail-1") == snap_b
+        assert [c["generation"] for c in choices(install, call)] == [1, 1, 1]
 
     asyncio.run(scenario())
 

@@ -43,6 +43,20 @@ RECOVERY_PENDING replay rule (lead decision on Codex F1, e2ce091 review; refines
    not recovery-worker fencing). `m05_vbc_recovery_attempt` on a RECOVERED row is VBC_FENCED.
    VB1's own `handoff` is idempotent per session and reason; fencing protects the vbc row only.
 
+7. Offer publication is ATOMIC (lead decision on Codex F2, d9d47dc review; design C2). An
+   availability whose VB1 reply is OFFERS ends with exactly ONE gateway call,
+   `m05_vbc_publish_offers(key, claim_token, offers)` (command shape in the `vbc_support`
+   contract): in one transaction, under the binding row lock and the ledger token check, it
+   inserts the option rows, advances `next_option_no` and `offer_generation` and moves the
+   ledger row to DONE with the composed reply. It IS that tool call's finish: the Translator
+   never calls `m05_vbc_finish` for it (a non-OFFERS availability reply is finished by
+   `m05_vbc_finish` and publishes nothing). A stale or foreign token RETURNS `VBC_FENCED`
+   (never raised) and changes nothing; the fenced request answers as in 6 (the stored reply
+   when the row is terminal, otherwise HOLDING_TEXT). If the publication call RAISES (any
+   error), nothing of it is committed, the row stays CLAIMED with its token, and the request
+   answers HOLDING_TEXT, stored nowhere; a redelivery after the lease follows C3's non-book
+   crash rule (RECOVERY_PENDING, then VB1 handoff).
+
 Payload mismatch (Codex F3): when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH the model-facing
 result is `vbc_contract.MISMATCH_TEXT`, never the row's stored reply; no VB1 call is made and the
 stored row is unchanged.
