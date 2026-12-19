@@ -2,7 +2,8 @@
 conversational tools, availability with monotonic option numbers and `offer_generation`, atomic
 `m05_vbc_publish_offers`, `book(option)` resolved at claim into the immutable `resolved_payload`,
 replay, the model reply, several tool calls in one request and the 15 s request-wide budget, the
-display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T3d, T3e, T3f, T4, T5, T6.
+display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T3d, T3e, T3f, T3g, T4, T5,
+T6.
 SYNTHETIC ONLY.
 
 Every row drives `Translator.handle` with Vapi-shaped `tool-calls` messages (the shared builders of
@@ -60,7 +61,9 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   reply, VB1's minted offers as VB1 left them; publish_offers attempted, finish never called;
   after the trigger is dropped the redelivery converges as T3c. Variant (a) is M27's
   distinguishing assertion (a split publish-then-finish leaves options and counters committed);
-  (b) kills a per-row-committed publication (M27b). Red: SCAFFOLDING.
+  (b) kills a per-row-committed publication (M27b). T3d is rule 7's KNOWN abort (a): the port
+  raises the database's own error (GatewayError P0001) from inside the transaction; it is the
+  pre-commit control of T3g. Red: SCAFFOLDING.
 - T3e successful publication with an atomic-visibility barrier (a test trigger parks the ledger
   DONE write on an advisory lock the test holds): a concurrent reader sees none of it; after
   release, options 1-3, (4, 1) and ledger DONE + reply together; one publish_offers call and no
@@ -72,6 +75,15 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
 - T3f Translator: worker A held at `after_effect` past the lease, B takes the row over
   (RECOVERED); A's publication is fenced: A answers the stored reply, options / counters / B's
   ledger row equal B's snapshot exactly. Red: SCAFFOLDING.
+- T3g[immediate | after_lease] rule 7's AMBIGUOUS case (b) (Codex F2, fbf41a4 review): the
+  publication COMMITS, then its acknowledgement is lost (`vbc_support.LostAckGateways(
+  mode="after")` raises ConnectionError after the real call returned PUBLISHED). The request
+  answers HOLDING_TEXT and makes no further vbc call (one publish, one claim, no finish /
+  recovery) and VB1 saw one mint; in fresh sessions options 1-3, (4, 1), ledger DONE with the
+  wrapper-captured reply, token NULL, no handoff. The redelivery (fresh Translator, immediately
+  or after the lease) replays the stored reply exactly: no VB1 effect, no search, no publish /
+  finish / recovery; options, counters and the full ledger row byte-identical. It differs from
+  T3d only in whether the publication committed. Red: SCAFFOLDING.
 - T4 one request with four entries [availability (VB1 mint lost before commit), availability,
   book with an injected slot_ref, book(2)]: results in list order keyed by toolCallId with names;
   the failed availability answers VB1's unavailable text and publishes nothing, the next one
@@ -192,7 +204,7 @@ pcid = w.pcid
 class Worker:
     t: Any
     vb1_gws: w.FaultGateways
-    vbc_gws: w.VbcGateways
+    vbc_gws: w.VbcGateways | w.LostAckGateways
 
     def effects(self) -> list[str]:
         """The effect-carrying VB1 gateways this worker attempted, in order."""
@@ -203,8 +215,12 @@ class Worker:
 
 
 def worker(inst: Any, sim: Any, clock: v.FakeClock, *, name: str = "w1", pause: Any = None,
-           display_map: dict[str, Any] | None = None) -> Worker:
-    vb1_gws, vbc_gws = w.FaultGateways(inst), w.VbcGateways(inst)
+           display_map: dict[str, Any] | None = None,
+           wrap_vbc: Callable[[w.VbcGateways], w.LostAckGateways] | None = None) -> Worker:
+    vb1_gws = w.FaultGateways(inst)
+    vbc_gws: w.VbcGateways | w.LostAckGateways = w.VbcGateways(inst)
+    if wrap_vbc is not None:
+        vbc_gws = wrap_vbc(vbc_gws)
     vb1 = VoiceBookingService(vb1_gws, sim, worker_id=name, clock=clock)
     if display_map is None:
         t = w.translator(vbc_gws, vb1, clock, pause=pause)
@@ -731,7 +747,8 @@ def test_vbc_t3d_publication_fault_after_partial_writes_commits_nothing(
         fault: Callable[[Any, str, str], tuple[str, str]]) -> None:
     """T3d. The publication itself fails AFTER some of its writes: (a) the ledger DONE/reply
     write raises (the option rows and counters are already written in that transaction), (b) the
-    2nd option row raises (the 1st is written). Pinned outcome (`vbc_vapi` rule 7): the request
+    2nd option row raises (the 1st is written). Rule 7's KNOWN abort (a), the pre-commit control
+    of T3g (lost ack after commit). Pinned outcome (`vbc_vapi` rule 7): the request
     answers HOLDING_TEXT; in fresh sessions there are zero option rows, (next_option_no,
     offer_generation) = (1, 0) as before, the ledger row still CLAIMED with its token and NULL
     reply, VB1's three minted offers as VB1 left them; the Translator attempted
@@ -928,6 +945,97 @@ def test_vbc_t3f_translator_stale_publication_fenced(install: Any, sim: Any,
         assert PUBLISH in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls, wa.vbc_gws.calls
         assert publication_snapshot(install, call, "tc-avail-1") == snap_b
         assert [c["generation"] for c in choices(install, call)] == [1, 1, 1]
+
+    asyncio.run(scenario())
+
+
+# --- T3g: lost acknowledgement after a COMMITTED publication (Codex F2, fbf41a4 review) ----------
+
+RECOVERY_GWS: Final = ("m05_vbc_recovered", "m05_vbc_recovery_attempt")
+CLAIM: Final = "m05_vbc_claim"
+
+
+@pytest.mark.parametrize("redelivery", ["immediate", "after_lease"])
+def test_vbc_t3g_lost_ack_after_committed_publication_replays_stored_reply(
+        install: Any, sim: Any, clock: v.FakeClock, redelivery: str) -> None:
+    """T3g. The AMBIGUOUS case of rule 7 (b): `m05_vbc_publish_offers` COMMITS in full, then its
+    acknowledgement is lost (`vbc_support.LostAckGateways(mode="after")` raises ConnectionError
+    after the real call returned PUBLISHED). T3d is the opposite control, the KNOWN abort (a):
+    same request, same Translator path, the only difference is whether the publication
+    committed. Pinned outcome:
+    - the request answers HOLDING_TEXT exactly (no re-read: answering the published reply in
+      that request is a mutant); the wrapper shows ONE real publish that returned PUBLISHED
+      (generation 1, options [1, 2, 3]); after it the Translator made NO further vbc call (no
+      finish, reset, republish, re-claim, recovery) and VB1 saw exactly one mint (no handoff);
+    - in fresh sessions everything of the publication is committed and coherent: options 1-3
+      with the minted offers' fields and display_text, (next_option_no, offer_generation) = (4,
+      1), ledger DONE with reply_text == the wrapper-captured reply (== the pinned option text),
+      token NULL; no VB1 handoff reason or item;
+    - a redelivery of the SAME tool call (a fresh Translator without the wrapper; `immediate`,
+      or `after_lease` = the FakeClock past LEASE_S, so lease state cannot matter for a DONE row)
+      answers exactly the stored reply with no VB1 effect (no mint), no search, no publish /
+      finish / recovery call; options, counters and the full ledger row are byte-identical to
+      the snapshot after the first request; still no handoff.
+    Kills: lost ack treated as an abort (reset to CLAIMED / delete options), republish in the
+    same request, forced handoff / RECOVERY_PENDING, answering the published reply without a
+    re-read rule, a DONE redelivery that re-mints / republishes / bumps the generation.
+    SCAFFOLDING at red (the first Translator call raises NotImplementedError)."""
+    async def scenario() -> None:
+        call, tc = new_call(), "tc-avail"
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        assert options_state(install, call) == (1, 0)
+        seam: list[w.LostAckGateways] = []
+
+        def lost_ack(inner: w.VbcGateways) -> w.LostAckGateways:
+            seam.append(w.LostAckGateways(inner, name="publish_offers", mode="after"))
+            return seam[0]
+
+        wa = worker(install, sim, clock, name="wa", wrap_vbc=lost_ack)
+        out = await call_tool(wa, call, tc, "availability", VT1)
+        assert out == HOLDING_TEXT, out
+        [lost] = seam[0].lost
+        gateway, command, value = lost
+        assert gateway == PUBLISH and command["tool_call_id"] == tc, lost
+        assert value["outcome"] == "PUBLISHED", value
+        assert (value["generation"], value["option_nos"]) == (1, [1, 2, 3]), value
+        published = value["reply_text"]
+        assert isinstance(published, str) and published != HOLDING_TEXT, value
+        calls = wa.vbc_gws.calls
+        assert calls.count(PUBLISH) == 1 and FINISH not in calls, calls
+        assert calls[calls.index(PUBLISH) + 1:] == [], f"a call after the lost ack: {calls}"
+        assert calls.count(CLAIM) == 1, calls
+        assert not set(RECOVERY_GWS) & set(calls), calls
+        assert wa.effects() == [MINT], wa.effects()
+        # fresh sessions: the publication is committed in full and coherent
+        rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        assert published == expected_options(rows), published
+        stored = w.q(install, "SELECT option_no, display_text FROM {schema}.m05_vbc_offer_choices"
+                     " WHERE org_id = %s AND call_id = %s ORDER BY option_no", (ORG, call))
+        assert " ".join(f"Option {n}: {d}." for n, d in stored) == published, stored
+        row = must_ledger(install, call, tc)
+        assert (row["state"], row["reply_text"], row["resolved_payload"], row["claim_token"]) \
+            == ("DONE", published, None, None), row
+        s = v.session_row(install, sid)
+        assert s["handoff_reasons"] in (None, []), s
+        assert v.items(install, sid) == set()
+        snap = publication_snapshot(install, call, tc)
+        offers, searches = minted(install, sid), sim.calls["search_open_slots"]
+        # redelivery of the SAME tool call follows the ledger: DONE -> exact replay
+        if redelivery == "after_lease":
+            clock.advance(seconds=LEASE_S + 1)
+        wb = worker(install, sim, clock, name="wb")
+        again = await call_tool(wb, call, tc, "availability", VT1)
+        assert again == published, again
+        assert wb.effects() == [], wb.effects()
+        assert minted(install, sid) == offers and sim.calls["search_open_slots"] == searches
+        assert PUBLISH not in wb.vbc_gws.calls and FINISH not in wb.vbc_gws.calls, \
+            wb.vbc_gws.calls
+        assert not set(RECOVERY_GWS) & set(wb.vbc_gws.calls), wb.vbc_gws.calls
+        assert publication_snapshot(install, call, tc) == snap
+        s = v.session_row(install, sid)
+        assert s["handoff_reasons"] in (None, []), s
+        assert v.items(install, sid) == set()
 
     asyncio.run(scenario())
 

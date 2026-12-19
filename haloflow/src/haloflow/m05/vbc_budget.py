@@ -21,29 +21,77 @@ Durability rule (lead decision answering review F1 on d9d47dc; C6 "written with 
   `write: Callable[[int, bytes], int] = os.write` and `fsync: Callable[[int], None] = os.fsync`.
   Every ledger line goes through `write(ledger_fd, line)` as ONE call carrying the full line
   (one JSON object with at least "reservation_id" and "state", UTF-8, terminated by exactly one
-  "\\n"); the ledger fd is opened with O_APPEND. A short write (fewer bytes than the line) is a
-  write failure. Every ledger fsync goes through `fsync(ledger_fd)` on that same fd. The lock
-  file is created with `os.open(lock_path, O_CREAT|O_EXCL|...)` and released with `os.unlink`
-  (not seamed: tests observe it on the filesystem at each write and fsync).
-- reserve(id): take the lock -> write the full RESERVED line -> fsync the ledger fd -> only then
-  return the Reservation. A Reservation is usable (the operator may dial) only after that fsync
-  completed. Count / cap refusals happen before any write and release the lock (C1, C4).
+  "\\n"); the ledger fd is opened with O_APPEND. Every ledger fsync goes through
+  `fsync(ledger_fd)` on that same fd. Every directory fsync (rule C) goes through the same
+  `fsync` seam, on a directory fd opened with `os.open(directory, os.O_RDONLY)`. The lock file is
+  created with `os.open(lock_path, O_CREAT|O_EXCL|...)` and released with `os.unlink` (not
+  seamed: tests observe it on the filesystem at each write and fsync).
+- reserve(id): take the lock -> fsync the lock's parent directory (rule C) -> [if the ledger
+  file is created now: fsync its parent directory] -> write the full RESERVED line -> fsync the
+  ledger fd -> only then return the Reservation. A Reservation is usable (the operator may dial)
+  only after that ledger fsync completed. Count / cap refusals happen before any write and
+  release the lock (C1, C4).
 - complete(id, final_cost) and mark(id, state): write the transition line -> fsync -> only then
   release (unlink) the lock.
-- Persistence failure. If the write or the fsync raises (or the write is short) during reserve,
-  complete or mark: raise `BudgetRefused(REFUSE_UNDURABLE)` (never a success, no Reservation),
-  do NOT release the lock, and POISON the instance: every later reserve / complete / mark on it
-  raises `BudgetRefused(REFUSE_UNDURABLE)` without writing or fsyncing. In-memory `bound()` of a
-  poisoned instance counts the failed operation conservatively: a failed reserve at worst case,
-  a failed complete at max(final_cost, worst case) (never less than the attempted final), a
-  failed mark at worst case.
+- Persistence failure. If the write, the ledger fsync or a directory fsync raises, or the write
+  is short (rule A), during reserve, complete or mark: raise `BudgetRefused(REFUSE_UNDURABLE)`
+  (never a success, no Reservation), do NOT release the lock, and POISON the instance: every
+  later reserve / complete / mark on it raises `BudgetRefused(REFUSE_UNDURABLE)` without writing
+  or fsyncing. In-memory `bound()` of a poisoned instance counts the failed operation
+  conservatively: a failed reserve at worst case, a failed complete at max(final_cost, worst
+  case) (never less than the attempted final), a failed mark at worst case.
 - Rationale. A failed fsync does not prove that no bytes reached disk. The retained lock file
   makes any restarted process refuse with REFUSE_LOCK until an operator resolves it, and on
   reload a RESERVED line that did reach disk counts at worst case (the restart rule), while a
-  transition line that did reach disk counts as recorded. So a lost or torn completion can never
-  silently undercount the bound or free the single-call slot.
+  transition line that did reach disk counts as recorded. A partially written line makes the
+  ledger torn (rule B), which refuses before the lock check. So a lost or torn completion can
+  never silently undercount the bound or free the single-call slot.
 - A durable COMPLETED line whose final cost exceeds the worst case is reloaded by a new instance
   at the final cost (max(final, worst)), not at the worst case.
+
+Rule A - short writes (lead decision answering review F1 on fbf41a4). A `write` that returns
+fewer bytes than the line length (including 0) is a write failure with exactly the persistence
+failure policy above: `BudgetRefused(REFUSE_UNDURABLE)`, no usable success (reserve returns no
+Reservation; complete / mark are not done), lock retained, instance poisoned with no further
+write or fsync (no ledger fsync after the short write either), conservative in-memory bound.
+The remaining bytes are NEVER retried or re-written: there is no retry loop and the line is
+written by exactly one `write` call. The bytes that did reach the file stay there (the prior
+ledger content is a prefix of the file); a positive partial write leaves a torn ledger (rule B).
+
+Rule B - torn or malformed ledger (fail closed, non-destructive; F1 on fbf41a4). The ledger is
+TORN when its content does not end with "\\n" (an incomplete final record) or when any line is
+not a valid record (not a JSON object, or missing / invalid "reservation_id", "state" or the
+amounts). An empty or absent ledger is intact. On a torn ledger:
+- the constructor does NOT raise (RatesError stays its only raise) and does NOT modify,
+  truncate, rename or otherwise repair the ledger, and creates no lock;
+- `reserve`, `complete` and `mark` raise `BudgetRefused(REFUSE_LEDGER_TORN)` with no write, no
+  fsync and no lock change (no lock taken, none released). This check comes before the poison
+  check and before the lock check, so a torn ledger with a retained lock refuses
+  REFUSE_LEDGER_TORN, not REFUSE_LOCK;
+- `bound()` raises `BudgetRefused(REFUSE_LEDGER_TORN)`: an incomplete bound is never presented as
+  authoritative;
+- read-only inspection: `reservations()` returns the reservations of the complete valid records
+  BEFORE the first bad or incomplete one (nothing after it), and `torn_tail` returns the raw
+  bytes from the start of the first bad or incomplete record to end of file (`None` when the
+  ledger is intact).
+Recovery is an operator action outside this code: inspect `reservations()` / `torn_tail` and
+the call provider's records, repair the ledger file by hand, then remove the lock file. There is
+no automatic repair, no skipping of bad records and no resumption over a torn tail.
+
+Rule C - durability envelope (F1 on fbf41a4). The supported crash model is process crash AND
+host crash (power loss) on a POSIX filesystem that honours fsync on files and on directories.
+Directory entries are made durable: after the lock file is created (O_CREAT|O_EXCL) the lock's
+parent directory is fsynced BEFORE the RESERVED line is written; when the ledger file is created
+(it did not exist) its parent directory is fsynced BEFORE the first line is written. Each
+directory fsync is `fsync(dir_fd)` through the `fsync` seam on `os.open(directory,
+os.O_RDONLY)`. When lock and ledger share a directory the implementation may fsync it once per
+operation, provided that fsync follows every creation it covers and precedes the first write. A
+directory fsync failure is a persistence failure (REFUSE_UNDURABLE, poison, lock retained; the
+lock file may exist on disk). The lock UNLINK is not directory-fsynced: a lost unlink resurrects
+the lock after a host crash, which is fail-closed (a restarted process refuses REFUSE_LOCK until
+an operator resolves it). No host-crash experiment is part of P1a: host-crash readiness of the
+deployed filesystem and storage is a separate gate (connected readiness); the P1a tests pin the
+syscall ordering only.
 """
 
 from __future__ import annotations
@@ -57,9 +105,10 @@ from pathlib import Path
 from typing import Final
 
 __all__ = [
-    "CAP", "MAX_CALLS", "RATE_CEILING_PER_MINUTE", "REFUSE_CAP", "REFUSE_COUNT", "REFUSE_LOCK",
-    "REFUSE_UNDURABLE", "WORST_CASE_MINUTES", "WORST_CASE_SECONDS", "Budget", "BudgetRefused",
-    "Rates", "RatesError", "Reservation", "ReservationState",
+    "CAP", "MAX_CALLS", "RATE_CEILING_PER_MINUTE", "REFUSE_CAP", "REFUSE_COUNT",
+    "REFUSE_LEDGER_TORN", "REFUSE_LOCK", "REFUSE_UNDURABLE", "WORST_CASE_MINUTES",
+    "WORST_CASE_SECONDS", "Budget", "BudgetRefused", "Rates", "RatesError", "Reservation",
+    "ReservationState",
 ]
 
 CAP: Final = Decimal("50.00")
@@ -74,6 +123,8 @@ REFUSE_CAP: Final = "cap"
 REFUSE_LOCK: Final = "lock"
 #: A ledger write or fsync failed; the instance is poisoned and the lock retained (durability rule).
 REFUSE_UNDURABLE: Final = "undurable"
+#: The ledger has an incomplete final record or a malformed line (rule B); operator recovery.
+REFUSE_LEDGER_TORN: Final = "ledger_torn"
 
 
 class ReservationState(StrEnum):
@@ -117,8 +168,10 @@ class Reservation:
 class Budget:
     """Reservation ledger at `ledger_path`, single-call lock at `lock_path`.
 
-    The constructor validates `rates` (RatesError) and reloads the ledger (restart). `write` and
-    `fsync` are the persistence port of the module docstring's durability rule."""
+    The constructor validates `rates` (RatesError, its only raise) and reloads the ledger
+    (restart); a torn ledger is recorded, never repaired (rule B). `write` and `fsync` are the
+    persistence port of the module docstring's durability rule (`fsync` also serves the
+    directory fsyncs of rule C)."""
 
     def __init__(
         self,
@@ -136,23 +189,35 @@ class Budget:
         raise NotImplementedError("VBC skeleton")
 
     def bound(self) -> Decimal:
-        """Fixed charges plus every recorded reservation, as in C6 (without a new one)."""
+        """Fixed charges plus every recorded reservation, as in C6 (without a new one);
+        raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
         raise NotImplementedError("VBC skeleton")
 
     def reserve(self, reservation_id: str) -> Reservation:
-        """Take the lock, write + fsync the RESERVED line, then return; raises BudgetRefused
-        (REFUSE_UNDURABLE on a persistence failure: lock retained, instance poisoned)."""
+        """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
+        return; raises BudgetRefused (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a
+        persistence failure or short write: lock retained, instance poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def complete(self, reservation_id: str, final_cost: Decimal) -> None:
         """RESERVED -> COMPLETED with a final Decimal cost: write + fsync, then release the lock
-        (REFUSE_UNDURABLE on a persistence failure: lock retained, instance poisoned)."""
+        (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a persistence failure or short
+        write: lock retained, instance poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def mark(self, reservation_id: str, state: ReservationState) -> None:
         """RESERVED -> INCONCLUSIVE or UNRESOLVED: write + fsync, then release the lock
-        (REFUSE_UNDURABLE on a persistence failure: lock retained, instance poisoned)."""
+        (REFUSE_LEDGER_TORN first, rule B; REFUSE_UNDURABLE on a persistence failure or short
+        write: lock retained, instance poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def reservations(self) -> list[Reservation]:
+        """Recorded reservations; on a torn ledger only those of the complete valid records
+        before the first bad one (rule B, read-only)."""
+        raise NotImplementedError("VBC skeleton")
+
+    @property
+    def torn_tail(self) -> bytes | None:
+        """Raw ledger bytes from the first bad or incomplete record to end of file; None when
+        the ledger is intact (rule B, read-only)."""
         raise NotImplementedError("VBC skeleton")

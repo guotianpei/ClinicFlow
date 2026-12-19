@@ -52,10 +52,27 @@ RECOVERY_PENDING replay rule (lead decision on Codex F1, e2ce091 review; refines
    never calls `m05_vbc_finish` for it (a non-OFFERS availability reply is finished by
    `m05_vbc_finish` and publishes nothing). A stale or foreign token RETURNS `VBC_FENCED`
    (never raised) and changes nothing; the fenced request answers as in 6 (the stored reply
-   when the row is terminal, otherwise HOLDING_TEXT). If the publication call RAISES (any
-   error), nothing of it is committed, the row stays CLAIMED with its token, and the request
-   answers HOLDING_TEXT, stored nowhere; a redelivery after the lease follows C3's non-book
-   crash rule (RECOVERY_PENDING, then VB1 handoff).
+   when the row is terminal, otherwise HOLDING_TEXT).
+   A failed publication call (lead decision on Codex F2, fbf41a4 review): the Translator NEVER
+   infers rollback, or any other database state, from an exception. Two cases:
+   (a) a KNOWN transaction abort: the gateway's own error response for that call, an error
+       outcome with a SQLSTATE returned by the database from inside the transaction (a
+       `vb1_support.GatewayError`-style raise of the port, e.g. the T3d trigger fault). Nothing
+       of the publication is committed; the row stays CLAIMED with its token.
+   (b) an AMBIGUOUS failure: transport or response loss, connection drop, timeout, or any other
+       exception after which the commit outcome is unknown (the publication may have committed
+       in full). The database state is whatever the gateway left: options, counters, DONE and
+       the stored reply included.
+   In BOTH cases the request answers HOLDING_TEXT for that tool call, stored nowhere, and the
+   Translator does nothing more for it in that request: it writes nothing, resets nothing,
+   does not republish, does not re-claim or re-read the row, and does not start a recovery or a
+   VB1 handoff. (Recovering the authoritative reply in the same request is deliberately NOT
+   done: an implementation that answers the published reply after an ambiguous failure is a
+   mutant, killed by T3g's HOLDING_TEXT assertion.) A redelivery of the same tool call then
+   follows the ledger: DONE -> the stored reply exactly (the R1 replay rule: no VB1 effect, no
+   mint, no publication, no generation increment, no handoff), whatever the lease; CLAIMED (a
+   known abort) -> C3's non-book crash rule after the lease (RECOVERY_PENDING, then VB1
+   handoff; T3d).
 
 Payload mismatch (Codex F3): when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH the model-facing
 result is `vbc_contract.MISMATCH_TEXT`, never the row's stored reply; no VB1 call is made and the

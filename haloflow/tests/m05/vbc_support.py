@@ -64,6 +64,19 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   stored as given). For an availability whose VB1 reply is OFFERS, `publish_offers` IS the
   finish: `m05_vbc_finish` is never called for that tool call; a non-OFFERS availability reply
   is finished by `m05_vbc_finish` and publishes nothing.
+- A failed publication call (lead decision on Codex F2, fbf41a4 review; `vbc_vapi` rule 7): the
+  Translator never infers rollback from an exception. A KNOWN abort is the port raising
+  `vb1_support.GatewayError` for the database's own error response from inside the transaction
+  (nothing committed, the row stays CLAIMED; T3d). Any other failure (transport or response
+  loss, timeout, any other exception) is AMBIGUOUS: the publication may have committed in full.
+  In both cases the request answers HOLDING_TEXT for that tool call and makes no further call
+  for it (no reset, republish, re-claim or re-read, recovery or VB1 handoff); a redelivery
+  follows the ledger (DONE -> exact replay; CLAIMED -> the lease / non-book rule).
+  Lost-acknowledgement seam: `LostAckGateways(inner, name="publish_offers", mode="after")`
+  wraps a vbc gateway port (mirrors VB1's `FaultGateways(mode="after")`): the FIRST call of
+  `m05_vbc_<name>` runs the REAL call through `inner` (so it commits), records `(gateway,
+  command, value)` in `lost`, then raises `ConnectionError(LOST_ACK_MESSAGE)` instead of
+  returning the value; every other call passes through. `calls` is `inner.calls`.
 - Gateway returned values (the `value` of a successful `gw()` call):
   claim on a DONE row with the same digest `{"outcome": "REPLAY", "reply_text"}`;
   publish_offers `{"outcome": "PUBLISHED", ...}` or `{"outcome": "VBC_FENCED", "reply_text"}`
@@ -412,6 +425,41 @@ class VbcGateways:
             raise v.GatewayError(out.get("sqlstate"), out.get("message"))
         value = out["value"]
         return value if isinstance(value, dict) else {"value": value}
+
+
+LOST_ACK_MESSAGE: Final = "simulated lost acknowledgement"
+
+
+class LostAckGateways:
+    """A vbc gateway port wrapper with a one-shot LOST ACKNOWLEDGEMENT (the vbc mirror of VB1's
+    `FaultGateways(mode="after")`): the first call of `m05_vbc_<name>` makes the REAL committed
+    call through `inner`, records `(gateway, command, value)` in `lost`, then raises
+    `ConnectionError(LOST_ACK_MESSAGE)` (a transport-style failure, not a `GatewayError`: the
+    commit outcome is unknown to the caller). Later calls of any gateway pass through unchanged.
+    `calls` is `inner.calls` (every gateway attempted, in order)."""
+
+    def __init__(self, inner: VbcGateways, *, name: str = "publish_offers",
+                 mode: str = "after") -> None:
+        assert mode == "after", f"unsupported lost-ack mode {mode!r}"
+        self.inner = inner
+        self.inst = inner.inst
+        self.gateway = f"m05_vbc_{name}"
+        self.mode = mode
+        self.armed = True
+        self.lost: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    @property
+    def calls(self) -> list[str]:
+        return self.inner.calls
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        snapshot = json.loads(json.dumps(command))
+        value = await self.inner.call(gateway, command)
+        if self.armed and gateway == self.gateway:
+            self.armed = False
+            self.lost.append((gateway, snapshot, value))
+            raise ConnectionError(LOST_ACK_MESSAGE)
+        return value
 
 
 class FaultGateways(v.DbGateways):

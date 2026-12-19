@@ -34,13 +34,23 @@ C6d Durability (review F1 on d9d47dc; the durability rule in vbc_budget's module
     Reservation, lock retained, the instance poisoned (later reserve / complete / mark refused
     "undurable" with no write or fsync), in-memory bound conservative (worst case; max(final,
     worst) for complete), and a new instance refuses "lock" and reloads whatever reached disk.
+    Rule A (F1 on fbf41a4): a short write (IORecorder.short = 0 or 12, a REAL partial write)
+    in reserve / complete (0.73 above worst) / mark is that same failure: one write, no retry,
+    no fsync, prior bytes kept as a prefix; restart: short0 -> "lock", short12 -> torn.
+    Rule B: a torn ledger (incomplete final record or malformed line; with and without a lock
+    file) -> the constructor succeeds, reserve / complete / mark / bound refuse "ledger_torn"
+    with no I/O and no lock change, reservations() is the valid prefix, torn_tail the exact bad
+    bytes, the file unchanged. Rule C: directory fsync after the lock / ledger creation and
+    before the first write (fresh and existing ledger); a directory fsync failure is undurable.
     Red: SCAFFOLDING.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import stat
 import threading
 from collections.abc import Callable
 from decimal import Decimal
@@ -357,18 +367,25 @@ UNDURABLE = "undurable"
 
 
 class IORecorder:
-    """Injected ledger `write` / `fsync` (the persistence port). Both perform the real os call
-    and record an event; `fail = "write"` raises an injected OSError instead of writing,
-    `fail = "fsync"` raises instead of fsyncing (the bytes were already written). Every call,
-    failed or not, is recorded, so "no further write or fsync" is observable.
+    """Injected `write` / `fsync` (the persistence port). Both perform the real os call and
+    record an event; `fail = "write"` raises an injected OSError instead of writing,
+    `fail = "fsync"` raises instead of fsyncing the LEDGER fd (the bytes were already written),
+    `fail = "dirfsync"` raises instead of fsyncing the ledger's parent DIRECTORY fd (rule C).
+    `short = k` makes the NEXT write a real partial write: os.write of the first k bytes only,
+    returning k (k = 0 writes nothing and returns 0); it applies once, so a retry of the rest
+    would succeed and be observable. Every call, failed or not, is recorded, so "no further
+    write or fsync" is observable.
 
     Events: ("write", data, lock_exists, fd_is_ledger) and
-    ("fsync", ledger_bytes_at_fsync, lock_exists, fd_is_ledger); `mark(label)` adds (label,)."""
+    ("fsync", ledger_bytes_at_fsync, lock_exists, fd_is_ledger, kind, ledger_exists) where
+    kind is "ledger", "dir" (the ledger's parent directory: fstat S_ISDIR and the same inode),
+    "other-dir" or "other"; `mark(label)` adds (label,)."""
 
     def __init__(self, ledger: Path, lock: Path) -> None:
         self.ledger = ledger
         self.lock = lock
         self.fail: str | None = None
+        self.short: int | None = None
         self.events: list[tuple[object, ...]] = []
 
     def _is_ledger(self, fd: int) -> bool:
@@ -379,17 +396,34 @@ class IORecorder:
             return False
         return (st.st_dev, st.st_ino) == (lt.st_dev, lt.st_ino)
 
+    def _kind(self, fd: int) -> str:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            dt = self.ledger.parent.stat()
+            return "dir" if (st.st_dev, st.st_ino) == (dt.st_dev, dt.st_ino) else "other-dir"
+        return "ledger" if self._is_ledger(fd) else "other"
+
     def write(self, fd: int, data: bytes) -> int:
         self.events.append(("write", bytes(data), self.lock.exists(), self._is_ledger(fd)))
         if self.fail == "write":
             raise OSError(5, "injected ledger write failure")
+        if self.short is not None:
+            k, self.short = self.short, None
+            written = os.write(fd, bytes(data)[:k])  # a REAL partial write
+            assert written == k
+            return k
         return os.write(fd, data)
 
     def fsync(self, fd: int) -> None:
         on_disk = self.ledger.read_bytes() if self.ledger.exists() else b""
-        self.events.append(("fsync", on_disk, self.lock.exists(), self._is_ledger(fd)))
-        if self.fail == "fsync":
+        kind = self._kind(fd)
+        self.events.append(
+            ("fsync", on_disk, self.lock.exists(), self._is_ledger(fd), kind, self.ledger.exists())
+        )
+        if self.fail == "fsync" and kind == "ledger":
             raise OSError(5, "injected ledger fsync failure")
+        if self.fail == "dirfsync" and kind == "dir":
+            raise OSError(5, "injected directory fsync failure")
         os.fsync(fd)
 
     def mark(self, label: str) -> None:
@@ -415,14 +449,41 @@ def _line(data: object) -> dict[str, object]:
 
 
 def _assert_write_fsync_order(
-    events: list[tuple[object, ...]], rid: str, state: str, *, lock_at_fsync: bool = True
+    events: list[tuple[object, ...]],
+    rid: str,
+    state: str,
+    *,
+    lock_at_fsync: bool = True,
+    dir_sync: str = "none",
 ) -> None:
     """Exactly one write (the full `state` line for `rid`, lock held, on the ledger fd) followed
     by exactly one fsync of the ledger fd whose on-disk bytes already end with that line, with
-    the lock still held; nothing persisted after that fsync before the operation returned."""
+    the lock still held; nothing persisted after that fsync before the operation returned.
+
+    Directory fsyncs (rule C): no fsync on any fd other than the ledger and its parent
+    directory; no directory fsync at or after the write. `dir_sync="none"`: no directory fsync
+    at all (complete / mark; the unlink is not directory-fsynced). `"lock"`: at least one
+    directory fsync before the write, the last one after the lock file was created.
+    `"lock+ledger"`: as "lock", and the last one also after the ledger file was created."""
     calls = [e for e in events if e[0] in ("write", "fsync")]
-    assert [e[0] for e in calls] == ["write", "fsync"], events
-    w, f = calls
+    for e in calls:
+        if e[0] == "fsync":
+            assert e[4] in ("ledger", "dir"), f"fsync on an unexpected fd: {e}"
+    ledger_calls = [(i, e) for i, e in enumerate(calls) if e[0] == "write" or e[4] == "ledger"]
+    assert [e[0] for _, e in ledger_calls] == ["write", "fsync"], events
+    (wi, w), (_, f) = ledger_calls
+    dirs_before = [e for e in calls[:wi] if e[0] == "fsync" and e[4] == "dir"]
+    dirs_after = [e for e in calls[wi:] if e[0] == "fsync" and e[4] == "dir"]
+    assert not dirs_after, "a directory fsync ran at or after the ledger write"
+    if dir_sync == "none":
+        assert not dirs_before, "unexpected directory fsync"
+    else:
+        assert dirs_before, "no directory fsync before the first ledger write (rule C)"
+        assert dirs_before[-1][2] is True, "the directory fsync ran before the lock was created"
+        if dir_sync == "lock+ledger":
+            assert dirs_before[-1][5] is True, (
+                "the directory fsync ran before the ledger file was created"
+            )
     line = _line(w[1])
     assert (line["reservation_id"], line["state"]) == (rid, state), line
     assert w[2] is True, "the ledger line was written before the lock file existed"
@@ -435,17 +496,36 @@ def _assert_write_fsync_order(
 
 
 def test_c6d_reserve_returns_only_after_the_reserved_line_is_fsynced(tmp_path: Path) -> None:
-    """Control row: lock create < write(full RESERVED line) < fsync(ledger fd) < return."""
+    """Control row, fresh directory (no ledger, no lock): lock create and ledger create <
+    directory fsync < write(full RESERVED line) < fsync(ledger fd) < return (rule C)."""
     rates = _rates({"platform": Decimal("0.10")}, "1.00")
     b, io = _io_budget(tmp_path, rates)
-    _, lock = _paths(tmp_path)
+    ledger, lock = _paths(tmp_path)
     assert not lock.exists()
+    assert not ledger.exists() or ledger.read_bytes() == b""
     r = b.reserve("r0")
     io.mark("returned")
     assert r.state == ReservationState.RESERVED
-    _assert_write_fsync_order(io.events, "r0", "RESERVED")
+    _assert_write_fsync_order(io.events, "r0", "RESERVED", dir_sync="lock+ledger")
     assert lock.exists()
     assert [x.reservation_id for x in _budget(tmp_path, rates).reservations()] == ["r0"]
+
+
+def test_c6d_second_reserve_fsyncs_the_directory_after_the_new_lock(tmp_path: Path) -> None:
+    """Control row, existing ledger: the lock is created anew on each reserve, so lock create <
+    directory fsync < write(full RESERVED line) < fsync(ledger fd) < return (rule C)."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    assert ledger.exists() and not lock.exists()
+    io.events.clear()
+    r = b.reserve("r1")
+    io.mark("returned")
+    assert r.state == ReservationState.RESERVED
+    _assert_write_fsync_order(io.events, "r1", "RESERVED", dir_sync="lock")
+    assert lock.exists()
 
 
 @pytest.mark.parametrize("state", [ReservationState.INCONCLUSIVE, ReservationState.UNRESOLVED])
@@ -495,6 +575,7 @@ def _assert_poisoned(b: Budget, io: IORecorder, tmp_path: Path, rid: str) -> Non
     before_bytes = ledger.read_bytes() if ledger.exists() else b""
     before_calls = io.io_calls()
     io.fail = None  # the seams work again: the refusal must come from the poison, not from I/O
+    io.short = None
     attempts: list[Callable[[], object]] = [
         lambda: b.reserve("later"),
         lambda: b.complete(rid, Decimal("0.10")),
@@ -598,3 +679,285 @@ def test_c6d_mark_persistence_failure_keeps_the_lock_and_counts_worst_case(
     assert lock.exists()
     restarted = _assert_restart_refuses_lock(tmp_path, rates)
     assert restarted.bound() == Decimal("1.50")
+
+
+@pytest.mark.parametrize("ledger_existed", [False, True], ids=["fresh", "existing"])
+def test_c6d_reserve_directory_fsync_failure_is_refused_and_poisons(
+    tmp_path: Path, ledger_existed: bool
+) -> None:
+    """Rule C: a failed directory fsync in reserve is a persistence failure: "undurable", the
+    RESERVED line is never written (the directory fsync precedes the write), lock retained (it
+    may exist on disk), poisoned, in-memory bound >= before + worst case 0.50; a new instance
+    refuses "lock" and reloads the bound before (nothing written)."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    if ledger_existed:
+        b.reserve("r0")
+        b.complete("r0", Decimal("0.20"))
+    bound_before = b.bound()
+    assert bound_before == (Decimal("1.50") if ledger_existed else Decimal("1.00"))
+    before = ledger.read_bytes() if ledger.exists() else b""
+    io.events.clear()
+    io.fail = "dirfsync"
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r1")
+    assert exc.value.reason == UNDURABLE
+    assert io.events and io.events[-1][0] == "fsync" and io.events[-1][4] == "dir", io.events
+    assert not [e for e in io.events if e[0] == "write"], "a line was written before the dir fsync"
+    assert lock.exists(), "the lock was released after a directory fsync failure"
+    assert b.bound() >= bound_before + Decimal("0.50")
+    _assert_poisoned(b, io, tmp_path, "r1")
+    assert lock.exists()
+    assert (ledger.read_bytes() if ledger.exists() else b"") == before
+    restarted = _assert_restart_refuses_lock(tmp_path, rates)
+    assert restarted.bound() == bound_before
+
+
+# ---------------------------------------------------------------- C6d short writes (rule A)
+
+SHORTS = [0, 12]
+TORN = "ledger_torn"
+Row = tuple[str, ReservationState, Decimal | None]
+
+
+def _rows(b: Budget) -> list[Row]:
+    return [(r.reservation_id, r.state, r.final_cost) for r in b.reservations()]
+
+
+def _assert_short_write(io: IORecorder, tmp_path: Path, before: bytes, k: int) -> bytes:
+    """Exactly one write was attempted, carrying the full line (no retry of the rest, no
+    re-write), nothing persisted after it (no fsync), and the file is `before` + the first k
+    bytes of that line (prior ledger bytes preserved as a prefix). Returns the attempted line."""
+    writes = [e for e in io.events if e[0] == "write"]
+    assert len(writes) == 1, f"the remaining bytes were retried or re-written: {io.events}"
+    assert io.events[-1][0] == "write", "persisted after the short write"
+    line = writes[0][1]
+    assert isinstance(line, bytes)
+    _line(line)
+    ledger, _ = _paths(tmp_path)
+    after = ledger.read_bytes()
+    assert after.startswith(before), "the prior ledger bytes were not preserved"
+    assert after[len(before):] == line[:k]
+    return line
+
+
+def _assert_restart_after_short(
+    tmp_path: Path, rates: Rates, k: int, before: bytes, line: bytes, bound: Decimal,
+    rows: list[Row],
+) -> None:
+    """k = 0: the ledger is intact, a new instance refuses "lock" and reloads `bound` / `rows`.
+    k > 0: the partial line tore the ledger; torn (rule B) takes precedence over the lock."""
+    ledger, lock = _paths(tmp_path)
+    if k == 0:
+        assert ledger.read_bytes() == before
+        restarted = _assert_restart_refuses_lock(tmp_path, rates)
+        assert restarted.bound() == bound
+        assert _rows(restarted) == rows
+        assert restarted.torn_tail is None
+    else:
+        _assert_torn(tmp_path, rates, rows, line[:k], lock_present=True)
+    assert lock.exists()
+
+
+@pytest.mark.parametrize("k", SHORTS, ids=lambda k: f"short{k}")
+def test_c6d_reserve_short_write_is_refused_and_poisons(tmp_path: Path, k: int) -> None:
+    """worst case 0.50, fixed 1.00; r0 completed at 0.20 (bound 1.50). r1's RESERVED write
+    returns k < len(line): "undurable", no Reservation, lock retained, poisoned, in-memory bound
+    >= 2.00; restart: short0 -> "lock", 1.50; short12 -> torn."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    assert b.bound() == Decimal("1.50")
+    before = ledger.read_bytes()
+    io.events.clear()
+    io.short = k
+    with pytest.raises(BudgetRefused) as exc:
+        b.reserve("r1")
+    assert exc.value.reason == UNDURABLE
+    line = _assert_short_write(io, tmp_path, before, k)
+    assert lock.exists(), "the lock was released after a short write"
+    assert b.bound() >= Decimal("2.00")
+    _assert_poisoned(b, io, tmp_path, "r1")
+    assert lock.exists()
+    rows: list[Row] = [("r0", ReservationState.COMPLETED, Decimal("0.20"))]
+    _assert_restart_after_short(tmp_path, rates, k, before, line, Decimal("1.50"), rows)
+
+
+@pytest.mark.parametrize("k", SHORTS, ids=lambda k: f"short{k}")
+def test_c6d_complete_short_write_keeps_the_lock_and_counts_the_final(
+    tmp_path: Path, k: int
+) -> None:
+    """worst case 0.50, fixed 1.00, final 0.73 above worst. The COMPLETED write returns k:
+    "undurable", not completed, lock retained, poisoned, in-memory bound 1.73; restart: short0
+    -> "lock", 1.50, still RESERVED; short12 -> torn."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    before = ledger.read_bytes()
+    io.events.clear()
+    io.short = k
+    with pytest.raises(BudgetRefused) as exc:
+        b.complete("r0", Decimal("0.73"))
+    assert exc.value.reason == UNDURABLE
+    line = _assert_short_write(io, tmp_path, before, k)
+    assert lock.exists(), "the lock was released although the completion is not durable"
+    assert b.bound() == Decimal("1.73")
+    _assert_poisoned(b, io, tmp_path, "r0")
+    assert b.bound() == Decimal("1.73")
+    assert lock.exists()
+    rows: list[Row] = [("r0", ReservationState.RESERVED, None)]
+    _assert_restart_after_short(tmp_path, rates, k, before, line, Decimal("1.50"), rows)
+
+
+@pytest.mark.parametrize("k", SHORTS, ids=lambda k: f"short{k}")
+def test_c6d_mark_short_write_keeps_the_lock_and_counts_worst_case(
+    tmp_path: Path, k: int
+) -> None:
+    """worst case 0.50, fixed 1.00. The UNRESOLVED write returns k: "undurable", not marked,
+    lock retained, poisoned, in-memory bound 1.50; restart: short0 -> "lock", 1.50, still
+    RESERVED; short12 -> torn."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    before = ledger.read_bytes()
+    io.events.clear()
+    io.short = k
+    with pytest.raises(BudgetRefused) as exc:
+        b.mark("r0", ReservationState.UNRESOLVED)
+    assert exc.value.reason == UNDURABLE
+    line = _assert_short_write(io, tmp_path, before, k)
+    assert lock.exists(), "the lock was released although the transition is not durable"
+    assert b.bound() == Decimal("1.50")
+    _assert_poisoned(b, io, tmp_path, "r0")
+    assert lock.exists()
+    rows: list[Row] = [("r0", ReservationState.RESERVED, None)]
+    _assert_restart_after_short(tmp_path, rates, k, before, line, Decimal("1.50"), rows)
+
+
+# ---------------------------------------------------------------- C6d torn ledger (rule B)
+
+
+def _assert_torn(
+    tmp_path: Path, rates: Rates, rows: list[Row], tail: bytes, *, lock_present: bool
+) -> None:
+    """Rule B on the files as they are: the constructor does not raise; torn_tail is exactly
+    `tail`; reservations() is exactly the valid prefix `rows`; reserve / complete / mark (on every
+    prefix id and on a fresh id) raise "ledger_torn" with no write or fsync and no lock change;
+    bound() raises "ledger_torn"; the ledger bytes are unchanged (non-destructive)."""
+    ledger, lock = _paths(tmp_path)
+    data = ledger.read_bytes()
+    assert lock.exists() is lock_present
+    assert vbc_budget.REFUSE_LEDGER_TORN == TORN
+    b, io = _io_budget(tmp_path, rates)
+    assert b.torn_tail == tail
+    assert _rows(b) == rows
+    ids = [rid for rid, _, _ in rows] + ["r1"]
+    attempts: list[Callable[[], object]] = [lambda: b.reserve("next")]
+    for rid in ids:
+        attempts.append(functools.partial(b.complete, rid, Decimal("0.10")))
+        attempts.append(functools.partial(b.mark, rid, ReservationState.UNRESOLVED))
+    attempts.append(lambda: b.reserve("next-2"))
+    for attempt in attempts:
+        with pytest.raises(BudgetRefused) as exc:
+            attempt()
+        assert exc.value.reason == TORN
+        assert lock.exists() is lock_present, "a torn-ledger refusal changed the lock"
+    with pytest.raises(BudgetRefused) as exc_bound:
+        b.bound()
+    assert exc_bound.value.reason == TORN
+    assert io.io_calls() == 0, "a write or fsync was attempted on a torn ledger"
+    assert ledger.read_bytes() == data, "the torn ledger was modified"
+    assert b.torn_tail == tail
+    assert _rows(b) == rows
+
+
+def _torn_reserved_half(tmp_path: Path, rates: Rates) -> tuple[list[Row], bytes]:
+    """(i) r0 completed at 0.20, then r1's RESERVED line cut in half (no newline)."""
+    ledger, _ = _paths(tmp_path)
+    b = _budget(tmp_path, rates)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    prefix = ledger.read_bytes()
+    b.reserve("r1")
+    data = ledger.read_bytes()
+    cut = len(prefix) + (len(data) - len(prefix)) // 2
+    ledger.write_bytes(data[:cut])
+    return [("r0", ReservationState.COMPLETED, Decimal("0.20"))], data[len(prefix):cut]
+
+
+def _torn_completed(tmp_path: Path, rates: Rates, drop: str) -> tuple[list[Row], bytes]:
+    """(ii) r0 RESERVED, then its COMPLETED line with final 0.73 (above worst 0.50) torn:
+    `drop="newline"` keeps the whole JSON object but not its "\\n"; `"half"` keeps half."""
+    ledger, _ = _paths(tmp_path)
+    b = _budget(tmp_path, rates)
+    b.reserve("r0")
+    prefix = ledger.read_bytes()
+    b.complete("r0", Decimal("0.73"))
+    data = ledger.read_bytes()
+    assert data.endswith(b"\n")
+    cut = len(data) - 1 if drop == "newline" else len(prefix) + (len(data) - len(prefix)) // 2
+    ledger.write_bytes(data[:cut])
+    return [("r0", ReservationState.RESERVED, None)], data[len(prefix):cut]
+
+
+def _torn_middle(tmp_path: Path, rates: Rates, bad: bytes) -> tuple[list[Row], bytes]:
+    """(iii) r0 completed at 0.20, a malformed line, then r1's valid RESERVED + COMPLETED."""
+    ledger, _ = _paths(tmp_path)
+    b = _budget(tmp_path, rates)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    prefix = ledger.read_bytes()
+    b.reserve("r1")
+    b.complete("r1", Decimal("0.73"))
+    rest = ledger.read_bytes()[len(prefix):]
+    ledger.write_bytes(prefix + bad + rest)
+    return [("r0", ReservationState.COMPLETED, Decimal("0.20"))], bad + rest
+
+
+TORN_CASES: dict[str, Callable[[Path, Rates], tuple[list[Row], bytes]]] = {
+    "reserved-half": _torn_reserved_half,
+    "completed-above-worst-no-newline": lambda p, r: _torn_completed(p, r, "newline"),
+    "completed-above-worst-half": lambda p, r: _torn_completed(p, r, "half"),
+    "middle-not-json": lambda p, r: _torn_middle(p, r, b"{not json\n"),
+    "middle-not-a-record": lambda p, r: _torn_middle(p, r, b'{"state": "COMPLETED"}\n'),
+}
+
+
+@pytest.mark.parametrize("lock_present", [False, True], ids=["no-lock", "lock"])
+@pytest.mark.parametrize("case", sorted(TORN_CASES))
+def test_c6d_torn_ledger_fails_closed_without_repair(
+    tmp_path: Path, case: str, lock_present: bool
+) -> None:
+    """Rule B at the constructor / reserve boundary, with and without a pre-existing lock file
+    (the torn check comes first). Worst case 0.50, fixed 1.00."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    rows, tail = TORN_CASES[case](tmp_path, rates)
+    assert tail
+    _, lock = _paths(tmp_path)
+    if lock_present and not lock.exists():
+        lock.write_bytes(b"")
+    if not lock_present and lock.exists():
+        lock.unlink()
+    _assert_torn(tmp_path, rates, rows, tail, lock_present=lock_present)
+
+
+def test_c6d_intact_ledger_has_no_torn_tail(tmp_path: Path) -> None:
+    """Control row for rule B: an absent and an intact ledger have torn_tail None and an
+    authoritative bound; a new instance on the intact ledger reserves normally."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b = _budget(tmp_path, rates)
+    assert b.torn_tail is None
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.73"))
+    b.reserve("r1")
+    b.mark("r1", ReservationState.INCONCLUSIVE)
+    assert b.torn_tail is None
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert reloaded.bound() == Decimal("1.00") + Decimal("0.73") + Decimal("0.50")
+    assert reloaded.reserve("r2").state == ReservationState.RESERVED
