@@ -113,7 +113,11 @@ C1h Rule H (lead 2026-12-19, review F1 on 087ffdd and F1 on b500fd4): reserve() 
     refuses "not_reserved" (never TypeError / ValueError) for complete, mark(INCONCLUSIVE) and
     mark(UNRESOLVED) with no I/O, no lock event and nothing changed, the owner then finishing;
     order kept: invalid final cost / mark state -> ValueError, torn ledger -> ledger_torn,
-    poisoned -> undurable, whatever the id.
+    poisoned -> undurable, whatever the id. Exact str only (lead 2026-12-19, F1 on 9fe3bcb):
+    BAD_IDS also holds a hashable and an unhashable str subclass, both with the content "r1"
+    (the lock holder / the RESERVED id): reserve raises ValueError (not duplicate_id, not
+    TypeError) and complete / mark refuse not_reserved (r1 untouched, then finished by its owner
+    with the ordinary str); accepted ids are returned and reloaded as exact str.
     Red: SCAFFOLDING.
 """
 
@@ -2094,6 +2098,24 @@ BAD_IDS: list[tuple[str, object]] = [
 assert [len(v) for _, v in BAD_IDS[7:] if isinstance(v, str)] == [3, 3, 2, 2, 6]
 
 
+class _SubStr(str):
+    """A hashable str subclass: same hash and equality as its content."""
+
+
+class _UnhashableStr(str):
+    """A str subclass with valid scalar content whose instances are unhashable."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+# F1 on 9fe3bcb: only an exact str is an id. Both subclasses carry the content "r1", which is
+# the RESERVED id of the not_reserved rows and the lock holder of the lock-held reserve rows, so
+# a hash / equality based acceptance would find, complete or duplicate it.
+BAD_IDS += [("str-subclass", _SubStr("r1")), ("unhashable-str-subclass", _UnhashableStr("r1"))]
+assert [type(v) for _, v in BAD_IDS[-2:]] == [_SubStr, _UnhashableStr]
+assert all(v == "r1" for _, v in BAD_IDS[-2:])
+
+
 def _assert_bad_id_unchanged(
     b: Budget, bad: object, io: IORecorder, spy: list[str], tmp_path: Path
 ) -> None:
@@ -2264,6 +2286,7 @@ def test_c1h_every_valid_id_round_trips(
     ledger, _ = _paths(tmp_path)
     r = b.reserve(rid)
     assert r.reservation_id == rid and len(r.reservation_id) == len(rid)
+    assert type(r.reservation_id) is str
     data = ledger.read_bytes()
     assert data.endswith(b"\n") and data.count(b"\n") == 1, data
     assert _line(data)["reservation_id"] == rid
@@ -2271,6 +2294,7 @@ def test_c1h_every_valid_id_round_trips(
     assert reloaded.torn_tail is None
     assert _rows(reloaded) == [(rid, ReservationState.RESERVED, None)]
     assert [len(i) for i in _ids(reloaded)] == [len(rid)]
+    assert [type(i) for i in _ids(reloaded)] == [str]
     b.complete(rid, Decimal("0.20"))
     data = ledger.read_bytes()
     assert data.count(b"\n") == 2, data

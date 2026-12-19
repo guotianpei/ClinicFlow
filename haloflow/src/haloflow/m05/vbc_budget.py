@@ -183,7 +183,8 @@ Rule F - only a RESERVED reservation transitions (lead decision 2026-12-18). `co
 final_cost)` and `mark(id, state)` require that `id` is in the instance's view of the ledger
 records with latest state RESERVED. This is necessary, NEVER sufficient: a cached RESERVED
 status grants no authority to transition (rule G adds ownership). Otherwise - an unknown id
-(any value that is not a recorded id, a non-str or unhashable one included, rule H), or an id
+(any value that is not a recorded id, a non-str, unhashable or str-subclass one included,
+rule H), or an id
 whose latest state is already COMPLETED, INCONCLUSIVE or UNRESOLVED (recorded by this
 instance or before a restart) -
 they raise `BudgetRefused(REFUSE_NOT_RESERVED)` with no write, no fsync and no lock change (no
@@ -229,8 +230,12 @@ rule B.
   on the retained lock, or REFUSE_LEDGER_TORN).
 
 Rule H - the reservation id argument (lead decision 2026-12-19, answering review F1 on
-087ffdd). `reserve(reservation_id)` first checks its argument: `reservation_id` must be a `str`
-(`isinstance`) and non-empty. Anything else - "", None, an int, a bool, bytes, a list - raises
+087ffdd). `reserve(reservation_id)` first checks its argument: `reservation_id` must be
+EXACTLY a `str` (`type(reservation_id) is str`, lead decision 2026-12-19 answering review F1 on
+9fe3bcb) and non-empty. Anything else - "", None, an int, a bool, bytes, a list, and ANY `str`
+subclass instance whatever its content or hashability (no subclass is supported: its
+`__hash__` / `__eq__` / `__str__` may differ from str's, and the id is never coerced with
+`str()`, which would be normalisation) - raises
 `ValueError` (not TypeError, not BudgetRefused) BEFORE any other check (torn, poison, duplicate
 id, lock, count, cap) and before any I/O: no write, no fsync, no lock open, creation or unlink
 (another reservation's held lock stays exactly as it is), the ledger bytes unchanged, the
@@ -260,14 +265,17 @@ reserve: argument validation (rule H) -> torn (rule B) -> poison -> duplicate id
 lock -> under-lock re-read -> count -> cap -> write -> fsync. complete() / mark() get no id
 validation of their own (lead decision 2026-12-19, answering review F1 on 53d5da6): their
 `reservation_id` argument may be ANY value, and a value that is not a recorded id RESERVED in
-the view - an unknown or terminal str, an out-of-domain str (surrogates), "", or a non-str
-including an unhashable one (None, 0, True, b"r1", ["r1"], {"r1": 1}) - is rule F's
+the view - an unknown or terminal str, an out-of-domain str (surrogates), "", a non-str
+including an unhashable one (None, 0, True, b"r1", ["r1"], {"r1": 1}), or a `str` subclass
+instance (hashable or not, even one whose content equals a RESERVED id: a recorded id is always
+an exact `str`, so a subclass instance is never one) - is rule F's
 `BudgetRefused(REFUSE_NOT_RESERVED)` with rule F's guarantees (no write, no fsync, no lock
 open, creation or unlink, not poisoned, accounting unchanged). Never TypeError or ValueError
-for the id: the lookup treats a non-str as not recorded (it never hashes or compares it as a
-key). The check order of complete / mark is unchanged, so an invalid final cost (rule E) or an
-invalid mark state still raises ValueError first, then a torn ledger refuses
-REFUSE_LEDGER_TORN and a poisoned instance REFUSE_UNDURABLE, whatever the id.
+for the id: the lookup treats any value whose type is not exactly `str` as not recorded (it
+never hashes or compares such a value as a key). The check order of complete / mark is
+unchanged, so an invalid final cost (rule E) or an invalid mark state still raises ValueError
+first, then a torn ledger refuses REFUSE_LEDGER_TORN and a poisoned instance
+REFUSE_UNDURABLE, whatever the id.
 """
 
 from __future__ import annotations
@@ -379,8 +387,8 @@ class Budget:
 
     def reserve(self, reservation_id: str) -> Reservation:
         """Take the lock, fsync the directory (rule C), write + fsync the RESERVED line, then
-        return; raises ValueError for an empty or non-str id, or one containing a surrogate
-        code point, before anything else (rule H);
+        return; raises ValueError for an id that is not exactly a str (non-str or str
+        subclass), is empty, or contains a surrogate code point, before anything else (rule H);
         then BudgetRefused (REFUSE_LEDGER_TORN, rule B; then a poisoned
         instance's REFUSE_UNDURABLE; then REFUSE_DUPLICATE_ID for an already recorded id,
         rule D, before the lock; under the lock, on a re-read of the ledger file,
