@@ -108,7 +108,12 @@ C1h Rule H (lead 2026-12-19, review F1 on 087ffdd and F1 on b500fd4): reserve() 
     I/O; on an empty ledger the refused pair records nothing and the scalar then reserves, completes
     and reloads as the one-code-point id. Record schema: a ledger line whose id decodes to a lone /
     reversed surrogate, or holds raw surrogate bytes (invalid UTF-8), is malformed (rule B, with and
-    without the lock); a line with the escaped pair is intact and is the scalar id.
+    without the lock); a line with the escaped pair is intact and is the scalar id. complete /
+    mark (lead 2026-12-19, F1 on 53d5da6): every BAD_IDS value, unhashable list / dict included,
+    refuses "not_reserved" (never TypeError / ValueError) for complete, mark(INCONCLUSIVE) and
+    mark(UNRESOLVED) with no I/O, no lock event and nothing changed, the owner then finishing;
+    order kept: invalid final cost / mark state -> ValueError, torn ledger -> ledger_torn,
+    poisoned -> undurable, whatever the id.
     Red: SCAFFOLDING.
 """
 
@@ -2395,3 +2400,136 @@ def test_c1h_escaped_pair_record_is_the_scalar_id(tmp_path: Path) -> None:
         b.reserve(PAIR)
     assert ledger.read_bytes() == line
     assert b.reserve("fresh").state == ReservationState.RESERVED
+
+
+# ------------------------------- C1h complete / mark with any non-recorded id value (F1 on 53d5da6)
+
+
+def _finish_any(b: Budget, op: str, rid: object, final: object = None) -> None:
+    """complete(rid, final or 0.20) / mark(rid, INCONCLUSIVE / UNRESOLVED) with an untyped id."""
+    if op == "complete":
+        b.complete(rid, Decimal("0.20") if final is None else final)  # type: ignore[arg-type]
+    else:
+        b.mark(rid, ReservationState(_OP_STATE[op]))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("op", OWNER_OPS)
+@pytest.mark.parametrize("case", BAD_IDS, ids=lambda c: c[0])
+def test_c1h_complete_or_mark_with_a_non_recorded_id_value_is_not_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[str, object], op: str
+) -> None:
+    """Rules F / H (F1 on 53d5da6): r0 completed at 0.20, r1 reserved by the same instance (its
+    lock held). complete / mark(INCONCLUSIVE) / mark(UNRESOLVED) with each BAD_IDS value - "",
+    None, 0, True, bytes, an unhashable list or dict, surrogate strs - raise
+    BudgetRefused("not_reserved") (never TypeError / ValueError), twice, with no write / fsync,
+    no lock event, ledger bytes, lock identity, torn view, bound 2.00 and reservations
+    unchanged; not poisoned: the owner then finishes r1 with the same operation (durable, lock
+    released) and a fresh id reserves."""
+    _, bad = case
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0.20"))
+    b.reserve("r1")
+    rows: list[Row] = [("r0", ReservationState.COMPLETED, Decimal("0.20")),
+                       ("r1", ReservationState.RESERVED, None)]
+    assert b.bound() == Decimal("2.00")
+    before = ledger.read_bytes()
+    held = _lock_identity(lock)
+    io.events.clear()
+    spy = _lock_spy(monkeypatch, lock)
+    for _ in range(2):
+        with pytest.raises(BudgetRefused) as exc:
+            _finish_any(b, op, bad)
+        assert exc.value.reason == NOT_RESERVED, f"{op}({bad!r})"
+    assert io.io_calls() == 0, f"{op}({bad!r}) wrote or fsynced"
+    assert spy == [], f"{op}({bad!r}) opened or removed the lock: {spy}"
+    assert ledger.read_bytes() == before
+    assert _lock_identity(lock) == held
+    assert b.torn_tail is None
+    assert b.bound() == Decimal("2.00")
+    assert _rows(b) == rows
+    _finish(b, op, "r1")  # not poisoned: the owner's transition proceeds
+    assert not lock.exists()
+    assert b.reserve("r2").state == ReservationState.RESERVED
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert [r.reservation_id for r in reloaded.reservations()] == ["r0", "r1", "r2"]
+
+
+def test_c1h_non_recorded_id_value_keeps_the_complete_mark_check_order(tmp_path: Path) -> None:
+    """Order for complete / mark is unchanged whatever the id value (each call asserted where it
+    happens, no write / fsync anywhere): with r0 RESERVED (lock held), for every BAD_IDS value
+    complete(bad, Decimal("-0.01")) and mark(bad, RESERVED / COMPLETED) raise ValueError (rule
+    E / the mark state check first), and complete(bad, 0.20) / mark(bad, terminal) refuse
+    "not_reserved"; the ledger and the lock are unchanged and r0 then completes."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    before = ledger.read_bytes()
+    held = _lock_identity(lock)
+    io.events.clear()
+    for _, bad in BAD_IDS:
+        with pytest.raises(ValueError):
+            b.complete(bad, Decimal("-0.01"))  # type: ignore[arg-type]
+        for state in (ReservationState.RESERVED, ReservationState.COMPLETED):
+            with pytest.raises(ValueError):
+                b.mark(bad, state)  # type: ignore[arg-type]
+        for op in OWNER_OPS:
+            with pytest.raises(BudgetRefused) as exc:
+                _finish_any(b, op, bad)
+            assert exc.value.reason == NOT_RESERVED, f"{op}({bad!r})"
+        assert io.io_calls() == 0
+    assert ledger.read_bytes() == before
+    assert _lock_identity(lock) == held
+    b.complete("r0", Decimal("0.20"))
+    assert not lock.exists()
+
+
+def test_c1h_non_recorded_id_value_on_a_torn_ledger_is_ledger_torn(tmp_path: Path) -> None:
+    """Order (rule B before rule F, whatever the id): on a torn ledger (r0's COMPLETED line half
+    written) complete / mark with every BAD_IDS value refuse "ledger_torn" (not not_reserved,
+    not TypeError) with no write / fsync, the file and torn_tail unchanged."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    _, tail = _torn_completed(tmp_path, rates, "half")
+    ledger, _ = _paths(tmp_path)
+    data = ledger.read_bytes()
+    b, io = _io_budget(tmp_path, rates)
+    assert b.torn_tail == tail
+    for _, bad in BAD_IDS:
+        for op in OWNER_OPS:
+            with pytest.raises(BudgetRefused) as exc:
+                _finish_any(b, op, bad)
+            assert exc.value.reason == TORN, f"{op}({bad!r})"
+    assert io.io_calls() == 0
+    assert ledger.read_bytes() == data
+    assert b.torn_tail == tail
+
+
+def test_c1h_non_recorded_id_value_on_a_poisoned_instance_is_undurable(tmp_path: Path) -> None:
+    """Order (the poison check before rule F, whatever the id): after a failed complete write
+    poisoned the instance, complete / mark with every BAD_IDS value refuse "undurable" (not
+    not_reserved, not TypeError) with no write / fsync, the ledger and the retained lock
+    unchanged."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    b, io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    b.reserve("r0")
+    io.fail = "write"
+    with pytest.raises(BudgetRefused) as exc0:
+        b.complete("r0", Decimal("0.73"))
+    assert exc0.value.reason == UNDURABLE
+    io.fail = None
+    before = ledger.read_bytes()
+    held = _lock_identity(lock)
+    calls = io.io_calls()
+    for _, bad in BAD_IDS:
+        for op in OWNER_OPS:
+            with pytest.raises(BudgetRefused) as exc:
+                _finish_any(b, op, bad)
+            assert exc.value.reason == UNDURABLE, f"{op}({bad!r})"
+    assert io.io_calls() == calls
+    assert ledger.read_bytes() == before
+    assert _lock_identity(lock) == held

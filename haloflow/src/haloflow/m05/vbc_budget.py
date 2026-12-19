@@ -182,8 +182,9 @@ reservations() unchanged), and a later complete with a valid final cost succeeds
 Rule F - only a RESERVED reservation transitions (lead decision 2026-12-18). `complete(id,
 final_cost)` and `mark(id, state)` require that `id` is in the instance's view of the ledger
 records with latest state RESERVED. This is necessary, NEVER sufficient: a cached RESERVED
-status grants no authority to transition (rule G adds ownership). Otherwise - an unknown id,
-or an id whose latest state is already COMPLETED, INCONCLUSIVE or UNRESOLVED (recorded by this
+status grants no authority to transition (rule G adds ownership). Otherwise - an unknown id
+(any value that is not a recorded id, a non-str or unhashable one included, rule H), or an id
+whose latest state is already COMPLETED, INCONCLUSIVE or UNRESOLVED (recorded by this
 instance or before a restart) -
 they raise `BudgetRefused(REFUSE_NOT_RESERVED)` with no write, no fsync and no lock change (no
 lock opened, created or removed: another reservation's held lock stays exactly as it is); the
@@ -256,9 +257,17 @@ reserve() returned always reloads as an intact record with `torn_tail` None and 
 "reservation_id" has the same domain, so a ledger line can only carry an id reserve() could
 have accepted. Check order in
 reserve: argument validation (rule H) -> torn (rule B) -> poison -> duplicate id (rule D) ->
-lock -> under-lock re-read -> count -> cap -> write -> fsync. complete() / mark() are
-unchanged: an id that is not RESERVED in the view (whatever its value) is rule F's
-REFUSE_NOT_RESERVED.
+lock -> under-lock re-read -> count -> cap -> write -> fsync. complete() / mark() get no id
+validation of their own (lead decision 2026-12-19, answering review F1 on 53d5da6): their
+`reservation_id` argument may be ANY value, and a value that is not a recorded id RESERVED in
+the view - an unknown or terminal str, an out-of-domain str (surrogates), "", or a non-str
+including an unhashable one (None, 0, True, b"r1", ["r1"], {"r1": 1}) - is rule F's
+`BudgetRefused(REFUSE_NOT_RESERVED)` with rule F's guarantees (no write, no fsync, no lock
+open, creation or unlink, not poisoned, accounting unchanged). Never TypeError or ValueError
+for the id: the lookup treats a non-str as not recorded (it never hashes or compares it as a
+key). The check order of complete / mark is unchanged, so an invalid final cost (rule E) or an
+invalid mark state still raises ValueError first, then a torn ledger refuses
+REFUSE_LEDGER_TORN and a poisoned instance REFUSE_UNDURABLE, whatever the id.
 """
 
 from __future__ import annotations
@@ -384,7 +393,8 @@ class Budget:
         """RESERVED -> COMPLETED with a final Decimal cost: write + fsync, then release the lock
         (ValueError for an invalid final_cost before anything else, rule E; then
         REFUSE_LEDGER_TORN, rule B; then a poisoned instance's REFUSE_UNDURABLE; then
-        REFUSE_NOT_RESERVED for an id not RESERVED in the view, rule F; then REFUSE_NOT_OWNER
+        REFUSE_NOT_RESERVED for an id not RESERVED in the view, whatever its value or type,
+        rule F / rule H; then REFUSE_NOT_OWNER
         unless this instance reserved the id and the lock keeps its identity, rule G;
         REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
         poisoned)."""
@@ -394,9 +404,10 @@ class Budget:
         """RESERVED -> INCONCLUSIVE or UNRESOLVED: write + fsync, then release the lock
         (ValueError for any other state first, rule F; then REFUSE_LEDGER_TORN, rule B; then a
         poisoned instance's REFUSE_UNDURABLE; then REFUSE_NOT_RESERVED for an id not RESERVED
-        in the view, rule F; then REFUSE_NOT_OWNER unless this instance reserved the id and the
-        lock keeps its identity, rule G; REFUSE_UNDURABLE on a persistence failure or short
-        write: lock retained, instance poisoned)."""
+        in the view, whatever its value or type, rule F / rule H; then REFUSE_NOT_OWNER unless
+        this instance reserved the id and the lock keeps its identity, rule G;
+        REFUSE_UNDURABLE on a persistence failure or short write: lock retained, instance
+        poisoned)."""
         raise NotImplementedError("VBC skeleton")
 
     def reservations(self) -> list[Reservation]:
