@@ -77,6 +77,20 @@ C6f Rule F (lead 2026-12-18): complete / mark on an unknown id or on a COMPLETED
     and the poison checks (a torn ledger or a poisoned instance + an invalid final cost ->
     ValueError, then a valid final cost -> ledger_torn / undurable).
     Red: SCAFFOLDING.
+C6g Rule G (lead 2026-12-18, review F1 on e4bf2cf): completion authority is the instance's own
+    successful reserve plus the lock file still carrying the identity it created. For complete
+    (0.20), mark(INCONCLUSIVE) and mark(UNRESOLVED): B loaded on A's files refuses "not_owner"
+    for A's still-RESERVED "a", for a stale RESERVED view after A finished "a", and for that
+    stale view while A's newer "second" holds the lock - no write / fsync by B, no lock event,
+    ledger bytes and lock identity (inode, mtime, bytes) unchanged, B not poisoned, a fresh
+    reserve refused "lock" while A's lock is held; A (the owner) then finishes durably and a
+    fresh reserve succeeds. After A's persistence failure (write -> not_owner, fsync -> the
+    COMPLETED line is on disk -> not_reserved, short12 -> ledger_torn), a new instance can
+    neither finish "a" nor reserve ("lock" / "ledger_torn"), with no I/O and the lock untouched.
+    A lock replaced (other inode) or removed under the owner: the owner's complete / mark
+    refuses "not_owner" without writing, without touching the new lock, without creating one.
+    Control: B exists but does nothing, A finishes durably, B then reserves.
+    Red: SCAFFOLDING.
 """
 
 from __future__ import annotations
@@ -356,6 +370,8 @@ def test_c6_unit_constants() -> None:
     assert vbc_budget.REFUSE_DUPLICATE_ID == "duplicate_id"
     assert vbc_budget.REFUSE_NOT_RESERVED == "not_reserved"
     assert "REFUSE_NOT_RESERVED" in vbc_budget.__all__
+    assert vbc_budget.REFUSE_NOT_OWNER == "not_owner"
+    assert "REFUSE_NOT_OWNER" in vbc_budget.__all__
 
 
 def test_c6_worst_case_is_exact_decimal(tmp_path: Path) -> None:
@@ -1758,3 +1774,280 @@ def test_c6f_invalid_final_cost_on_a_poisoned_instance_is_value_error(tmp_path: 
     with pytest.raises(BudgetRefused) as exc:
         b.complete("r0", Decimal("0.10"))
     assert exc.value.reason == UNDURABLE
+
+
+# ---------------------------------------------------------------- C6g rule G (lead 2026-12-18)
+
+NOT_OWNER = "not_owner"
+OWNER_OPS = ["complete", "mark-INCONCLUSIVE", "mark-UNRESOLVED"]
+_OP_STATE = {
+    "complete": "COMPLETED", "mark-INCONCLUSIVE": "INCONCLUSIVE", "mark-UNRESOLVED": "UNRESOLVED"
+}
+
+
+def _finish(b: Budget, op: str, rid: str) -> None:
+    """complete(rid, 0.20) or mark(rid, INCONCLUSIVE / UNRESOLVED)."""
+    if op == "complete":
+        b.complete(rid, Decimal("0.20"))
+    else:
+        b.mark(rid, ReservationState(_OP_STATE[op]))
+
+
+def _lock_identity(lock: Path) -> tuple[int, int, int, bytes] | None:
+    """(st_dev, st_ino, st_mtime_ns, bytes) of the lock file; None when it is absent."""
+    if not lock.exists():
+        return None
+    st = lock.stat()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, lock.read_bytes())
+
+
+def _assert_refused_unchanged(
+    b: Budget,
+    op: str,
+    rid: str,
+    reason: str,
+    io: IORecorder,
+    spy: list[str],
+    tmp_path: Path,
+) -> None:
+    """b.op(rid) refuses `reason` twice (the first refusal changed nothing and did not poison):
+    no write / fsync through b's seams, no lock open / unlink / remove, ledger bytes, lock
+    identity, bound (or the torn view) and reservations unchanged."""
+    ledger, lock = _paths(tmp_path)
+    before = ledger.read_bytes()
+    lock_before = _lock_identity(lock)
+    rows_before = _rows(b)
+    torn_before = b.torn_tail
+    bound_before = b.bound() if torn_before is None else None
+    calls = io.io_calls()
+    seen = len(spy)
+    for _ in range(2):
+        with pytest.raises(BudgetRefused) as exc:
+            _finish(b, op, rid)
+        assert exc.value.reason == reason, (op, rid, exc.value.reason)
+    assert io.io_calls() == calls, f"a {reason} refusal wrote or fsynced"
+    assert spy[seen:] == [], f"a {reason} refusal opened or removed the lock: {spy[seen:]}"
+    assert ledger.read_bytes() == before, f"a {reason} refusal wrote a transition"
+    assert _lock_identity(lock) == lock_before, f"a {reason} refusal changed the lock file"
+    assert _rows(b) == rows_before
+    assert b.torn_tail == torn_before
+    if bound_before is not None:
+        assert b.bound() == bound_before
+
+
+def _assert_reserve_refused_lock(tmp_path: Path, rates: Rates, rid: str) -> None:
+    _, lock = _paths(tmp_path)
+    held = _lock_identity(lock)
+    with pytest.raises(BudgetRefused) as exc:
+        _budget(tmp_path, rates).reserve(rid)
+    assert exc.value.reason == "lock"
+    assert _lock_identity(lock) == held
+
+
+@pytest.mark.parametrize("op", OWNER_OPS)
+def test_c6g_foreign_reserved_target_is_not_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """Rule G: A reserves "a"; B is constructed on the same files (its view: "a" RESERVED).
+    B.op("a") -> "not_owner" with no I/O by B, no lock event, ledger and lock identity
+    unchanged; a fresh C.reserve refuses "lock" while A holds it; A then finishes "a" durably
+    (write < fsync < unlink) and C reserves; B is not poisoned (it reserves after C finishes)."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a, a_io = _io_budget(tmp_path, rates)
+    _, lock = _paths(tmp_path)
+    a.reserve("a")
+    b, b_io = _io_budget(tmp_path, rates)
+    assert _rows(b) == [("a", ReservationState.RESERVED, None)]
+    assert b.bound() == Decimal("1.50")
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_refused_unchanged(b, op, "a", NOT_OWNER, b_io, spy, tmp_path)
+    assert vbc_budget.REFUSE_NOT_OWNER == NOT_OWNER
+    assert lock.exists(), "a not_owner refusal released the owner's lock"
+    _assert_reserve_refused_lock(tmp_path, rates, "c")
+    a_io.events.clear()
+    _finish(a, op, "a")  # owner control
+    a_io.mark("returned")
+    _assert_write_fsync_order(a_io.events, "a", _OP_STATE[op])
+    assert not lock.exists()
+    c = _budget(tmp_path, rates)
+    assert c.reserve("c").state == ReservationState.RESERVED
+    c.complete("c", Decimal("0.20"))
+    assert b.reserve("b").state == ReservationState.RESERVED  # B not poisoned
+    assert _rows(_budget(tmp_path, rates)) == [
+        ("a", ReservationState(_OP_STATE[op]), Decimal("0.20") if op == "complete" else None),
+        ("c", ReservationState.COMPLETED, Decimal("0.20")),
+        ("b", ReservationState.RESERVED, None),
+    ]
+
+
+@pytest.mark.parametrize("op", OWNER_OPS)
+def test_c6g_stale_view_after_the_owner_finished_is_not_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """Rule G: A reserves "a", B loads ("a" RESERVED), A finishes "a" (lock gone). B's view still
+    says RESERVED; B.op("a") -> "not_owner" (B never owned it): no I/O by B, no lock event,
+    the ledger holds only A's two lines, no lock created; B then reserves a fresh id."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a = _budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    a.reserve("a")
+    b, b_io = _io_budget(tmp_path, rates)
+    _finish(a, op, "a")
+    assert not lock.exists()
+    assert len(ledger.read_bytes().splitlines()) == 2
+    assert _rows(b) == [("a", ReservationState.RESERVED, None)]  # B's stale view
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_refused_unchanged(b, op, "a", NOT_OWNER, b_io, spy, tmp_path)
+    assert not lock.exists(), "a not_owner refusal created a lock"
+    assert _budget(tmp_path, rates).torn_tail is None
+    assert b.reserve("b").state == ReservationState.RESERVED  # fresh-reserve control
+    assert [r.reservation_id for r in _budget(tmp_path, rates).reservations()] == ["a", "b"]
+
+
+@pytest.mark.parametrize("op", OWNER_OPS)
+def test_c6g_stale_view_while_a_newer_reservation_holds_the_lock_is_not_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """Rule G: A reserves "a", B loads, A finishes "a" and reserves "second". B.op("a") ->
+    "not_owner": second's lock identity (inode, mtime, bytes) unchanged, ledger unchanged, no
+    I/O by B; a fresh C.reserve refuses "lock"; A completes "second" (control) and B, not
+    poisoned, then reserves."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a = _budget(tmp_path, rates)
+    _, lock = _paths(tmp_path)
+    a.reserve("a")
+    b, b_io = _io_budget(tmp_path, rates)
+    _finish(a, op, "a")
+    a.reserve("second")
+    assert lock.exists()
+    assert _rows(b) == [("a", ReservationState.RESERVED, None)]
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_refused_unchanged(b, op, "a", NOT_OWNER, b_io, spy, tmp_path)
+    assert lock.exists(), "a stale finisher removed the newer reservation's lock"
+    _assert_reserve_refused_lock(tmp_path, rates, "c")
+    a.complete("second", Decimal("0.20"))
+    assert not lock.exists()
+    assert b.reserve("b").state == ReservationState.RESERVED
+    reloaded = _budget(tmp_path, rates)
+    assert reloaded.torn_tail is None
+    assert [r.reservation_id for r in reloaded.reservations()] == ["a", "second", "b"]
+
+
+# fail -> (expected reason for the new instance's complete / mark of "a", the reason its
+# fresh reserve refuses): nothing reached disk -> "a" is RESERVED in its view -> not_owner,
+# retained lock; the COMPLETED line reached disk -> "a" is terminal -> not_reserved, retained
+# lock; a 12-byte partial line -> torn ledger -> ledger_torn first (rule B).
+RETAINED_CASES: dict[str, tuple[str, str]] = {
+    "write_fail": (NOT_OWNER, "lock"),
+    "fsync_fail": (NOT_RESERVED, "lock"),
+    "short12": (TORN, TORN),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RETAINED_CASES))
+def test_c6g_new_instance_cannot_finish_after_the_owner_failed_to_persist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Rules B / D / F / G: A reserves "a" and its complete(0.73) fails (write / fsync / short
+    write of 12 bytes): "undurable", lock retained, A poisoned. A new instance N on the same
+    files: N.complete("a") and N.mark("a", UNRESOLVED) refuse the pinned reason with no I/O, no
+    lock event, ledger and lock identity unchanged; N.reserve of a fresh id refuses "lock" (or
+    "ledger_torn") leaving the lock as it was; A stays poisoned."""
+    reason, reserve_reason = RETAINED_CASES[case]
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a, a_io = _io_budget(tmp_path, rates)
+    ledger, lock = _paths(tmp_path)
+    a.reserve("a")
+    if case == "short12":
+        a_io.short = 12
+    else:
+        a_io.fail = case.removesuffix("_fail")
+    with pytest.raises(BudgetRefused) as exc0:
+        a.complete("a", Decimal("0.73"))
+    assert exc0.value.reason == UNDURABLE
+    a_io.fail = None
+    assert lock.exists()
+    n, n_io = _io_budget(tmp_path, rates)
+    expected_rows = {
+        "write_fail": [("a", ReservationState.RESERVED, None)],
+        "fsync_fail": [("a", ReservationState.COMPLETED, Decimal("0.73"))],
+        "short12": [("a", ReservationState.RESERVED, None)],
+    }[case]
+    assert _rows(n) == expected_rows
+    assert (n.torn_tail is not None) is (case == "short12")
+    spy = _lock_spy(monkeypatch, lock)
+    held = _lock_identity(lock)
+    before = ledger.read_bytes()
+    for op in ("complete", "mark-UNRESOLVED"):
+        _assert_refused_unchanged(n, op, "a", reason, n_io, spy, tmp_path)
+    with pytest.raises(BudgetRefused) as exc:
+        n.reserve("n")
+    assert exc.value.reason == reserve_reason
+    assert n_io.io_calls() == 0, "the new instance wrote or fsynced"
+    assert _lock_identity(lock) == held
+    assert ledger.read_bytes() == before
+    with pytest.raises(BudgetRefused) as exc_a:
+        a.complete("a", Decimal("0.20"))
+    assert exc_a.value.reason == UNDURABLE  # the owner stays poisoned
+
+
+def _replace_lock(tmp_path: Path) -> None:
+    """Simulate an operator or another process replacing the lock file: a new file (created
+    while the old one still exists, so its inode differs) renamed over the lock path."""
+    _, lock = _paths(tmp_path)
+    other = tmp_path / "replacement.lock"
+    other.write_bytes(b"replacement")
+    os.replace(other, lock)
+
+
+@pytest.mark.parametrize("change", ["replaced", "removed"])
+@pytest.mark.parametrize("op", OWNER_OPS)
+def test_c6g_owner_whose_lock_was_replaced_or_removed_is_not_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, change: str
+) -> None:
+    """Rule G: A reserves "a"; the test replaces the lock file (another inode) or removes it.
+    A.op("a") -> "not_owner": no write / fsync, no lock open / unlink, ledger unchanged, the
+    replacement lock untouched (inode, mtime, bytes) or no lock created; A is not poisoned:
+    once the lock path is clear again A reserves a fresh id."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a, a_io = _io_budget(tmp_path, rates)
+    _, lock = _paths(tmp_path)
+    a.reserve("a")
+    original = _lock_identity(lock)
+    assert original is not None
+    if change == "replaced":
+        _replace_lock(tmp_path)
+        now = _lock_identity(lock)
+        assert now is not None and now[1] != original[1], "the replacement kept the inode"
+    else:
+        lock.unlink()
+    spy = _lock_spy(monkeypatch, lock)
+    _assert_refused_unchanged(a, op, "a", NOT_OWNER, a_io, spy, tmp_path)
+    if change == "replaced":
+        assert lock.read_bytes() == b"replacement"
+        lock.unlink()  # the operator clears the path
+    else:
+        assert not lock.exists(), "a not_owner refusal created a lock"
+    assert _rows(a) == [("a", ReservationState.RESERVED, None)]
+    assert a.reserve("b").state == ReservationState.RESERVED  # not poisoned
+
+
+@pytest.mark.parametrize("op", OWNER_OPS)
+def test_c6g_owner_finishes_while_another_instance_exists(
+    tmp_path: Path, op: str
+) -> None:
+    """Control (rule G): B is loaded on the same files and does nothing; the owner A finishes
+    "a" durably (write < fsync < unlink, nothing by B) and B then reserves a fresh id."""
+    rates = _rates({"platform": Decimal("0.10")}, "1.00")
+    a, a_io = _io_budget(tmp_path, rates)
+    _, lock = _paths(tmp_path)
+    a.reserve("a")
+    b, b_io = _io_budget(tmp_path, rates)
+    a_io.events.clear()
+    _finish(a, op, "a")
+    a_io.mark("returned")
+    _assert_write_fsync_order(a_io.events, "a", _OP_STATE[op])
+    assert b_io.io_calls() == 0
+    assert not lock.exists()
+    assert b.reserve("b").state == ReservationState.RESERVED
+    assert [r.reservation_id for r in _budget(tmp_path, rates).reservations()] == ["a", "b"]
