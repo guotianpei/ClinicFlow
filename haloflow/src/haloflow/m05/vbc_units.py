@@ -14,9 +14,11 @@ section 4) and the P1a interface contract. Composed behind `include_vbc` on VB1 
 - t240..t252: one typed SECURITY DEFINER gateway per unit, EXECUTE to the runtime role only.
   Green prep: t240..t250 (binding lifecycle and replay ledger) have real bodies (conventions,
   clinic scope, lock order and sweep mode are stated above `_BIND_BODY`); t251 / t252
-  (`m05_vbc_reconcile`, `m05_vbc_read_canonical`) still raise `P0001 'VBC skeleton'`.
-  There is no controlled-test database role yet: `m05_vbc_reconcile` is granted to the runtime
-  role like the others (recorded for the red packet; C4s asks for controlled-test authority).
+  (`m05_vbc_reconcile`, `m05_vbc_read_canonical`, design C4s) have real bodies (stated above
+  `_READ_CANONICAL_BODY`).
+  There is no controlled-test database role yet: `m05_vbc_reconcile` and
+  `m05_vbc_read_canonical` are granted to the runtime role like the others (recorded for the red
+  packet; C4s asks for controlled-test authority, the pending correction).
 """
 
 from __future__ import annotations
@@ -719,6 +721,110 @@ _RECOVERY_ATTEMPT_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "
 END;
 """))
 
+# --- t251 / t252: controlled-test evidence linkage (design C4s) ---------------------------------
+#
+# The two gateways of the controlled-test reconcile driver (`vbc_controlled`). Commands are flat
+# objects keyed by clinic and VB1 op (no vapi call key): the top-level keys must be exactly the
+# gateway's keys, else P0001 VBC_COMMAND_MALFORMED before anything is read. Clinic scope: the op
+# is selected by op_id AND the command's clinic_id; another clinic's op is P0002 VBC_NOT_FOUND
+# with nothing of it in the answer. VB1 rows are only read (no lock, no write): UNRESOLVED is
+# terminal in VB1 (design C4s step 5), so the predicate cannot change under the insert.
+
+_UUID_RE: Final = "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
+_HEX64_RE: Final = "'^[0-9a-f]{64}$'"
+#: VB1's F-unres causes (vb_units `_UNRESOLVED_CAUSES`): the staff item of an UNRESOLVED op
+_UNRESOLVED_CAUSES: Final = ("write_unconfirmed_readback", "write_unconfirmed_none_found",
+                             "write_unconfirmed_ambiguous")
+
+_OP_DECLARE: Final = r"""
+DECLARE
+    v_keys text[];
+    v_now timestamptz;
+    v_read timestamptz;
+    v_clinic text;
+    v_op record;
+    v_item uuid;
+"""
+
+
+def _op_keys(keys: Iterable[str]) -> str:
+    """Exactly `keys` at the top level, every value a JSON string; op_id a canonical uuid."""
+    want = sorted(set(keys))
+    return r"""
+    IF pg_catalog.jsonb_typeof(p_command) IS DISTINCT FROM 'object' THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_keys
+      FROM pg_catalog.jsonb_object_keys(p_command) AS k;
+    IF v_keys IS DISTINCT FROM ARRAY[""" + _in(want) + r"""]::text[]
+       OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(p_command) AS e
+                   WHERE pg_catalog.jsonb_typeof(e.value) IS DISTINCT FROM 'string')
+       OR (p_command ->> 'op_id') !~ """ + _UUID_RE + r"""
+       OR pg_catalog.char_length(p_command ->> 'clinic_id') NOT BETWEEN 1 AND 64 THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    v_now := (p_command ->> 'now')::timestamptz;
+    v_clinic := p_command ->> 'clinic_id';
+"""
+
+
+#: the op of the command's clinic (a canonical uuid text compares as the uuid)
+_OP_OF_CLINIC: Final = (
+    "SELECT o.op_id, o.session_id, o.clinic_id, o.state, o.canonical INTO v_op"
+    " FROM {schema}.m05_vb_operations AS o"
+    " WHERE o.op_id = (p_command ->> 'op_id')::uuid AND o.clinic_id = v_clinic")
+
+# t252: the op's state, stored canonical text, F-unres item and clinic binding (read only)
+_READ_CANONICAL_BODY: Final = "".join((_OP_DECLARE, "BEGIN", _op_keys(
+    ("clinic_id", "op_id", "now")), r"""
+    """ + _OP_OF_CLINIC + r""";
+    IF NOT FOUND THEN
+        """ + _raise("VBC_NOT_FOUND", "P0002") + r"""
+    END IF;
+    SELECT i.item_id INTO v_item FROM {schema}.m05_vb_items AS i
+     WHERE i.op_id = v_op.op_id AND i.session_id = v_op.session_id
+       AND i.clinic_id = v_op.clinic_id AND i.reason IN (""" + _in(_UNRESOLVED_CAUSES) + r""")
+     ORDER BY i.created_at, i.item_id LIMIT 1;
+    RETURN pg_catalog.jsonb_build_object(
+        'op_id', v_op.op_id::text, 'state', v_op.state, 'canonical', v_op.canonical,
+        'item_id', v_item::text,
+        'binding', (SELECT pg_catalog.jsonb_build_object('practice_id', b.practice_id,
+                                                         'profile', b.profile) || b.binding
+                      FROM {schema}.m05_vb_clinic_bindings AS b
+                     WHERE b.clinic_id = v_op.clinic_id));
+END;
+"""))
+
+# t251: one evidence row for an UNRESOLVED op and ITS item; unique per op_id (a second link is
+# refused by the primary key, the first row stays)
+_RECONCILE_BODY: Final = "".join((_OP_DECLARE, "BEGIN", _op_keys(
+    ("clinic_id", "op_id", "item_id", "appointment_ref", "attr_digest", "read_at",
+     "probe_record_id", "now")), r"""
+    IF (p_command ->> 'item_id') !~ """ + _UUID_RE + r"""
+       OR (p_command ->> 'attr_digest') !~ """ + _HEX64_RE + r"""
+       OR pg_catalog.char_length(p_command ->> 'appointment_ref') NOT BETWEEN 1 AND 128
+       OR pg_catalog.char_length(p_command ->> 'probe_record_id') NOT BETWEEN 1 AND 128 THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    v_read := (p_command ->> 'read_at')::timestamptz;
+    """ + _OP_OF_CLINIC + r""" AND o.state = 'UNRESOLVED';
+    IF NOT FOUND THEN
+        """ + _raise("VBC_NOT_FOUND", "P0002") + r"""
+    END IF;
+    SELECT i.item_id INTO v_item FROM {schema}.m05_vb_items AS i
+     WHERE i.item_id = (p_command ->> 'item_id')::uuid AND i.op_id = v_op.op_id
+       AND i.session_id = v_op.session_id AND i.clinic_id = v_op.clinic_id;
+    IF NOT FOUND THEN
+        """ + _raise("VBC_NOT_FOUND", "P0002") + r"""
+    END IF;
+    INSERT INTO {schema}.m05_vbc_reconciliations (op_id, clinic_id, item_id, appointment_ref,
+        attr_digest, read_at, probe_record_id, created_at)
+    VALUES (v_op.op_id, v_op.clinic_id, v_item, p_command ->> 'appointment_ref',
+            p_command ->> 'attr_digest', v_read, p_command ->> 'probe_record_id', v_now);
+    RETURN pg_catalog.jsonb_build_object('outcome', 'LINKED');
+END;
+"""))
+
 _BODIES: Final = {
     "m05_vbc_bind": _BIND_BODY, "m05_vbc_attach": _ATTACH_BODY,
     "m05_vbc_end_begin": _END_BEGIN_BODY, "m05_vbc_end_done": _END_DONE_BODY,
@@ -726,6 +832,7 @@ _BODIES: Final = {
     "m05_vbc_claim": _CLAIM_BODY, "m05_vbc_finish": _FINISH_BODY,
     "m05_vbc_publish_offers": _PUBLISH_BODY, "m05_vbc_recovered": _RECOVERED_BODY,
     "m05_vbc_recovery_attempt": _RECOVERY_ATTEMPT_BODY,
+    "m05_vbc_reconcile": _RECONCILE_BODY, "m05_vbc_read_canonical": _READ_CANONICAL_BODY,
 }
 assert set(_BODIES) <= set(GATEWAY_NAMES)
 for _body in _BODIES.values():
