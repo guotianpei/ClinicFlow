@@ -31,8 +31,12 @@ V3  `--port N` accepted for 1, 8800, 65535 (both spellings); 0, 65536, -1, abc, 
 V4  `--host 0.0.0.0`, `--host=127.0.0.1`, `--bind`, a positional address, `--controlled` (no
     abbreviation), `--host ::` after a valid port: refused (LaunchRefused).
 V5  Secret missing or empty: refused, message names VBC_VAPI_HMAC_SECRET. The secret is not in
-    repr/str of the plan nor in any refusal message; settings_of gives UTF-8 key bytes, host and
-    port of the plan, and the VbcSettings repr does not show the key.
+    any refusal message; settings_of gives UTF-8 key bytes, host and port of the plan. Redaction
+    (v1r19, Codex ab8ad75f F1): neither repr nor str of the plan or of the settings contains the
+    key in ANY form (`key_forms`: text, UTF-8 bytes repr, escaped body, hex, ASCII part), so an
+    unredacted bytes representation of a non-ASCII key cannot pass; ASCII-key control included.
+V5b VbcSettings built directly (UTF-8 and ASCII keys): repr and str never show the key in any form.
+    Red: PASSES (VbcSettings exists and already redacts; a production redaction pin).
 V6  `--controlled-test` refused (message names VBC_CONTROLLED_TEST) unless the switch is exactly
     "1" (absent, "", "0", "true", "TRUE", "yes", " 1", "1 ", "01"); with "1": mode "controlled",
     builder vbc_controlled.build_controlled_test_service, host 127.0.0.1, port default or given.
@@ -49,7 +53,8 @@ V10 `python -m haloflow.m05.vbc_serve` in a child: `--host 0.0.0.0` (secret set)
     secret each exit 2 with a refusal line and no secret in the output (refused before build or
     serve, so nothing listens).
 
-Red attribution: V1 PASSES (constants only). Every other row fails SCAFFOLDING
+Red attribution: V1 PASSES (constants only); V5b PASSES (production VbcSettings redaction). Every
+other row fails SCAFFOLDING
 (`NotImplementedError: VBC skeleton`): in process the skeleton's exception propagates (also
 through `pytest.raises(LaunchRefused)`); the child rows report it as
 "SCAFFOLDING at red: ... NotImplementedError: VBC skeleton".
@@ -76,6 +81,23 @@ SECRET = "vbc-serve-synthetic-secret-Ω"   # synthetic; the Omega makes UTF-8 !=
 ENV: dict[str, str] = {"VBC_VAPI_HMAC_SECRET": SECRET}
 ENV_CONTROLLED: dict[str, str] = {**ENV, "VBC_CONTROLLED_TEST": "1"}
 HOST = "127.0.0.1"
+ASCII_SECRET = "vbc-serve-ascii-control-key"   # synthetic ASCII control: bytes repr == text
+
+
+def key_forms(key: str) -> list[str]:
+    """Every textual form in which the key could leak through a representation: the text, the
+    UTF-8 bytes' repr (b'...\\xce\\xa9'), the escaped body without the b'' wrapper, the hex form,
+    and the longest ASCII-only part of the text."""
+    raw = key.encode("utf-8")
+    escaped = repr(raw)[2:-1]
+    ascii_part = max("".join(c if c.isascii() else "\0" for c in key).split("\0"), key=len)
+    return [key, repr(raw), escaped, raw.hex(), ascii_part]
+
+
+def assert_key_redacted(obj: object, key: str) -> None:
+    for text in (repr(obj), str(obj)):
+        for form in key_forms(key):
+            assert form not in text, (form, text)
 PORT = 8790
 
 
@@ -202,15 +224,29 @@ def test_v5_secret_required(environ: dict[str, str]) -> None:
 def test_v5_secret_redacted_and_utf8_for_the_verifier() -> None:
     """V5 (R1: never repr'd; UTF-8 key bytes). SCAFFOLDING at red."""
     for plan in (plan_launch([], ENV), plan_launch(["--controlled-test"], ENV_CONTROLLED)):
-        assert SECRET not in repr(plan), repr(plan)
-        assert SECRET not in str(plan), str(plan)
+        assert_key_redacted(plan, SECRET)
         assert plan.secret == SECRET
     plan = plan_launch(["--port", "8801"], ENV)
     settings = settings_of(plan)
     assert settings.hmac_secret == SECRET.encode("utf-8")
     assert settings.hmac_secret == b"vbc-serve-synthetic-secret-\xce\xa9"
     assert (settings.bind_host, settings.port) == (HOST, 8801)
-    assert SECRET not in repr(settings), repr(settings)
+    assert_key_redacted(settings, SECRET)
+    # ASCII-key control: the same boundary with a key whose bytes repr equals its text
+    ascii_settings = settings_of(plan_launch([], {"VBC_VAPI_HMAC_SECRET": ASCII_SECRET}))
+    assert ascii_settings.hmac_secret == ASCII_SECRET.encode("ascii")
+    assert_key_redacted(ascii_settings, ASCII_SECRET)
+
+
+@pytest.mark.parametrize("key", [SECRET, ASCII_SECRET], ids=["utf8", "ascii"])
+def test_v5b_vbc_settings_repr_and_str_never_show_the_key(key: str) -> None:
+    """V5b (R1, Codex ab8ad75f F1): VbcSettings itself, built directly (no launcher), never shows
+    the key bytes in repr or str in any representation: the text, the bytes repr, the escaped
+    form, the hex form, or its ASCII part. PASSES at red: VbcSettings exists in vbc_listener and
+    already redacts the field (a production redaction pin, not a launcher row)."""
+    from haloflow.m05.vbc_listener import VbcSettings
+
+    assert_key_redacted(VbcSettings(hmac_secret=key.encode("utf-8")), key)
 
 
 # --- V6: controlled-test selection and gate ---
