@@ -2,9 +2,9 @@
 SYNTHETIC / TEST ONLY.
 
 Green prep: `handle` (envelope, binding authority, session attach, tool calls through the replay
-ledger, the end lifecycle), `end_sweep`, `idle_sweep` and `load_display_map` are implemented;
-`recovery_sweep` still raises NotImplementedError("VBC skeleton"). The signatures are the P1a
-interface contract.
+ledger, the end lifecycle), `end_sweep`, `idle_sweep`, `recovery_sweep` (through the
+`m05_vbc_claim` sweep mode, `vbc_units._CLAIM_SWEEP`) and `load_display_map` are implemented. The
+signatures are the P1a interface contract.
 
 Refusals: an envelope violation RAISES `ValueError` (the listener's 400); an authority refusal
 (org, assistant, phone) or a binding conflict RAISES `VbcRefused`; nothing is created by either.
@@ -126,7 +126,6 @@ from haloflow.m05.vbc_contract import (
     end_kind_for_report,
 )
 
-_SKELETON = "VBC skeleton"
 _ID_RE: Final = re.compile(r"[0-9a-f-]{36}", re.ASCII)
 #: the model-facing reply of a refused tool entry (unknown tool, arguments outside the shape)
 INVALID_TEXT: Final = BUDGET_TEXT
@@ -428,7 +427,34 @@ class Translator:
         return await self._sweep("end_begin", {"kind": "disconnect", "signal": "idle"})
 
     async def recovery_sweep(self) -> int:
-        raise NotImplementedError(_SKELETON)
+        """Rule 5: for each configured clinic, `m05_vbc_claim` in sweep mode takes the next
+        RECOVERY_PENDING row whose recovery lease has expired (new token, as in rule 2) and that
+        row gets ONE attempt under rule 3; returns how many rows it attempted."""
+        n = 0
+        for clinic in sorted({str(r.clinic_id) for r in self.settings.assistants.values()}):
+            for _ in range(_SWEEP_MAX):
+                out = await self._gw("claim", {"provider": "vapi",
+                                               "org_id": self.settings.org_id,
+                                               "clinic_id": clinic, "now": self._now(),
+                                               "sweep": True})
+                if out.get("outcome") != "RECOVER":
+                    break
+                n += 1
+                line = str(out["line_id"])
+                token = self._route_token(out.get("assistant_id"), line, clinic)
+                call = _Call(self.settings.org_id, str(out["call_id"]), clinic, line,
+                             token or "", out.get("session_id"), str(out["state"]))
+                tc, claim_token = str(out["tool_call_id"]), str(out["claim_token"])
+                try:
+                    if token is None:  # no configured credential for the line: not complete
+                        await self._gw("recovery_attempt", {
+                            **call.key(self._now()), "tool_call_id": tc,
+                            "claim_token": claim_token})
+                    else:
+                        await self._recover(call, tc, claim_token)
+                except Exception:  # noqa: BLE001, S112 - one row never stops the pass
+                    continue
+        return n
 
     # --- tool calls (C2, C3) --------------------------------------------------------------------
 

@@ -187,7 +187,8 @@ _SKELETON_BODY: Final = (
 # `"sweep": true` and NO call_id take the next due row of the command's (org, clinic) with
 # FOR UPDATE SKIP LOCKED and return its call fields (the design names no listing gateway; this
 # is the VB1 `m05_vb_sweep_handoff` null-target pattern). For an ENDING row `updated_at` is the
-# time of the last end attempt (end_begin, end_attempt, or a sweep take).
+# time of the last end attempt (end_begin, end_attempt, or a sweep take). `m05_vbc_claim` has the
+# same sweep mode for the recovery sweep (`_CLAIM_SWEEP`).
 
 _MALFORMED: Final = "RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VBC_COMMAND_MALFORMED';"
 _KEY: Final = ("provider", "org_id", "call_id", "clinic_id", "now")
@@ -475,12 +476,65 @@ _EXECUTE_OUT: Final = (
     "pg_catalog.jsonb_build_object('outcome', 'EXECUTE', 'claim_token', v_t.claim_token::text,"
     " 'resolved_payload', v_t.resolved_payload, 'takeover', v_flag)")
 
+#: claim sweep mode (vbc_vapi rule 5): `"sweep": true` and NO call_id / tool_call_id / tool_name /
+#: digest / option takes the next RECOVERY_PENDING row of the command's (org, clinic) whose
+#: recovery lease has expired, as rule 2 does (new token, `lease_until = now + LEASE_S`, the
+#: previous token fenced). Lock order: the binding row FOR SHARE SKIP LOCKED, then the ledger row
+#: FOR UPDATE SKIP LOCKED, re-checked after the lock. Returns the call fields plus `tool_call_id`,
+#: `claim_token` and outcome RECOVER, or outcome NONE.
+_CLAIM_SWEEP: Final = r"""
+    IF (p_command -> 'sweep') IS NOT NULL THEN
+        IF (p_command -> 'sweep') IS DISTINCT FROM 'true'::jsonb OR v_call IS NOT NULL
+           OR (p_command -> 'tool_call_id') IS NOT NULL OR (p_command -> 'tool_name') IS NOT NULL
+           OR (p_command -> 'digest') IS NOT NULL OR (p_command -> 'option') IS NOT NULL THEN
+            """ + _MALFORMED + r"""
+        END IF;
+        FOR v_o IN
+            SELECT t.call_id, t.tool_call_id
+              FROM {schema}.m05_vbc_tool_calls AS t
+              JOIN {schema}.m05_vbc_calls AS c
+                ON c.provider = t.provider AND c.org_id = t.org_id AND c.call_id = t.call_id
+             WHERE t.provider = 'vapi' AND t.org_id = v_org AND t.clinic_id = v_clinic
+               AND c.clinic_id = v_clinic AND t.state = 'RECOVERY_PENDING'
+               AND t.lease_until < v_now
+             ORDER BY t.lease_until, t.call_id, t.tool_call_id
+             LIMIT 1000
+        LOOP
+            SELECT * INTO v_b FROM {schema}.m05_vbc_calls AS c
+             WHERE c.provider = 'vapi' AND c.org_id = v_org AND c.call_id = v_o.call_id
+               AND c.clinic_id = v_clinic FOR SHARE SKIP LOCKED;
+            CONTINUE WHEN NOT FOUND;
+            SELECT * INTO v_t FROM {schema}.m05_vbc_tool_calls AS t
+             WHERE t.provider = 'vapi' AND t.org_id = v_org AND t.call_id = v_o.call_id
+               AND t.tool_call_id = v_o.tool_call_id FOR UPDATE SKIP LOCKED;
+            CONTINUE WHEN NOT FOUND;
+            CONTINUE WHEN v_t.state <> 'RECOVERY_PENDING' OR v_t.lease_until >= v_now;
+            UPDATE {schema}.m05_vbc_tool_calls AS t
+               SET claim_token = pg_catalog.gen_random_uuid(),
+                   lease_until = v_now + """ + _LEASE + r""", updated_at = v_now
+             WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id
+               AND t.call_id = v_t.call_id AND t.tool_call_id = v_t.tool_call_id
+            RETURNING * INTO v_t;
+            RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object(
+                'outcome', 'RECOVER', 'tool_call_id', v_t.tool_call_id,
+                'claim_token', v_t.claim_token::text);
+        END LOOP;
+        RETURN pg_catalog.jsonb_build_object('outcome', 'NONE');
+    END IF;
+    IF v_call IS NULL OR (p_command -> 'tool_call_id') IS NULL
+       OR (p_command -> 'tool_name') IS NULL OR (p_command -> 'digest') IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;
+"""
+
 # t246: the replay ledger claim (C3; vbc_vapi docstring rules 1-2; C2 "Tools after end": a NEW
 # tool_call_id executes only on a BOUND binding, otherwise it is stored DONE ENDED_TEXT; a book is
-# resolved here against the binding's CURRENT generation, else stored DONE LATEST_TEXT)
-_CLAIM_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "tool_name", "digest"),
-                                                        ("option",)),
-                              _lock_call("SHARE"), r"""
+# resolved here against the binding's CURRENT generation, else stored DONE LATEST_TEXT); sweep
+# mode above (rule 5)
+_CLAIM_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    ("provider", "org_id", "clinic_id", "now"),
+    ("call_id", "tool_call_id", "tool_name", "digest", "option", "sweep")),
+                              _CLAIM_SWEEP, _lock_call("SHARE"), r"""
     IF (p_command ->> 'tool_name') IS NULL
        OR NOT ((p_command ->> 'tool_name') = ANY (ARRAY[""" + _in(TOOLS) + r"""]))
        OR (p_command ->> 'digest') IS NULL OR (p_command ->> 'digest') !~ '^[0-9a-f]{64}$'
