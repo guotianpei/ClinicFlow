@@ -11,8 +11,10 @@ section 4) and the P1a interface contract. Composed behind `include_vbc` on VB1 
   - `m05_vbc_reconciliations`: evidence linkage for an UNRESOLVED VB1 operation (C4s), unique
     per op_id.
   The runtime role holds no table privilege; the owner holds exact DML.
-- t240..t252: one typed SECURITY DEFINER gateway per unit, EXECUTE to the runtime role only. At
-  the skeleton stage every body raises `P0001 'VBC skeleton'`.
+- t240..t252: one typed SECURITY DEFINER gateway per unit, EXECUTE to the runtime role only.
+  Green prep: t240..t250 (binding lifecycle and replay ledger) have real bodies (conventions,
+  clinic scope, lock order and sweep mode are stated above `_BIND_BODY`); t251 / t252
+  (`m05_vbc_reconcile`, `m05_vbc_read_canonical`) still raise `P0001 'VBC skeleton'`.
   There is no controlled-test database role yet: `m05_vbc_reconcile` is granted to the runtime
   role like the others (recorded for the red packet; C4s asks for controlled-test authority).
 """
@@ -31,8 +33,16 @@ from haloflow.m05.vb_units import VB1_TARGET as BASELINE_TARGET
 from haloflow.m05.vbc_contract import (
     BINDING_STATES,
     END_DONE,
+    ENDED_TEXT,
+    HANDOFF_DONE,
+    LATEST_TEXT,
+    LEASE_S,
     LEDGER_STATES,
     TOOLS,
+    VBC_BINDING_CONFLICT,
+    VBC_FENCED,
+    VBC_NOT_COMPLETE,
+    VBC_PAYLOAD_MISMATCH,
     VBC_SKELETON,
 )
 
@@ -155,7 +165,520 @@ _SKELETON_BODY: Final = (
     f"    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '{SKELETON_MESSAGE}';\n"
     "END;\n")
 
-GATEWAYS: Final = tuple((f"t{BASELINE_TARGET + 2 + i}_{name}", name, _SKELETON_BODY)
+# --- gateway bodies (green prep: binding lifecycle t240..t245, ledger t246..t250) ---------------
+#
+# Conventions (the VB1 CP2 conventions, vb_units.py): every vbc / VB1 relation is
+# `{schema}`-qualified, built-ins are pg_catalog-qualified, no dynamic SQL; every timestamp written
+# is the command's `now`. A command is ONE flat object; its top-level keys must be exactly the
+# gateway's required keys plus any of its optional keys, `provider` must be 'vapi' and `now` must
+# be present, else P0001 VBC_COMMAND_MALFORMED before anything is read.
+#
+# Clinic scope: the binding row is always selected by (provider, org_id, call_id) AND the
+# command's clinic_id; a row of another clinic is P0002 VBC_NOT_FOUND (only `m05_vbc_bind` looks
+# a call up without the clinic, to detect VBC_BINDING_CONFLICT).
+#
+# Lock order (design C2, everywhere in vbc): binding row, then ledger row, then offer rows. The
+# end gateways take the binding FOR UPDATE; claim and finish take it FOR SHARE (so a concurrent
+# end and new tool serialise on it, N8); publish_offers takes it FOR UPDATE (it advances the
+# counters). No gateway waits on a VB1 row: VB1 calls are made by the Translator outside any vbc
+# transaction.
+#
+# Sweep mode: `m05_vbc_end_begin` (signal 'idle') and `m05_vbc_end_attempt` with the key
+# `"sweep": true` and NO call_id take the next due row of the command's (org, clinic) with
+# FOR UPDATE SKIP LOCKED and return its call fields (the design names no listing gateway; this
+# is the VB1 `m05_vb_sweep_handoff` null-target pattern). For an ENDING row `updated_at` is the
+# time of the last end attempt (end_begin, end_attempt, or a sweep take).
+
+_MALFORMED: Final = "RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'VBC_COMMAND_MALFORMED';"
+_KEY: Final = ("provider", "org_id", "call_id", "clinic_id", "now")
+_TOOL_KEY: Final = (*_KEY, "tool_call_id")
+
+
+def _lit(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _raise(message: str, code: str = "P0001") -> str:
+    return f"RAISE EXCEPTION USING ERRCODE = '{code}', MESSAGE = '{message}';"
+
+
+_DECLARE: Final = r"""
+DECLARE
+    v_keys text[];
+    v_now timestamptz;
+    v_org text;
+    v_call text;
+    v_clinic text;
+    v_tc text;
+    v_txt text;
+    v_kind text;
+    v_b record;
+    v_t record;
+    v_o record;
+    v_payload jsonb;
+    v_reply text;
+    v_n integer := 0;
+    v_gen integer;
+    v_no integer;
+    v_flag boolean := false;
+    v_nos jsonb;
+"""
+
+
+def _keys(required: Iterable[str], optional: Iterable[str] = ()) -> str:
+    req = sorted(set(required))
+    every = sorted(set(req) | set(optional))
+    return r"""
+    IF pg_catalog.jsonb_typeof(p_command) IS DISTINCT FROM 'object' THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_keys
+      FROM pg_catalog.jsonb_object_keys(p_command) AS k;
+    v_keys := COALESCE(v_keys, ARRAY[]::text[]);
+    IF NOT (v_keys @> ARRAY[""" + _in(req) + r"""]::text[]
+            AND v_keys <@ ARRAY[""" + _in(every) + r"""]::text[])
+       OR (p_command ->> 'now') IS NULL OR (p_command ->> 'provider') IS DISTINCT FROM 'vapi'
+       OR (p_command ->> 'org_id') IS NULL OR (p_command ->> 'clinic_id') IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    v_now := (p_command ->> 'now')::timestamptz;
+    v_org := p_command ->> 'org_id';
+    v_clinic := p_command ->> 'clinic_id';
+    v_call := p_command ->> 'call_id';
+"""
+
+
+def _lock_call(mode: str) -> str:
+    """The binding row of the command's call AND clinic, locked `mode`; else VBC_NOT_FOUND."""
+    return r"""
+    IF v_call IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    SELECT * INTO v_b FROM {schema}.m05_vbc_calls AS c
+     WHERE c.provider = 'vapi' AND c.org_id = v_org AND c.call_id = v_call
+       AND c.clinic_id = v_clinic FOR """ + mode + r""";
+    IF NOT FOUND THEN
+        """ + _raise("VBC_NOT_FOUND", "P0002") + r"""
+    END IF;
+"""
+
+
+#: the ledger row of the command's tool call, FOR UPDATE (after the binding row: lock order)
+_LOCK_TOOL: Final = r"""
+    v_tc := p_command ->> 'tool_call_id';
+    IF v_tc IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    SELECT * INTO v_t FROM {schema}.m05_vbc_tool_calls AS t
+     WHERE t.provider = 'vapi' AND t.org_id = v_org AND t.call_id = v_call
+       AND t.tool_call_id = v_tc FOR UPDATE;
+"""
+
+_TOOL_NOT_FOUND: Final = r"""
+    IF NOT FOUND THEN
+        """ + _raise("VBC_NOT_FOUND", "P0002") + r"""
+    END IF;
+"""
+
+#: the call fields a lifecycle gateway returns (never another clinic's: scope checked above)
+_CALL_OUT: Final = (
+    "pg_catalog.jsonb_build_object('call_id', v_b.call_id, 'clinic_id', v_b.clinic_id,"
+    " 'line_id', v_b.line_id, 'assistant_id', v_b.assistant_id,"
+    " 'session_id', v_b.session_id::text, 'state', v_b.state, 'end_kind', v_b.end_kind,"
+    " 'end_result_kind', v_b.end_result_kind, 'end_attempts', v_b.end_attempts)")
+
+_LEASE: Final = f"interval '{LEASE_S} seconds'"
+_IDLE: Final = "interval '30 minutes'"
+_END_RETRY: Final = "interval '60 seconds'"
+
+# t240: first writer wins (C2 steps 1-3)
+_BIND_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    (*_KEY, "assistant_id", "phone_number_id", "line_id")), r"""
+    v_txt := p_command ->> 'line_id';
+    IF v_call IS NULL OR v_txt IS NULL OR (p_command ->> 'assistant_id') IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM {schema}.m05_vb_lines AS l
+                    WHERE l.line_id = v_txt AND l.clinic_id = v_clinic) THEN
+        """ + _raise(VBC_BINDING_CONFLICT) + r"""
+    END IF;
+    INSERT INTO {schema}.m05_vbc_calls AS c (provider, org_id, call_id, assistant_id,
+        phone_number_id, line_id, clinic_id, created_at, last_event_at, updated_at)
+    VALUES ('vapi', v_org, v_call, p_command ->> 'assistant_id',
+            p_command ->> 'phone_number_id', v_txt, v_clinic, v_now, v_now, v_now)
+    ON CONFLICT (provider, org_id, call_id) DO NOTHING
+    RETURNING * INTO v_b;
+    v_flag := FOUND;
+    IF NOT v_flag THEN
+        SELECT * INTO v_b FROM {schema}.m05_vbc_calls AS c
+         WHERE c.provider = 'vapi' AND c.org_id = v_org AND c.call_id = v_call FOR UPDATE;
+        IF v_b.assistant_id IS DISTINCT FROM (p_command ->> 'assistant_id')
+           OR v_b.line_id IS DISTINCT FROM v_txt OR v_b.clinic_id IS DISTINCT FROM v_clinic
+           OR (v_b.phone_number_id IS NOT NULL AND (p_command ->> 'phone_number_id') IS NOT NULL
+               AND v_b.phone_number_id IS DISTINCT FROM (p_command ->> 'phone_number_id')) THEN
+            """ + _raise(VBC_BINDING_CONFLICT) + r"""
+        END IF;
+        UPDATE {schema}.m05_vbc_calls AS c
+           SET last_event_at = GREATEST(c.last_event_at, v_now)
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+    END IF;
+    RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object('created', v_flag);
+END;
+"""))
+
+# t241: session attach (set once, else equal)
+_ATTACH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_KEY, "session_id")),
+                               _lock_call("UPDATE"), r"""
+    v_txt := p_command ->> 'session_id';
+    IF v_txt IS NULL
+       OR v_txt !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF v_b.session_id IS NULL THEN
+        UPDATE {schema}.m05_vbc_calls AS c SET session_id = v_txt::uuid
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+    ELSIF v_b.session_id <> v_txt::uuid THEN
+        """ + _raise(VBC_BINDING_CONFLICT) + r"""
+    END IF;
+    RETURN """ + _CALL_OUT + r""";
+END;
+"""))
+
+# t242: the first end signal BOUND -> ENDING (any later signal: NOOP, calls nothing); a status
+# signal records ended_status_at once. Sweep mode (signal 'idle', "sweep": true, no call_id): the
+# next BOUND row of the clinic with no event for 30 minutes.
+_END_BEGIN_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    ("provider", "org_id", "clinic_id", "now", "kind", "signal"), ("call_id", "sweep")), r"""
+    v_kind := p_command ->> 'kind';
+    v_txt := p_command ->> 'signal';
+    IF v_kind IS NULL OR NOT (v_kind = ANY (ARRAY[""" + _in(END_KINDS) + r"""]))
+       OR v_txt IS NULL OR NOT (v_txt = ANY (ARRAY['status', 'report', 'idle']))
+       OR ((v_txt = 'idle') IS DISTINCT FROM (v_call IS NULL))
+       OR ((p_command -> 'sweep') IS NOT NULL) IS DISTINCT FROM (v_call IS NULL)
+       OR ((p_command -> 'sweep') IS NOT NULL
+           AND (p_command -> 'sweep') IS DISTINCT FROM 'true'::jsonb) THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF v_call IS NULL THEN
+        SELECT * INTO v_b FROM {schema}.m05_vbc_calls AS c
+         WHERE c.provider = 'vapi' AND c.org_id = v_org AND c.clinic_id = v_clinic
+           AND c.state = 'BOUND' AND c.last_event_at <= v_now - """ + _IDLE + r"""
+         ORDER BY c.last_event_at, c.call_id LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('outcome', 'NONE');
+        END IF;
+    ELSE""" + _lock_call("UPDATE").replace("\n", "\n    ") + r"""
+    END IF;
+    IF v_b.state = 'BOUND' THEN
+        UPDATE {schema}.m05_vbc_calls AS c
+           SET state = 'ENDING', end_kind = v_kind, updated_at = v_now,
+               ended_status_at = CASE WHEN v_txt = 'status'
+                                      THEN COALESCE(c.ended_status_at, v_now)
+                                      ELSE c.ended_status_at END
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+        v_flag := true;
+    ELSIF v_txt = 'status' AND v_b.ended_status_at IS NULL THEN
+        UPDATE {schema}.m05_vbc_calls AS c SET ended_status_at = v_now
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+    END IF;
+    RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object(
+        'outcome', CASE WHEN v_flag THEN 'BEGUN' ELSE 'NOOP' END);
+END;
+"""))
+
+# t243: ENDING -> ENDED ONLY with an end-predicate kind (section 2b); ENDED: NOOP
+_END_DONE_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_KEY, "kind")),
+                                 _lock_call("UPDATE"), r"""
+    v_kind := p_command ->> 'kind';
+    IF v_kind IS NULL OR NOT (v_kind = ANY (ARRAY[""" + _in(sorted(END_DONE)) + r"""])) THEN
+        """ + _raise(VBC_NOT_COMPLETE) + r"""
+    END IF;
+    IF v_b.state = 'ENDING' THEN
+        UPDATE {schema}.m05_vbc_calls AS c
+           SET state = 'ENDED', end_result_kind = v_kind, updated_at = v_now
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+        RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object('outcome', 'ENDED');
+    ELSIF v_b.state = 'ENDED' THEN
+        RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object('outcome', 'NOOP');
+    END IF;
+    """ + _raise("VBC_INVALID_STATE") + r"""
+END;
+"""))
+
+# t244: a not-complete end attempt on an ENDING row (+1, attempt time); ENDED/BOUND: NOOP.
+# Sweep mode ("sweep": true, no call_id): take the next ENDING row last attempted >= 60 s ago.
+_END_ATTEMPT_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    ("provider", "org_id", "clinic_id", "now"), ("call_id", "sweep")), r"""
+    IF ((p_command -> 'sweep') IS NOT NULL) IS DISTINCT FROM (v_call IS NULL)
+       OR ((p_command -> 'sweep') IS NOT NULL
+           AND (p_command -> 'sweep') IS DISTINCT FROM 'true'::jsonb) THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF v_call IS NULL THEN
+        SELECT * INTO v_b FROM {schema}.m05_vbc_calls AS c
+         WHERE c.provider = 'vapi' AND c.org_id = v_org AND c.clinic_id = v_clinic
+           AND c.state = 'ENDING' AND c.updated_at <= v_now - """ + _END_RETRY + r"""
+         ORDER BY c.updated_at, c.call_id LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN pg_catalog.jsonb_build_object('outcome', 'NONE');
+        END IF;
+        UPDATE {schema}.m05_vbc_calls AS c SET updated_at = v_now
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+        RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object('outcome', 'TAKEN');
+    END IF;""" + _lock_call("UPDATE") + r"""
+    IF v_b.state = 'ENDING' THEN
+        UPDATE {schema}.m05_vbc_calls AS c
+           SET end_attempts = LEAST(c.end_attempts + 1, 1000000), updated_at = v_now
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+        v_flag := true;
+    END IF;
+    RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object(
+        'outcome', CASE WHEN v_flag THEN 'ATTEMPTED' ELSE 'NOOP' END);
+END;
+"""))
+
+# t245: the report is data, set once by the first end-of-call-report, in any state
+_REPORT_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_KEY, "report_kind")),
+                               _lock_call("UPDATE"), r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'report_kind') IS DISTINCT FROM 'string' THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF v_b.report_at IS NULL THEN
+        UPDATE {schema}.m05_vbc_calls AS c
+           SET report_kind = p_command ->> 'report_kind', report_at = v_now
+         WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id
+        RETURNING * INTO v_b;
+        v_flag := true;
+    END IF;
+    RETURN """ + _CALL_OUT + r""" || pg_catalog.jsonb_build_object('recorded', v_flag);
+END;
+"""))
+
+_INSERT_TOOL: Final = r"""
+            INSERT INTO {schema}.m05_vbc_tool_calls AS t (provider, org_id, call_id,
+                tool_call_id, clinic_id, digest, tool_name, resolved_payload, state, claim_token,
+                lease_until, reply_text, created_at, updated_at, finished_at)
+            VALUES ('vapi', v_org, v_call, v_tc, v_clinic, p_command ->> 'digest',
+                    p_command ->> 'tool_name', v_payload, __STATE__, __TOKEN__, __LEASE__,
+                    v_reply, v_now, v_now, __FINISHED__)
+            ON CONFLICT (provider, org_id, call_id, tool_call_id) DO NOTHING
+            RETURNING * INTO v_t;"""
+
+_EXECUTE_OUT: Final = (
+    "pg_catalog.jsonb_build_object('outcome', 'EXECUTE', 'claim_token', v_t.claim_token::text,"
+    " 'resolved_payload', v_t.resolved_payload, 'takeover', v_flag)")
+
+# t246: the replay ledger claim (C3; vbc_vapi docstring rules 1-2; C2 "Tools after end": a NEW
+# tool_call_id executes only on a BOUND binding, otherwise it is stored DONE ENDED_TEXT; a book is
+# resolved here against the binding's CURRENT generation, else stored DONE LATEST_TEXT)
+_CLAIM_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "tool_name", "digest"),
+                                                        ("option",)),
+                              _lock_call("SHARE"), r"""
+    IF (p_command ->> 'tool_name') IS NULL
+       OR NOT ((p_command ->> 'tool_name') = ANY (ARRAY[""" + _in(TOOLS) + r"""]))
+       OR (p_command ->> 'digest') IS NULL OR (p_command ->> 'digest') !~ '^[0-9a-f]{64}$'
+       OR ((p_command ->> 'tool_name') = 'book')
+          IS DISTINCT FROM COALESCE(pg_catalog.jsonb_typeof(p_command -> 'option') = 'number',
+                                    false) THEN
+        """ + _MALFORMED + r"""
+    END IF;""" + _LOCK_TOOL + r"""
+    IF NOT FOUND THEN
+        IF v_b.state <> 'BOUND' THEN
+            v_reply := """ + _lit(ENDED_TEXT) + r""";
+        ELSIF (p_command ->> 'tool_name') = 'book' THEN
+            SELECT * INTO v_o FROM {schema}.m05_vbc_offer_choices AS o
+             WHERE o.provider = 'vapi' AND o.org_id = v_org AND o.call_id = v_call
+               AND o.generation = v_b.offer_generation
+               AND o.option_no::numeric = (p_command ->> 'option')::numeric;
+            IF FOUND THEN
+                v_payload := pg_catalog.jsonb_build_object(
+                    'option_no', v_o.option_no, 'generation', v_o.generation,
+                    'handle', v_o.handle, 'fields', v_o.fields);
+            ELSE
+                v_reply := """ + _lit(LATEST_TEXT) + r""";
+            END IF;
+        END IF;
+        IF v_reply IS NOT NULL THEN""" + _INSERT_TOOL.replace("__STATE__", "'DONE'")
+                             .replace("__TOKEN__", "NULL").replace("__LEASE__", "NULL")
+                             .replace("__FINISHED__", "v_now") + r"""
+            IF FOUND THEN
+                RETURN pg_catalog.jsonb_build_object(
+                    'outcome', CASE WHEN v_b.state <> 'BOUND' THEN 'ENDED' ELSE 'LATEST' END,
+                    'reply_text', v_reply);
+            END IF;
+        ELSE""" + _INSERT_TOOL.replace("__STATE__", "'CLAIMED'")
+                             .replace("__TOKEN__", "pg_catalog.gen_random_uuid()")
+                             .replace("__LEASE__", "v_now + " + _LEASE)
+                             .replace("__FINISHED__", "NULL") + r"""
+            IF FOUND THEN
+                RETURN """ + _EXECUTE_OUT + r""";
+            END IF;
+        END IF;
+        -- a concurrent first claim of the same key committed first: decide on its row
+        SELECT * INTO v_t FROM {schema}.m05_vbc_tool_calls AS t
+         WHERE t.provider = 'vapi' AND t.org_id = v_org AND t.call_id = v_call
+           AND t.tool_call_id = v_tc FOR UPDATE;""" + _TOOL_NOT_FOUND + r"""
+    END IF;
+    IF v_t.digest <> (p_command ->> 'digest') OR v_t.tool_name <> (p_command ->> 'tool_name') THEN
+        """ + _raise(VBC_PAYLOAD_MISMATCH) + r"""
+    END IF;
+    IF v_t.state IN ('DONE', 'RECOVERED') THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'REPLAY', 'reply_text', v_t.reply_text);
+    END IF;
+    IF v_t.lease_until >= v_now THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'WAIT');
+    END IF;
+    IF v_t.state = 'CLAIMED' AND v_t.tool_name = 'book' THEN
+        -- C3 rule for book: re-executed with the STORED resolved_payload under a new token
+        UPDATE {schema}.m05_vbc_tool_calls AS t
+           SET claim_token = pg_catalog.gen_random_uuid(), lease_until = v_now + """ + _LEASE
+                              + r""", updated_at = v_now
+         WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+           AND t.tool_call_id = v_t.tool_call_id
+        RETURNING * INTO v_t;
+        v_flag := true;
+        RETURN """ + _EXECUTE_OUT + r""";
+    END IF;
+    -- non-book CLAIMED (expired) or RECOVERY_PENDING (recovery lease expired): take the recovery
+    UPDATE {schema}.m05_vbc_tool_calls AS t
+       SET state = 'RECOVERY_PENDING', claim_token = pg_catalog.gen_random_uuid(),
+           lease_until = v_now + """ + _LEASE + r""", updated_at = v_now
+     WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+       AND t.tool_call_id = v_t.tool_call_id
+    RETURNING * INTO v_t;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'RECOVER',
+                                         'claim_token', v_t.claim_token::text);
+END;
+"""))
+
+_FENCED_OUT: Final = (
+    "pg_catalog.jsonb_build_object('outcome', '" + VBC_FENCED + "', 'reply_text', v_t.reply_text)")
+_TOKEN_OK: Final = "v_t.claim_token::text IS NOT DISTINCT FROM (p_command ->> 'claim_token')"
+
+# t247: finish (token-checked); anything else RETURNS VBC_FENCED with the stored reply
+_FINISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_token", "reply_text")),
+                               _lock_call("SHARE"), r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'reply_text') IS DISTINCT FROM 'string' THEN
+        """ + _MALFORMED + r"""
+    END IF;""" + _LOCK_TOOL + _TOOL_NOT_FOUND + r"""
+    IF v_t.state <> 'CLAIMED' OR NOT (""" + _TOKEN_OK + r""") THEN
+        RETURN """ + _FENCED_OUT + r""";
+    END IF;
+    UPDATE {schema}.m05_vbc_tool_calls AS t
+       SET state = 'DONE', reply_text = p_command ->> 'reply_text', claim_token = NULL,
+           lease_until = NULL, updated_at = v_now, finished_at = v_now
+     WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+       AND t.tool_call_id = v_t.tool_call_id;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'FINISHED');
+END;
+"""))
+
+# t248: atomic offer publication (vbc_vapi rule 7; vbc_support contract)
+_PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_token", "offers")),
+                                _lock_call("UPDATE"), _LOCK_TOOL, _TOOL_NOT_FOUND, r"""
+    IF v_t.state <> 'CLAIMED' OR NOT (""" + _TOKEN_OK + r""") THEN
+        RETURN """ + _FENCED_OUT + r""";
+    END IF;
+    IF pg_catalog.jsonb_typeof(p_command -> 'offers') IS DISTINCT FROM 'array' THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    IF pg_catalog.jsonb_array_length(p_command -> 'offers') < 1
+       OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') AS e
+                   WHERE pg_catalog.jsonb_typeof(e -> 'handle') IS DISTINCT FROM 'string'
+                      OR pg_catalog.jsonb_typeof(e -> 'fields') IS DISTINCT FROM 'object'
+                      OR pg_catalog.jsonb_typeof(e -> 'display_text')
+                         IS DISTINCT FROM 'string') THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    v_gen := v_b.offer_generation + 1;
+    v_no := v_b.next_option_no;
+    INSERT INTO {schema}.m05_vbc_offer_choices AS o (provider, org_id, call_id, generation,
+        option_no, handle, fields, display_text, created_at)
+    SELECT 'vapi', v_org, v_call, v_gen, v_no + (x.ord - 1)::integer, x.e ->> 'handle',
+           x.e -> 'fields', x.e ->> 'display_text', v_now
+      FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') WITH ORDINALITY AS x(e, ord);
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    SELECT pg_catalog.string_agg('Option ' || (v_no + (x.ord - 1)::integer)::text || ': '
+                                 || (x.e ->> 'display_text') || '.', ' ' ORDER BY x.ord),
+           pg_catalog.jsonb_agg(v_no + (x.ord - 1)::integer ORDER BY x.ord)
+      INTO v_reply, v_nos
+      FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') WITH ORDINALITY AS x(e, ord);
+    UPDATE {schema}.m05_vbc_calls AS c
+       SET next_option_no = v_no + v_n, offer_generation = v_gen
+     WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id;
+    UPDATE {schema}.m05_vbc_tool_calls AS t
+       SET state = 'DONE', reply_text = v_reply, claim_token = NULL, lease_until = NULL,
+           updated_at = v_now, finished_at = v_now
+     WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+       AND t.tool_call_id = v_t.tool_call_id;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'PUBLISHED', 'generation', v_gen,
+                                         'option_nos', v_nos, 'reply_text', v_reply);
+END;
+"""))
+
+# t249: recovery completion, fenced (vbc_vapi rule 6); RECOVERED: token-independent NOOP
+_RECOVERED_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    (*_TOOL_KEY, "claim_token", "kind", "reply_text")), _lock_call("SHARE"), r"""
+    IF pg_catalog.jsonb_typeof(p_command -> 'reply_text') IS DISTINCT FROM 'string'
+       OR (p_command ->> 'kind') IS NULL THEN
+        """ + _MALFORMED + r"""
+    END IF;""" + _LOCK_TOOL + _TOOL_NOT_FOUND + r"""
+    IF v_t.state = 'RECOVERED' THEN
+        RETURN pg_catalog.jsonb_build_object('outcome', 'NOOP', 'reply_text', v_t.reply_text);
+    END IF;
+    IF v_t.state <> 'RECOVERY_PENDING' OR NOT (""" + _TOKEN_OK + r""") THEN
+        RETURN """ + _FENCED_OUT + r""";
+    END IF;
+    IF NOT ((p_command ->> 'kind') = ANY (ARRAY[""" + _in(sorted(HANDOFF_DONE)) + r"""])) THEN
+        """ + _raise(VBC_NOT_COMPLETE) + r"""
+    END IF;
+    UPDATE {schema}.m05_vbc_tool_calls AS t
+       SET state = 'RECOVERED', reply_text = p_command ->> 'reply_text', claim_token = NULL,
+           lease_until = NULL, updated_at = v_now, finished_at = v_now
+     WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+       AND t.tool_call_id = v_t.tool_call_id
+    RETURNING * INTO v_t;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'RECOVERED', 'reply_text', v_t.reply_text);
+END;
+"""))
+
+# t250: a not-complete recovery attempt, fenced; token and recovery lease kept (rule 3)
+_RECOVERY_ATTEMPT_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_token")),
+                                         _lock_call("SHARE"), _LOCK_TOOL, _TOOL_NOT_FOUND, r"""
+    IF v_t.state <> 'RECOVERY_PENDING' OR NOT (""" + _TOKEN_OK + r""") THEN
+        RETURN """ + _FENCED_OUT + r""";
+    END IF;
+    UPDATE {schema}.m05_vbc_tool_calls AS t
+       SET recovery_attempts = LEAST(t.recovery_attempts + 1, 1000000), updated_at = v_now
+     WHERE t.provider = v_t.provider AND t.org_id = v_t.org_id AND t.call_id = v_t.call_id
+       AND t.tool_call_id = v_t.tool_call_id
+    RETURNING * INTO v_t;
+    RETURN pg_catalog.jsonb_build_object('outcome', 'ATTEMPTED',
+                                         'recovery_attempts', v_t.recovery_attempts);
+END;
+"""))
+
+_BODIES: Final = {
+    "m05_vbc_bind": _BIND_BODY, "m05_vbc_attach": _ATTACH_BODY,
+    "m05_vbc_end_begin": _END_BEGIN_BODY, "m05_vbc_end_done": _END_DONE_BODY,
+    "m05_vbc_end_attempt": _END_ATTEMPT_BODY, "m05_vbc_report": _REPORT_BODY,
+    "m05_vbc_claim": _CLAIM_BODY, "m05_vbc_finish": _FINISH_BODY,
+    "m05_vbc_publish_offers": _PUBLISH_BODY, "m05_vbc_recovered": _RECOVERED_BODY,
+    "m05_vbc_recovery_attempt": _RECOVERY_ATTEMPT_BODY,
+}
+assert set(_BODIES) <= set(GATEWAY_NAMES)
+for _body in _BODIES.values():
+    assert not re.search(r"__[A-Z_]+__", _body)
+
+GATEWAYS: Final = tuple((f"t{BASELINE_TARGET + 2 + i}_{name}", name,
+                         _BODIES.get(name, _SKELETON_BODY))
                         for i, name in enumerate(GATEWAY_NAMES))
 assert not re.search(r"__[A-Z_]+__", T239_SQL)
 
