@@ -82,6 +82,17 @@
       "tenant_schema_privileges": [
         "USAGE"
       ]
+    },
+    "haloflow_vbc_controlled": {
+      "login": false,
+      "superuser": false,
+      "createdb": false,
+      "createrole": false,
+      "replication": false,
+      "bypassrls": false,
+      "tenant_schema_privileges": [
+        "USAGE"
+      ]
     }
   },
   "role_memberships": [
@@ -129,6 +140,13 @@
     },
     {
       "role": "haloflow_support",
+      "member": "haloflow_migrator",
+      "set": true,
+      "inherit": false,
+      "admin": false
+    },
+    {
+      "role": "haloflow_vbc_controlled",
       "member": "haloflow_migrator",
       "set": true,
       "inherit": false,

@@ -11,14 +11,12 @@ section 4) and the P1a interface contract. Composed behind `include_vbc` on VB1 
   - `m05_vbc_reconciliations`: evidence linkage for an UNRESOLVED VB1 operation (C4s), unique
     per op_id.
   The runtime role holds no table privilege; the owner holds exact DML.
-- t240..t252: one typed SECURITY DEFINER gateway per unit, EXECUTE to the runtime role only.
-  Green prep: t240..t250 (binding lifecycle and replay ledger) have real bodies (conventions,
-  clinic scope, lock order and sweep mode are stated above `_BIND_BODY`); t251 / t252
-  (`m05_vbc_reconcile`, `m05_vbc_read_canonical`, design C4s) have real bodies (stated above
-  `_READ_CANONICAL_BODY`).
-  There is no controlled-test database role yet: `m05_vbc_reconcile` and
-  `m05_vbc_read_canonical` are granted to the runtime role like the others (recorded for the red
-  packet; C4s asks for controlled-test authority, the pending correction).
+- t240..t252: one typed SECURITY DEFINER gateway per unit. Green prep: t240..t250 (binding
+  lifecycle and replay ledger) have real bodies (conventions, clinic scope, lock order and sweep
+  mode are stated above `_BIND_BODY`); t251 / t252 (`m05_vbc_reconcile`,
+  `m05_vbc_read_canonical`, design C4s) have real bodies (stated above `_READ_CANONICAL_BODY`).
+  EXECUTE: t240..t250 to the runtime role only; t251 / t252 to the controlled-test role
+  `haloflow_vbc_controlled` only (alembic 010, red packet section 6), never to the runtime.
 """
 
 from __future__ import annotations
@@ -843,14 +841,27 @@ GATEWAYS: Final = tuple((f"t{BASELINE_TARGET + 2 + i}_{name}", name,
                         for i, name in enumerate(GATEWAY_NAMES))
 assert not re.search(r"__[A-Z_]+__", T239_SQL)
 
+#: the controlled-test execution role (alembic 010, design C4s, red packet section 6): NOLOGIN,
+#: reachable only through the migrator's SET-only edge; EXECUTE on t251 / t252 and nothing else
+CONTROLLED_ROLE: Final = "haloflow_vbc_controlled"
+CONTROLLED_GATEWAYS: Final = frozenset({"m05_vbc_reconcile", "m05_vbc_read_canonical"})
+assert CONTROLLED_GATEWAYS.issubset(GATEWAY_NAMES)
+
+
+def _grantee(name: str) -> str:
+    """t251 / t252 to the controlled-test role only; every other gateway to the runtime."""
+    return CONTROLLED_ROLE if name in CONTROLLED_GATEWAYS else RUNTIME_ROLE
+
+
 _ALL: Final[dict[str, str | UnitDefinition]] = {
     SCHEMA_MIGRATION_ID: T239_SQL,
-    **{mid: _definition(name, "volatile", body, RUNTIME_ROLE) for mid, name, body in GATEWAYS},
+    **{mid: _definition(name, "volatile", body, _grantee(name)) for mid, name, body in GATEWAYS},
 }
 VBC_TENANT_MIGRATIONS: Final[UnitDefinitions] = MappingProxyType(dict(sorted(_ALL.items())))
 VBC_INSTALLED_STATE_PROFILES: Final = MappingProxyType({
-    mid: _profile(name, "volatile", RUNTIME_ROLE) for mid, name, _body in GATEWAYS})
+    mid: _profile(name, "volatile", _grantee(name)) for mid, name, _body in GATEWAYS})
 assert len(VBC_TENANT_MIGRATIONS) == VBC_TARGET - BASELINE_TARGET
 
-__all__ = ["GATEWAYS", "GATEWAY_NAMES", "SCHEMA_MIGRATION_ID", "SKELETON_MESSAGE", "T239_SQL",
+__all__ = ["CONTROLLED_GATEWAYS", "CONTROLLED_ROLE", "GATEWAYS", "GATEWAY_NAMES",
+           "SCHEMA_MIGRATION_ID", "SKELETON_MESSAGE", "T239_SQL",
            "TABLES", "VBC_INSTALLED_STATE_PROFILES", "VBC_TARGET", "VBC_TENANT_MIGRATIONS"]

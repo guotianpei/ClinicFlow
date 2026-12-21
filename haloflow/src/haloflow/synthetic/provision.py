@@ -193,8 +193,9 @@ GROUP_ROLES: Final = frozenset({
     "haloflow_control_audit_writer", "haloflow_identity_owner", "haloflow_m02_append_owner",
     "haloflow_m02_lock_owner", "haloflow_m02_projection_owner", "haloflow_m02_read_owner",
     "haloflow_m05_owner", "haloflow_migrator", "haloflow_owner", "haloflow_provisioner",
-    "haloflow_runtime", "haloflow_staff_owner", "haloflow_support", "haloflow_support_ro"})
-ALEMBIC_HEAD: Final = "009"
+    "haloflow_runtime", "haloflow_staff_owner", "haloflow_support", "haloflow_support_ro",
+    "haloflow_vbc_controlled"})
+ALEMBIC_HEAD: Final = "010"
 SCRAM_ITERATIONS: Final = 4096
 GRANT_WINDOW: Final = timedelta(hours=2)
 SETTINGS: Final = {"lead_days": 2, "send_time": "10:00:00", "window_start": "09:00:00",
