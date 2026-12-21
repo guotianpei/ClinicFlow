@@ -6,6 +6,21 @@ display map) and C3 (crash rules), section 3 rows T1, T2, T3, T3b, T3c, T3d, T3e
 T6.
 SYNTHETIC ONLY.
 
+Effect oracle (v1r17, F-C1: lead self-report 20261221T030707Z-claude-to-codex-75e1ac91, Codex
+ALIGN a3e08f11, `Work Session 2026-12-06/codex_vbc-p1a-self-report-75e1ac91-review.md`).
+`FaultGateways.commands` records every VB1 gateway command a worker attempts, before delegation
+or an injected fault. `Worker.effects()` is that raw list in order, duplicates kept, restricted
+to `EFFECT_GWS`, minus exactly the LOOKUP reads: commands to `m05_vb_verify_record` whose
+`result.kind` is the str "LOOKUP" (`is_lookup_read`). Unchanged VB1 makes one such read-only
+LOOKUP (`VoiceBookingService._lookup`; its SQL branch writes nothing) before every identify,
+verify, offers and book, so it is not an effect attempt. Every other verify_record command
+(CANDIDATES, DOB_CHECK, an absent or malformed result or kind) stays an effect. `Worker.lookups()`
+counts exactly the commands `effects()` drops; rows observe it separately (one per offers / book
+of an isolated worker; zero, together with an empty raw command list, wherever a pure replay or
+an unstarted / WAITing budget entry must make no VB1 call). T1 is the non-LOOKUP control: from the
+raw recorder (not through the predicate) the setup made LOOKUP, CANDIDATES, LOOKUP, DOB_CHECK, and
+`effects()` keeps the two records; synthetic malformed commands are never LOOKUP reads.
+
 Every row drives `Translator.handle` with Vapi-shaped `tool-calls` messages (the shared builders of
 `vbc_support`) over the REAL, UNCHANGED VB1 `VoiceBookingService` and the VB1 simulator, on a
 vbc-provisioned tenant (`vbc_support.t_vbc_install`, t252). At each step a row asserts the vbc
@@ -35,9 +50,14 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   exact option text, no handle or id in the reply), book(2) -> exactly the slot of option 2 (the
   operation's offer is option 2's handle, pinned client_op_id, one appointment at that time,
   session BOOKED_VERIFIED, VB1's own booked text; ledger DONE with an immutable resolved_payload
-  that carries option 2's handle). Red: SCAFFOLDING.
+  that carries option 2's handle). Non-LOOKUP control: after lookup + verify the raw
+  verify_record kinds are [LOOKUP, CANDIDATES, LOOKUP, DOB_CHECK], effects() == [verify_record,
+  verify_record], lookups() == 2, and the synthetic filter check passes; at the end the reused
+  worker shows effects() == [verify_record, verify_record, MINT, B1], lookups() == 4.
+  Red: SCAFFOLDING.
 - T2 availability replay (same toolCallId, another worker): the same reply bytes, generation,
-  next_option_no and mapping rows unchanged, no new VB1 mint and no adapter search; a book after
+  next_option_no and mapping rows unchanged, no new VB1 mint and no adapter search, and the
+  replaying worker made no VB1 call at all (effects [], lookups 0, raw commands []); a book after
   the replay (option 3) books option 3's slot. Red: SCAFFOLDING.
 - T3 two lists with different slots (options 1-3, then 4-6; generation 1 rows kept, never
   renumbered); a delayed book(2) from list A answers LATEST_TEXT with no VB1 book call (0 ops, 0
@@ -59,7 +79,8 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   writes (a test-installed trigger raises on (a) the ledger DONE/reply write, (b) the 2nd option
   row): the request answers HOLDING_TEXT; zero option rows, (1, 0), ledger CLAIMED with NULL
   reply, VB1's minted offers as VB1 left them; publish_offers attempted, finish never called;
-  after the trigger is dropped the redelivery converges as T3c. Variant (a) is M27's
+  effects() == [MINT] with one LOOKUP read; after the trigger is dropped the redelivery
+  converges as T3c. Variant (a) is M27's
   distinguishing assertion (a split publish-then-finish leaves options and counters committed);
   (b) kills a per-row-committed publication (M27b). T3d is rule 7's KNOWN abort (a): the port
   raises the database's own error (GatewayError P0001) from inside the transaction; it is the
@@ -79,23 +100,27 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   publication COMMITS, then its acknowledgement is lost (`vbc_support.LostAckGateways(
   mode="after")` raises ConnectionError after the real call returned PUBLISHED). The request
   answers HOLDING_TEXT and makes no further vbc call (one publish, one claim, no finish /
-  recovery) and VB1 saw one mint; in fresh sessions options 1-3, (4, 1), ledger DONE with the
-  wrapper-captured reply, token NULL, no handoff. The redelivery (fresh Translator, immediately
-  or after the lease) replays the stored reply exactly: no VB1 effect, no search, no publish /
+  recovery) and VB1 saw one mint (effects() == [MINT], one LOOKUP read); in fresh sessions
+  options 1-3, (4, 1), ledger DONE with the wrapper-captured reply, token NULL, no handoff. The
+  redelivery (fresh Translator, immediately or after the lease) replays the stored reply exactly:
+  no VB1 call at all (effects [], lookups 0, raw commands []), no search, no publish /
   finish / recovery; options, counters and the full ledger row byte-identical. It differs from
   T3d only in whether the publication committed. Red: SCAFFOLDING.
 - T4 one request with four entries [availability (VB1 mint lost before commit), availability,
   book with an injected slot_ref, book(2)]: results in list order keyed by toolCallId with names;
   the failed availability answers VB1's unavailable text and publishes nothing, the next one
   publishes options 1-3 (generation 1), the injected book is refused with no VB1 call, book(2)
-  books option 2's slot; VB1 effects ran in list order; a redelivery of the whole request replays
-  every result with no VB1 effect. Red: SCAFFOLDING.
+  books option 2's slot; VB1 effects ran in list order (effects() == [MINT, MINT, B1], the first
+  MINT the lost-before attempt, and three LOOKUP reads); a redelivery of the whole request
+  replays every result with no VB1 call (effects [], lookups 0, raw commands []).
+  Red: SCAFFOLDING.
 - T5 request budget: worker A holds a live claim on tc-1 (availability) at `after_effect`;
   worker B's request [tc-1, tc-2 book(1), tc-3 availability] WAITs on tc-1 (claim re-called);
   the injected clock passes 15 s: tc-1 answers HOLDING_TEXT (A's row untouched), tc-2 and tc-3
-  answer BUDGET_TEXT with NO ledger row and no VB1 effect; A finishes; a re-ask replays tc-1 and
-  executes tc-2 (one booking) and tc-3 (generation 2) once; a second re-ask is pure replay.
-  Red: SCAFFOLDING.
+  answer BUDGET_TEXT with NO ledger row and B made no VB1 call (effects [], lookups 0, raw
+  commands []); A finishes; a re-ask replays tc-1 and executes tc-2 (one booking) and tc-3
+  (generation 2) once (effects() == [B1, MINT], two LOOKUP reads); a second re-ask is pure
+  replay (effects [], lookups 0, raw commands []). Red: SCAFFOLDING.
 - T6 display: the same list spoken with the full DISPLAY_MAP, a provider-only map and an empty
   map: mapped names, "with a clinician", "at the clinic"; no provider, location, department,
   slot, visit type, clinic, session or handle id in any reply. Red: SCAFFOLDING.
@@ -161,8 +186,11 @@ REASON: Final = "staff_request"
 MINT: Final = "m05_vb_offer_mint"
 B1: Final = "m05_vb_book_intent"
 H1: Final = "m05_vb_handoff_request"
-#: the VB1 gateways that carry an effect (an execution), as opposed to session attach / reads
-EFFECT_GWS: Final = frozenset({MINT, B1, H1, "m05_vb_handoff_process", "m05_vb_verify_record",
+VERIFY: Final = "m05_vb_verify_record"
+#: the VB1 gateways that carry an effect (an execution), as opposed to session attach / reads.
+#: `m05_vb_verify_record` stays listed: only its read-only LOOKUP command (`is_lookup_read`) is
+#: a read; every other kind (CANDIDATES, DOB_CHECK, ...) records a result and is an effect.
+EFFECT_GWS: Final = frozenset({MINT, B1, H1, "m05_vb_handoff_process", VERIFY,
                                "m05_vb_session_end"})
 CALLBACK_TEXT: Final = v.CALLBACK_SENTENCE.format(callback=v.CALLBACK)
 assert "after_effect" in PAUSE_POINTS
@@ -200,6 +228,31 @@ pcid = w.pcid
 # --- workers over the shared ports (vbc_support) -------------------------------------------------
 
 
+def is_lookup_read(gateway: str, command: Any) -> bool:
+    """VB1's read-only LOOKUP (`VoiceBookingService._lookup`: `m05_vb_verify_record` with
+    result {"kind": "LOOKUP"}; its SQL branch writes nothing). Exactly that: another gateway, an
+    absent / non-object command or result, an absent kind or any kind other than the str
+    "LOOKUP" is NOT a lookup read (it stays an effect attempt)."""
+    if gateway != VERIFY or not isinstance(command, dict):
+        return False
+    result = command.get("result")
+    if not isinstance(result, dict):
+        return False
+    kind = result.get("kind")
+    return type(kind) is str and kind == "LOOKUP"
+
+
+def effects_of(commands: list[tuple[str, Any]]) -> list[str]:
+    """Every attempted command to an EFFECT_GWS gateway, in order (duplicates kept), except the
+    LOOKUP reads (`is_lookup_read`)."""
+    return [g for g, c in commands if g in EFFECT_GWS and not is_lookup_read(g, c)]
+
+
+def lookups_of(commands: list[tuple[str, Any]]) -> int:
+    """How many of the attempted commands are LOOKUP reads (exactly those `effects_of` drops)."""
+    return sum(1 for g, c in commands if is_lookup_read(g, c))
+
+
 @dataclass
 class Worker:
     t: Any
@@ -207,8 +260,13 @@ class Worker:
     vbc_gws: w.VbcGateways | w.LostAckGateways
 
     def effects(self) -> list[str]:
-        """The effect-carrying VB1 gateways this worker attempted, in order."""
-        return [g for g, _c in self.vb1_gws.commands if g in EFFECT_GWS]
+        """The effect-carrying VB1 gateway commands this worker attempted, in order, without
+        VB1's read-only LOOKUP (recorded by `FaultGateways` before delegation or a fault)."""
+        return effects_of(self.vb1_gws.commands)
+
+    def lookups(self) -> int:
+        """The LOOKUP reads this worker attempted (the commands `effects()` leaves out)."""
+        return lookups_of(self.vb1_gws.commands)
 
     def b1_commands(self) -> list[dict[str, Any]]:
         return [c for g, c in self.vb1_gws.commands if g == B1]
@@ -361,6 +419,23 @@ def utc_z(t: datetime) -> str:
 # --- oracles -------------------------------------------------------------------------------------
 
 
+def assert_lookup_filter_exact() -> None:
+    """Synthetic commands: an absent / malformed result or kind, another spelling or another kind
+    of `m05_vb_verify_record` stays an effect and is never counted as a LOOKUP read; a LOOKUP
+    result on another gateway is that gateway's effect."""
+    not_reads: list[tuple[str, Any]] = [
+        (VERIFY, None), (VERIFY, {}), (VERIFY, {"kind": "LOOKUP"}), (VERIFY, {"result": None}),
+        (VERIFY, {"result": "LOOKUP"}), (VERIFY, {"result": ["LOOKUP"]}),
+        (VERIFY, {"result": {}}), (VERIFY, {"result": {"kind": None}}),
+        (VERIFY, {"result": {"kind": "lookup"}}), (VERIFY, {"result": {"kind": "LOOKUP "}}),
+        (VERIFY, {"result": {"kind": ["LOOKUP"]}}), (VERIFY, {"result": {"kind": "DOB_CHECK"}})]
+    assert effects_of(not_reads) == [VERIFY] * len(not_reads), effects_of(not_reads)
+    assert lookups_of(not_reads) == 0
+    read = {"result": {"kind": "LOOKUP"}}
+    assert effects_of([(VERIFY, read), (MINT, read), (VERIFY, read)]) == [MINT]
+    assert lookups_of([(VERIFY, read), (MINT, read), (VERIFY, read)]) == 2
+
+
 def expected_options(rows: list[dict[str, Any]],
                      display: dict[str, Any] | None = None) -> str:
     """The pinned availability reply for mapping rows (option_no order)."""
@@ -466,6 +541,14 @@ def test_vbc_t1_conversation_books_exactly_option_two(install: Any, sim: Any,
     async def scenario() -> None:
         wk, call = worker(install, sim, clock), new_call()
         sid = await verified(wk, call)
+        # non-LOOKUP control (Codex 75e1ac91 point 4), read from the RAW recorder, not through
+        # `is_lookup_read`: VB1's identify and verify each make one LOOKUP read and then record
+        # a result (CANDIDATES, DOB_CHECK) through the same gateway; those records are effects
+        raw_kinds = [c["result"]["kind"] for g, c in wk.vb1_gws.commands if g == VERIFY]
+        assert raw_kinds == ["LOOKUP", "CANDIDATES", "LOOKUP", "DOB_CHECK"], raw_kinds
+        assert wk.effects() == [VERIFY, VERIFY], wk.effects()
+        assert wk.lookups() == 2
+        assert_lookup_filter_exact()
         assert must_ledger(install, call, "tc-lookup")["reply_text"] == vb_text.VERIFY_PROMPT_TEXT
         assert options_state(install, call) == (1, 0)
         text = await call_tool(wk, call, "tc-avail", "availability", VT1)
@@ -482,6 +565,10 @@ def test_vbc_t1_conversation_books_exactly_option_two(install: Any, sim: Any,
         assert_not_exposed(install, call, out, sid)
         assert sim.calls["book"] == 1
         assert options_state(install, call) == (4, 1)     # a book publishes nothing
+        # the reused worker: its setup (2 reads, 2 records), then one read before each of the
+        # mint and the book
+        assert wk.effects() == [VERIFY, VERIFY, MINT, B1], wk.effects()
+        assert wk.lookups() == 4
 
     asyncio.run(scenario())
 
@@ -507,6 +594,7 @@ def test_vbc_t2_availability_replay_keeps_reply_generation_and_numbers(
         assert options_state(install, call) == state
         assert minted(install, sid) == offers and sim.calls["search_open_slots"] == searches
         assert MINT not in w1.effects() and w1.effects() == []
+        assert w1.lookups() == 0 and w1.vb1_gws.commands == []   # a replay never invokes VB1
         assert must_ledger(install, call, "tc-avail")["reply_text"] == first
         out = await call_tool(w1, call, "tc-book", "book", {"option": 3})
         assert_booked_option(install, sim, call, sid, "tc-book", 3, out, slots_a(sim))
@@ -772,6 +860,7 @@ def test_vbc_t3d_publication_fault_after_partial_writes_commits_nothing(
             assert PUBLISH in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls, \
                 wa.vbc_gws.calls
             assert wa.effects() == [MINT], wa.effects()
+            assert wa.lookups() == 1                     # VB1 offers' LOOKUP before the mint
             # fresh sessions (each read is its own connection): nothing of the publication
             assert choices(install, call) == []
             assert options_state(install, call) == (1, 0)
@@ -1006,6 +1095,7 @@ def test_vbc_t3g_lost_ack_after_committed_publication_replays_stored_reply(
         assert calls.count(CLAIM) == 1, calls
         assert not set(RECOVERY_GWS) & set(calls), calls
         assert wa.effects() == [MINT], wa.effects()
+        assert wa.lookups() == 1                         # VB1 offers' LOOKUP before the mint
         # fresh sessions: the publication is committed in full and coherent
         rows = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3], slots=LIST_A)
         assert options_state(install, call) == (4, 1)
@@ -1028,6 +1118,7 @@ def test_vbc_t3g_lost_ack_after_committed_publication_replays_stored_reply(
         again = await call_tool(wb, call, tc, "availability", VT1)
         assert again == published, again
         assert wb.effects() == [], wb.effects()
+        assert wb.lookups() == 0 and wb.vb1_gws.commands == []   # a replay never invokes VB1
         assert minted(install, sid) == offers and sim.calls["search_open_slots"] == searches
         assert PUBLISH not in wb.vbc_gws.calls and FINISH not in wb.vbc_gws.calls, \
             wb.vbc_gws.calls
@@ -1074,12 +1165,14 @@ def test_vbc_t4_several_tool_calls_in_order_failure_does_not_skip(
         assert len(wk.b1_commands()) == 1
         assert_booked_option(install, sim, call, sid, "tc-c", 2, out["tc-c"], slots_a(sim))
         assert wk.effects() == [MINT, MINT, B1], wk.effects()   # list order
+        assert wk.lookups() == 3          # one LOOKUP before each of the two mints and the B1
         assert wk.vb1_gws.calls.count(MINT + ":lost-before") == 1
         # the whole request redelivered: every result replays, no VB1 effect
         wr = worker(install, sim, clock, name="w4r")
         again = await w.handle(wr.t, w.tool_calls(call, entries))
         assert again == reply
         assert wr.effects() == [] and n_ops(install) == 1 and sim.calls["book"] == 1
+        assert wr.lookups() == 0 and wr.vb1_gws.commands == []   # a replay never invokes VB1
         assert options_state(install, call) == (4, 1)
 
     asyncio.run(scenario())
@@ -1126,6 +1219,7 @@ def test_vbc_t5_request_budget_unstarted_entries_get_budget_text_no_row(
             assert (row["state"], row["claim_token"], row["reply_text"]) == (
                 "CLAIMED", token_a, None), row
             assert wb.effects() == [] and sim.calls["search_open_slots"] == searches
+            assert wb.lookups() == 0 and wb.vb1_gws.commands == []   # WAIT / budget: no VB1
             assert n_ops(install) == 0 and options_state(install, call) == (1, 0)
         finally:
             pa.release_all()
@@ -1144,12 +1238,14 @@ def test_vbc_t5_request_budget_unstarted_entries_get_budget_text_no_row(
                                 slots=LIST_A - {choice(install, call, 1)["fields"]["slot_ref"]})
         assert w.result(reply_c, "tc-3", "availability") == expected_options(rows_2)
         assert wc.effects() == [B1, MINT], wc.effects()
+        assert wc.lookups() == 2                 # one LOOKUP before the B1 and before the mint
         state, offers = options_state(install, call), minted(install, sid)
         # a second re-ask is pure replay
         wd = worker(install, sim, clock, name="wd")
         reply_d = await w.handle(wd.t, w.tool_calls(call, entries))
         assert reply_d == reply_c
         assert wd.effects() == [] and n_ops(install) == 1 and sim.calls["book"] == 1
+        assert wd.lookups() == 0 and wd.vb1_gws.commands == []   # a replay never invokes VB1
         assert options_state(install, call) == state and minted(install, sid) == offers
 
     asyncio.run(scenario())

@@ -816,7 +816,9 @@ def test_vbc_r4b_crash_after_recovery_pending_waits_then_converges(
     F1 rule (vbc_vapi docstring): the dead worker holds a live RECOVERY lease. A healthy replay
     WAITs (no handoff), and after the injected-clock budget returns HOLDING_TEXT with no effect; a
     sweep inside the lease attempts nothing. After the lease, the eligible retry (a redelivery or
-    the sweep) calls handoff once and converges: RECOVERED, one reason, one item."""
+    the sweep) calls handoff once and converges: RECOVERED, one staff_request reason and one
+    staff_request item added, two items in total with the verification_failed item
+    (`RECOVERED_FX`)."""
     async def scenario() -> None:
         call, sid = await crashed_verify(install, sim, clock)
         dying = VbcPauses()
@@ -909,7 +911,9 @@ def test_vbc_r4c_h1_committed_h2_not_done_is_not_complete(install: Any, sim: Any
     at once (one handoff call, lease kept); a replay inside that lease WAITs with no handoff and
     returns HOLDING_TEXT after the injected-clock budget; after each lease expiry, with the fault
     still armed, one attempt (a sweep, then a replay) leaves it pending with attempts rising and
-    no duplicate reason; fault cleared and lease expired: HANDOFF, RECOVERED, exactly 1 item."""
+    no duplicate reason; fault cleared and lease expired: HANDOFF, RECOVERED, exactly one
+    staff_request item added, two items in total with the verification_failed item
+    (`RECOVERED_FX`)."""
     async def scenario() -> None:
         call, sid = await crashed_verify(install, sim, clock)
         if variant == "h2_fault":
@@ -1085,7 +1089,8 @@ def test_vbc_r4h_no_handoff_while_recovery_lease_live_and_no_wall_clock_budget(
     handoff call and keeps its recovery lease. A healthy replay inside that lease never calls
     handoff: it WAITs, real time beyond BUDGET_S does not end the WAIT (no wall-clock budget), and
     only the injected clock passing BUDGET_S does (HOLDING_TEXT, nothing changed). After the lease
-    expires a healthy replay is eligible: one handoff, RECOVERED, one item."""
+    expires a healthy replay is eligible: one handoff, RECOVERED, one staff_request item added,
+    two items in total with the verification_failed item (`RECOVERED_FX`)."""
     async def scenario() -> None:
         call, sid = await crashed_verify(install, sim, clock)
         t1 = clock()
