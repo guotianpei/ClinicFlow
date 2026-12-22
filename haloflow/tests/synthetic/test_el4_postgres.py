@@ -241,8 +241,12 @@ def _shape(value: Any) -> Any:
 def test_el4_p01d0_pre_e4_writer_state_shape(pg: s.PgCluster, tmp_path: Path) -> None:
     """C (binds the committed fixture to the GENUINE pre-E4 writer). The frozen 3a8b884
     installer writes a state file with no profile field, the fixture's top-level key set, and
-    the fixture's nested structure for logins, note_keys and support."""
+    the fixture's nested structure for logins, note_keys and support.
+    VBC P1a v1r25: the writer is HERMETIC (complete 3a8b884 source + Alembic closure, origins
+    asserted in b3a_support.hermetic_run) and its OWN frozen `status` attests the install."""
     inst = e4.pre_e4_install(pg, tmp_path)
+    assert e4.pre_e4_run(inst.env, tmp_path, "status") == {
+        "ok": True, "status": {"phase": "ready", "sealed": True, "attested": True}}
     real = json.loads(e4.state_path(inst).read_bytes())
     fixture = json.loads(e4.PRE_E4_STATE.read_bytes())
     assert set(real) == set(fixture), sorted(set(real) ^ set(fixture))
@@ -252,14 +256,71 @@ def test_el4_p01d0_pre_e4_writer_state_shape(pg: s.PgCluster, tmp_path: Path) ->
     assert set(real["seal"]) == {"profile", "point", "nondet", "identities", "ledger"}
 
 
+def test_el4_p01d1h_pre_e4_install_refused_and_preserved(pg: s.PgCluster, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """B (VBC P1a v1r25, Codex codex_b2-legacy-fixture-ruling-2026-12-22.md R1; the FR1 L1b
+    no-adoption contract). A GENUINE pre-E4 install (state and database written by the hermetic
+    3a8b884 writer, Alembic 009, sealed under the pre-E4 default identity) is an OBSOLETE
+    synthetic install once the shared Alembic chain moves to 010: the current `init`, `status`,
+    explicit default startup and omitted-profile startup each refuse it STATE_CORRUPT
+    ("seal_profile",). After EACH operation: zero runtime pools constructed/opened, no runtime
+    marker, state file bytes and mtime unchanged, database catalogs and rows unchanged (the B2
+    snapshot scope). Fresh provisioning is the remedy, never an in-place upgrade.
+    Red (538398c: Alembic head 009, pre-010 pins): FAILS - the pre-E4 identity is still the
+    current default identity, so `init` accepts the install."""
+    inst = e4.pre_e4_install(pg, tmp_path)
+    errors, provision = e4.mod("errors"), e4.mod("provision")
+    want = ("STATE_CORRUPT", ("seal_profile",))
+    before_state = e4.state_stat(inst)
+    before_db = s.snapshot(inst.c)
+    pools = e4.PoolCounter(monkeypatch)
+
+    def unchanged(step: str) -> None:
+        assert e4.state_stat(inst) == before_state, f"{step}: state file changed"
+        assert provision.RUNTIME_KEY not in json.loads(e4.state_path(inst).read_bytes()), step
+        assert (pools.constructed, pools.opened) == (0, 0), step
+        assert s.diff(before_db, s.snapshot(inst.c)) == {}, f"{step}: database changed"
+
+    with pytest.raises(errors.SyntheticRefused) as err:
+        provision.init(inst.env, attest_flag=True)
+    assert (err.value.code, tuple(err.value.detail)) == want, "init"
+    unchanged("init")
+    with pytest.raises(errors.SyntheticRefused) as err:
+        provision.status(inst.env)
+    assert (err.value.code, tuple(err.value.detail)) == want, "status"
+    unchanged("status")
+    for label, profile in (("start_default", e4.DEFAULT), ("start_omitted", None)):
+        app_name = f"el4-obsolete-{label.replace('_', '-')}"
+
+        async def body(profile: str | None = profile, app_name: str = app_name) -> Any:
+            lc = e4.lifecycle(inst, profile=profile, app_name=app_name)
+            try:
+                with pytest.raises(errors.SyntheticRefused) as refused:
+                    await lc.start()
+            finally:
+                if lc.state == "RUNNING":
+                    lc.request_stop("TEST")
+                if lc.state == "STOPPING":
+                    await lc.wait_stopped()
+            return refused.value
+
+        exc = run(body())
+        assert (exc.code, tuple(exc.detail)) == want, label
+        assert e4.pool_backends(inst, app_name) == 0, label
+        unchanged(label)
+
+
 def test_el4_p01d1_pre_e4_state_default_startup(pg: s.PgCluster, tmp_path: Path,
                                                 monkeypatch: pytest.MonkeyPatch) -> None:
-    """A (Codex finding 1). State and database written by the frozen PRE-E4 writer: the E4
-    reader's `status` attests it, and a default startup on it succeeds unchanged (one pool
+    """A (Codex finding 1). A state WITHOUT the install_profile field (the pre-E4 key set): the
+    E4 reader's `status` attests it, and a default startup on it succeeds unchanged (one pool
     constructed and opened - the counter is not vacuous), target 97, the B-series schedulers
     only, eligibility routes 404 / UNKNOWN_SCHEDULER; the state file is not rewritten
-    except by the existing runtime marker."""
-    inst = e4.pre_e4_install(pg, tmp_path)
+    except by the existing runtime marker.
+    VBC P1a v1r25 (Codex ruling R1): every positive assertion kept, on a CURRENT-head default
+    install (the E4 writer keeps the pre-E4 key set, no profile field); the genuine pre-E4
+    install is now obsolete and refused (P01d1h)."""
+    inst = e4.install(pg, tmp_path, e4.DEFAULT)
     assert e4.STATE_FIELD not in inst.state
     st = e4.mod("provision").status(inst.env)
     assert st["install_profile"] == e4.DEFAULT and st["target_version"] == e4.DEFAULT_TARGET, st
@@ -329,9 +390,16 @@ def _refused_before_pool(inst: b3.Install, profile: str, code: str,
 
 def test_el4_p01d2_pre_e4_state_eligibility_request_refused(
         pg: s.PgCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A. Pre-E4 writer state + an eligibility startup request -> PROFILE_MISMATCH, zero pool
-    constructions."""
-    inst = e4.pre_e4_install(pg, tmp_path)
+    """A. A default state without the profile field (the pre-E4 key set) + an eligibility
+    startup request -> PROFILE_MISMATCH, zero pool constructions.
+    VBC P1a v1r25 (Codex ruling R1): on a fresh CURRENT-head default install, so the startup
+    request is the sole mismatch (the precondition is asserted: no profile field, `status`
+    attests a default install at target 97) and the PROFILE_MISMATCH check is reached."""
+    inst = e4.install(pg, tmp_path, e4.DEFAULT)
+    assert e4.STATE_FIELD not in inst.state
+    st = e4.mod("provision").status(inst.env)
+    assert (st["install_profile"], st["target_version"], st["attested"]) == (
+        e4.DEFAULT, e4.DEFAULT_TARGET, True), st
     _refused_before_pool(inst, e4.ELIGIBILITY, "PROFILE_MISMATCH", monkeypatch)
 
 
@@ -345,18 +413,26 @@ def test_el4_p01d3_eligibility_file_default_request_refused(
 
 def test_el4_p01d4_eligibility_file_wrong_target_refused(
         pg: s.PgCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A. A pre-E4 writer install (target 97) whose state file claims eligibility ->
-    PROFILE_TARGET_MISMATCH, zero pool constructions."""
-    inst = e4.pre_e4_install(pg, tmp_path)
+    """A. A default install (target 97) whose state file claims eligibility ->
+    PROFILE_TARGET_MISMATCH, zero pool constructions.
+    VBC P1a v1r25 (Codex ruling R1): on a fresh CURRENT-head default install (sealed under the
+    current default identity), so the install_profile field edit is the sole mismatch and the
+    PROFILE_TARGET_MISMATCH check is reached (an obsolete seal would be refused earlier)."""
+    inst = e4.install(pg, tmp_path, e4.DEFAULT)
+    assert e4.STATE_FIELD not in inst.state
+    assert e4.installed_target(inst) == e4.DEFAULT_TARGET
     e4.rewrite_state(inst, install_profile=e4.ELIGIBILITY)
     _refused_before_pool(inst, e4.ELIGIBILITY, "PROFILE_TARGET_MISMATCH", monkeypatch)
 
 
 def test_el4_p01d5_pool_counter_observes_control(pg: s.PgCluster, tmp_path: Path,
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """C (proves `PoolCounter` is not vacuous on the baseline): a pre-E4 writer install and a
-    baseline startup (no profile keyword) construct and open exactly one runtime pool."""
-    inst = e4.pre_e4_install(pg, tmp_path)
+    """C (proves `PoolCounter` is not vacuous on the baseline): a default install and a
+    baseline startup (no profile keyword) construct and open exactly one runtime pool.
+    VBC P1a v1r25 (Codex ruling R1): the install is a CURRENT-head baseline install (no profile
+    keyword); the omitted-profile startup control is kept (explicit default: P01d1)."""
+    inst = e4.install(pg, tmp_path, None)
+    assert e4.STATE_FIELD not in inst.state
     pools = e4.PoolCounter(monkeypatch)
 
     async def body() -> None:
