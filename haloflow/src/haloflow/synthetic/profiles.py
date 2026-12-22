@@ -98,8 +98,10 @@ def has_eligibility(profile: str) -> bool:
 
 
 def _vbc_on(profile: str, include_vbc: bool) -> bool:
-    """Connected booking P1a (`include_vbc`, default off) composes only on the voice profile."""
-    if include_vbc and profile != VOICE:
+    """Connected booking P1a (`include_vbc`, default off) composes only on the voice profile.
+    Validates `profile` itself when `include_vbc` is set; otherwise the caller's unchanged
+    `valid(profile) == DEFAULT` line validates it (that line is the M-E4-1 mutation anchor)."""
+    if include_vbc and valid(profile) != VOICE:
         raise SyntheticRefused("PROFILE_INVALID")
     return include_vbc
 
@@ -107,10 +109,10 @@ def _vbc_on(profile: str, include_vbc: bool) -> bool:
 def registry(profile: str, *, include_vbc: bool = False) -> Any:
     from haloflow.synthetic.composition import build_synthetic_registry
 
-    if _vbc_on(valid(profile), include_vbc):    # vbc: VB1 plus t239..t252 (target 252)
+    if _vbc_on(profile, include_vbc):    # vbc: VB1 plus t239..t252 (target 252)
         return build_synthetic_registry(**_EL_FLAGS, **_D3_FLAGS, include_hx1=True,
                                         include_vb1=True, include_vbc=True)
-    if profile == DEFAULT:
+    if valid(profile) == DEFAULT:
         return build_synthetic_registry()
     if profile == FAX:
         return build_synthetic_registry(**_EL_FLAGS, include_fx1=True, include_fx2=True,
@@ -124,10 +126,10 @@ def registry(profile: str, *, include_vbc: bool = False) -> Any:
 def catalog(profile: str, *, include_vbc: bool = False) -> Any:
     from haloflow.synthetic.composition import build_synthetic_catalog
 
-    if _vbc_on(valid(profile), include_vbc):    # vbc adds no statement key
+    if _vbc_on(profile, include_vbc):    # vbc adds no statement key
         return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True,
                                        include_vbc=True)
-    if profile == DEFAULT:
+    if valid(profile) == DEFAULT:
         return build_synthetic_catalog()
     if profile == FAX:
         return build_synthetic_catalog(**_EL_FLAGS, include_fx1=True, include_fx2=True,
