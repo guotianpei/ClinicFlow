@@ -521,7 +521,7 @@ class Translator:
         if name == "lookup":
             customer = message.get("customer")
             number = customer.get("number") if isinstance(customer, dict) else None
-            if not isinstance(number, str):
+            if not isinstance(number, str) or not number:
                 env_customer = message["call"].get("customer")
                 number = env_customer.get("number") if isinstance(env_customer, dict) else None
             if not isinstance(number, str) or not number:
