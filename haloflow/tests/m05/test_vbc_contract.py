@@ -17,16 +17,16 @@ fails a test.
 - K5 (v1r23, Codex 57805b99 F2 / ALIGN 571a1558) NO_OFFERS_TEXT, the stored reply of an empty
   offer generation, is exactly the pinned literal and differs from every other fixed reply (the
   unavailable, latest, holding, budget and ended texts), so an empty availability can never be
-  answered with another branch's wording. The literal is the lead's recommendation A, PENDING
-  OWNER APPROVAL (`claude_owner-question-no-open-times-wording-2026-12-22.md`); the package does
-  not freeze until the owner approves it (a different approved wording changes this row only).
-  v1r24: the owner chose option A ("option A, plus provide the earliest availability").
+  answered with another branch's wording. The literal is option A, APPROVED BY THE OWNER
+  2026-12-22 (`claude_owner-question-no-open-times-wording-2026-12-22.md`: "option A, plus
+  provide the earliest availability").
 - K6 (v1r24, C2-E1/E2, Codex ALIGN 6e6e9254) EARLIEST_WINDOW_DAYS is 90 and inside VB1's accepted
   window 1..400 and longer than VB1's default 14; EARLIEST_LEAD is "earliest"; EARLIEST_LEAD_TEXT
   is the pinned literal, differs from every other fixed reply and, composed after NO_OFFERS_TEXT,
-  never starts a reply with "Option ". The window and lead wording are PENDING OWNER CONFIRMATION
-  (`claude_owner-question-earliest-availability-2026-12-22.md`); a confirmed different value
-  changes this row only. K3 pins the new `between_searches` pause point.
+  never starts a reply with "Option ". The window, the bookable single option and the lead
+  wording are APPROVED BY THE OWNER 2026-12-22
+  (`claude_owner-question-earliest-availability-2026-12-22.md`: "yes"). K3 pins the new
+  `between_searches` pause point.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def test_vbc_k4_request_budget_ends_inside_one_recovery_lease() -> None:
     assert k.WAIT_POLL_S < k.BUDGET_S < k.LEASE_S
 
 
-#: PENDING OWNER APPROVAL (lead recommendation A); see the module docstring, K5.
+#: Owner-approved 2026-12-22 (option A); see the module docstring, K5.
 K5_NO_OFFERS: str = "I don't see any open times for that visit in the next two weeks."
 
 
@@ -139,7 +139,7 @@ def test_vbc_k5_no_offers_text_is_the_pinned_literal_and_distinct() -> None:
     assert not k.NO_OFFERS_TEXT.startswith("Option ")
 
 
-#: PENDING OWNER CONFIRMATION (lead recommendation); see the module docstring, K6.
+#: Owner-approved 2026-12-22; see the module docstring, K6.
 K6_WINDOW_DAYS: int = 90
 K6_LEAD_TEXT: str = "The earliest open time is"
 
