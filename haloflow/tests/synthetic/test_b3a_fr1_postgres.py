@@ -219,44 +219,68 @@ def test_b3a_fr_l1a_tampered_seal_identity_refused(pg: s.PgCluster, tmp_path: Pa
     assert s.diff(before, s.snapshot(inst.c)) == {}
 
 
-def test_b3a_fr_l1b_genuine_e05bc51_install_refused_and_preserved(pg: s.PgCluster,
-                                                                 tmp_path: Path) -> None:
+def test_b3a_fr_l1b_genuine_e05bc51_install_refused_and_preserved(
+        pg: s.PgCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """B (Codex red gate 0719bcd item 1): a GENUINE accepted-B2 ready install (state and
     database written by the frozen e05bc51 installer) is refused by the current code's `init`,
     `status` and app start, each with STATE_CORRUPT detail ("seal_profile",) (the state is
     sealed under the e05bc51 profile identity), and neither the state file nor the database
     changes. Fresh provisioning is the remedy, never an in-place upgrade.
-    e05bc51 FAILS: the current code is e05bc51, so the legacy install is accepted."""
+    e05bc51 FAILS: the current code is e05bc51, so the legacy install is accepted.
+    VBC P1a v1r25 (Codex codex_b2-legacy-fixture-ruling-2026-12-22.md): the e05bc51 writer is
+    HERMETIC (complete e05bc51 source + Alembic closure, origins asserted), and the row checks
+    AFTER EACH operation: zero runtime pools constructed/opened, no runtime marker, state
+    bytes and mtime unchanged, database catalogs and rows unchanged (B2 snapshot scope)."""
+    import el4_support as e4
+
     inst = b3.legacy_install(pg, tmp_path)
-    raw = (inst.st_dir / "state.json").read_bytes()
+    path = inst.st_dir / "state.json"
+    raw = (path.read_bytes(), path.stat().st_mtime_ns)
     before = s.snapshot(inst.c)
-    errors = s.mod("errors")
+    errors, provision = s.mod("errors"), s.mod("provision")
+    pools = e4.PoolCounter(monkeypatch)
     outcomes: dict[str, str] = {}
     details: dict[str, tuple[str, ...]] = {}
+    want = ("STATE_CORRUPT", ("seal_profile",))
+
+    def unchanged(step: str) -> None:
+        assert (outcomes[step], details.get(step)) == want, (step, outcomes, details)
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == raw, f"{step}: state changed"
+        assert provision.RUNTIME_KEY not in json.loads(path.read_bytes()), step
+        assert (pools.constructed, pools.opened) == (0, 0), step
+        assert s.diff(before, s.snapshot(inst.c)) == {}, f"{step}: legacy database changed"
+
     try:
-        outcomes["init"] = s.mod("provision").init(inst.env, attest_flag=True).phase
+        outcomes["init"] = provision.init(inst.env, attest_flag=True).phase
     except errors.SyntheticRefused as e:
         outcomes["init"], details["init"] = e.code, tuple(e.detail)
+    unchanged("init")
     try:
-        st = s.mod("provision").status(inst.env)
+        st = provision.status(inst.env)
         outcomes["status"] = "attested" if st["attested"] else "not_attested"
     except errors.SyntheticRefused as e:
         outcomes["status"], details["status"] = e.code, tuple(e.detail)
+    unchanged("status")
     # Green conditions 1-2 (Codex red gate bb62696): the lifecycle leg ALWAYS runs (no import
     # fallback), and every legacy refusal carries the explicit detail, not only the code.
     lifecycle = s.mod("lifecycle")
+
+    async def start() -> None:
+        lc = lifecycle.SyntheticLifecycle(inst.env)
+        try:
+            await lc.start()
+        finally:
+            if lc.state == "RUNNING":
+                lc.request_stop("TEST")
+            if lc.state == "STOPPING":
+                await lc.wait_stopped()
+
     try:
-        asyncio.run(lifecycle.SyntheticLifecycle(inst.env).start())
+        asyncio.run(start())
         outcomes["start"] = "started"
     except errors.SyntheticRefused as e:
         outcomes["start"], details["start"] = e.code, tuple(e.detail)
-    accepted = {k: v for k, v in outcomes.items() if v in ("ready", "attested", "started")}
-    assert not accepted, f"legacy B2 install accepted: {outcomes}"
-    want = ("STATE_CORRUPT", ("seal_profile",))
-    assert {k: (outcomes[k], details.get(k)) for k in ("init", "status", "start")} == \
-        dict.fromkeys(("init", "status", "start"), want), (outcomes, details)
-    assert (inst.st_dir / "state.json").read_bytes() == raw, "legacy state file changed"
-    assert s.diff(before, s.snapshot(inst.c)) == {}, "legacy database changed"
+    unchanged("start")
 
 
 def _generic(key: str, schema_token: str) -> str:
