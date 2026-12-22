@@ -68,6 +68,11 @@ RECOVERY_PENDING replay rule (lead decision on Codex F1, e2ce091 review; refines
    `m05_vbc_finish` and publishes nothing). A stale or foreign token RETURNS `VBC_FENCED`
    (never raised) and changes nothing; the fenced request answers as in 6 (the stored reply
    when the row is terminal, otherwise HOLDING_TEXT).
+   Earliest availability (v1r24 C2-E1..E6, Codex ALIGN 6e6e9254): when the FIRST VB1 offers
+   reply is OFFERS with no offer, the same execution makes exactly ONE more VB1 offers call over
+   `EARLIEST_WINDOW_DAYS` (pause `between_searches` before it, `after_effect` after it). Its
+   earliest offer (minimum start_utc instant, VB1 order on a tie) is published alone with
+   `"lead": "earliest"`; an empty or non-OFFERS second reply publishes the empty generation.
    A failed publication call (lead decision on Codex F2, fbf41a4 review): the Translator NEVER
    infers rollback, or any other database state, from an exception. Two cases:
    (a) a KNOWN transaction abort: the gateway's own error response for that call, an error
@@ -113,6 +118,8 @@ from haloflow.m05.vbc_contract import (
     ALLOWED_EVENTS,
     BUDGET_S,
     BUDGET_TEXT,
+    EARLIEST_LEAD,
+    EARLIEST_WINDOW_DAYS,
     END_DONE,
     ENDED_TEXT,
     HANDOFF_DONE,
@@ -228,6 +235,15 @@ def _body(reply: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return body if isinstance(body, dict) else {}
+
+
+def _earliest(offers: list[Any]) -> Any:
+    """C2-E2: the offer with the minimum start_utc INSTANT (VB1's canonical UTC form), the first
+    in VB1's reply order on a tie."""
+    def instant(i: int) -> tuple[datetime, int]:
+        return (datetime.strptime(str(offers[i]["start_utc"]), "%Y-%m-%dT%H:%M:%SZ"), i)
+
+    return offers[min(range(len(offers)), key=instant)]
 
 
 def reply_text(reply: Any) -> str:
@@ -549,11 +565,23 @@ class Translator:
         reply = await self._vb1_call(call, message, tc, name, args, payload)
         offers = _body(reply).get("offers") if name == "availability" else None
         if reply.kind == "OFFERS" and isinstance(offers, list):  # empty too: v1r23 F2
-            published = [self._offer(o) for o in offers]
+            command: dict[str, Any] = {**tool_key, "claim_token": token}
+            if offers:
+                command["offers"] = [self._offer(o) for o in offers]
+            else:
+                # v1r24 C2-E1..E4: exactly ONE more VB1 offers call over the extended window;
+                # its earliest offer is published alone, anything else is the empty generation
+                await self._pause("between_searches")
+                second = await self.vb1.offers(call.auth, call.session_id, args["visit_type"],
+                                               window_days=EARLIEST_WINDOW_DAYS)
+                later = _body(second).get("offers")
+                command["offers"] = []
+                if second.kind == "OFFERS" and isinstance(later, list) and later:
+                    command["offers"] = [self._offer(_earliest(later))]
+                    command["lead"] = EARLIEST_LEAD
             await self._pause("after_effect")
             try:
-                out = await self._gw("publish_offers", {**tool_key, "claim_token": token,
-                                                        "offers": published})
+                out = await self._gw("publish_offers", command)
             except Exception:  # noqa: BLE001 - rule 7: known abort or ambiguous: HOLDING, stop
                 return HOLDING_TEXT
             published_text = out.get("reply_text")  # PUBLISHED, or FENCED: the stored reply

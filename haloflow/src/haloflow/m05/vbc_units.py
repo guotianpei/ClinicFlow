@@ -32,6 +32,8 @@ from haloflow.m05.reminder_units import _definition, _profile
 from haloflow.m05.vb_units import VB1_TARGET as BASELINE_TARGET
 from haloflow.m05.vbc_contract import (
     BINDING_STATES,
+    EARLIEST_LEAD,
+    EARLIEST_LEAD_TEXT,
     END_DONE,
     ENDED_TEXT,
     HANDOFF_DONE,
@@ -636,7 +638,8 @@ END;
 """))
 
 # t248: atomic offer publication (vbc_vapi rule 7; vbc_support contract)
-_PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_token", "offers")),
+_PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_token", "offers"),
+                                                          ("lead",)),
                                 _lock_call("UPDATE"), _LOCK_TOOL, _TOOL_NOT_FOUND, r"""
     IF v_t.state <> 'CLAIMED' OR NOT (""" + _TOKEN_OK + r""") THEN
         RETURN """ + _FENCED_OUT + r""";
@@ -649,6 +652,13 @@ _PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_tok
                       OR pg_catalog.jsonb_typeof(e -> 'fields') IS DISTINCT FROM 'object'
                       OR pg_catalog.jsonb_typeof(e -> 'display_text')
                          IS DISTINCT FROM 'string') THEN
+        """ + _MALFORMED + r"""
+    END IF;
+    -- v1r24 C2-E5: `lead` is optional; when present it is exactly "earliest" with ONE offer
+    IF (p_command -> 'lead') IS NOT NULL
+       AND ((p_command -> 'lead') IS DISTINCT FROM pg_catalog.to_jsonb(""" + _lit(EARLIEST_LEAD)
+                                                                        + r"""::text)
+            OR pg_catalog.jsonb_array_length(p_command -> 'offers') <> 1) THEN
         """ + _MALFORMED + r"""
     END IF;
     v_gen := v_b.offer_generation + 1;
@@ -664,6 +674,10 @@ _PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_tok
            pg_catalog.jsonb_agg(v_no + (x.ord - 1)::integer ORDER BY x.ord)
       INTO v_reply, v_nos
       FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') WITH ORDINALITY AS x(e, ord);
+    -- the earliest option (v1r24 C2-E2): the empty-window sentence, the lead, the one option
+    IF (p_command -> 'lead') IS NOT NULL THEN
+        v_reply := """ + _lit(NO_OFFERS_TEXT + " " + EARLIEST_LEAD_TEXT + " ") + r""" || v_reply;
+    END IF;
     -- an EMPTY generation (v1r23 F2): no option row, the counter unchanged, the fixed reply
     v_reply := COALESCE(v_reply, """ + _lit(NO_OFFERS_TEXT) + r""");
     v_nos := COALESCE(v_nos, '[]'::jsonb);
