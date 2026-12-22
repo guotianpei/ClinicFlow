@@ -72,7 +72,11 @@ PAUSE_POINTS: Final = (
     "before_claim",
     # m05_vbc_claim committed EXECUTE (binding lock released), the VB1 call not yet made
     "after_claim",
-    # the VB1 call RETURNED (its effects committed), m05_vbc_finish / _publish_offers not yet called
+    # availability only (v1r24 C2-E1): VB1's FIRST offers reply was OFFERS with no offer, the
+    # second (EARLIEST_WINDOW_DAYS) offers call not yet made
+    "between_searches",
+    # the LAST VB1 call of the execution RETURNED (its effects committed), m05_vbc_finish /
+    # _publish_offers not yet called (after the second search when there is one: C2-E6)
     "after_effect",
     # claim moved an expired CLAIMED row to RECOVERY_PENDING, VB1 handoff not yet called
     "after_recovery_pending",
@@ -95,6 +99,17 @@ LATEST_TEXT: Final = "Please choose from the latest options."
 #: WORDING PENDING OWNER APPROVAL (`claude_owner-question-no-open-times-wording-2026-12-22.md`,
 #: lead recommendation A); the package is not frozen until the owner has approved this literal.
 NO_OFFERS_TEXT: Final = "I don't see any open times for that visit in the next two weeks."
+#: v1r24 C2-E1..E6 (Codex ALIGN 6e6e9254; owner decision "option A, plus provide the earliest
+#: availability"): when VB1's first offers reply is OFFERS with no offer, the Translator makes
+#: exactly ONE more VB1 offers call with this window (days); the earliest offer it returns is
+#: published alone as one bookable option with the lead `EARLIEST_LEAD`, and the gateway
+#: composes NO_OFFERS_TEXT + " " + EARLIEST_LEAD_TEXT + " Option {n}: {display_text}.".
+#: EARLIEST_WINDOW_DAYS and EARLIEST_LEAD_TEXT are PENDING OWNER CONFIRMATION
+#: (`claude_owner-question-earliest-availability-2026-12-22.md`); no freeze before she confirms.
+EARLIEST_WINDOW_DAYS: Final = 90
+EARLIEST_LEAD_TEXT: Final = "The earliest open time is"
+#: the `lead` member value of `m05_vbc_publish_offers` for the earliest-availability publication
+EARLIEST_LEAD: Final = "earliest"
 #: The Translator's model-facing reply when `m05_vbc_claim` raises VBC_PAYLOAD_MISMATCH (the same
 #: toolCallId with another tool name or other arguments). It REUSES the approved BUDGET_TEXT
 #: wording, so no new patient-facing wording is introduced; a re-ask from the model carries a new
@@ -116,7 +131,8 @@ SQLSTATE: Final = {VBC_BINDING_CONFLICT: "P0001", VBC_NOT_COMPLETE: "P0001",
                    VBC_SKELETON: "P0001"}
 
 __all__ = ["ALLOWED_EVENTS", "BINDING_STATES", "BUDGET_S", "BUDGET_TEXT", "CLIENT_OP_HEX",
-           "CLIENT_OP_PREFIX", "END_DONE", "ENDED_TEXT", "HANDOFF_DONE", "HOLDING_TEXT",
+           "CLIENT_OP_PREFIX", "EARLIEST_LEAD", "EARLIEST_LEAD_TEXT", "EARLIEST_WINDOW_DAYS",
+           "END_DONE", "ENDED_TEXT", "HANDOFF_DONE", "HOLDING_TEXT",
            "LATEST_TEXT", "LEASE_S", "LEDGER_STATES", "MAX_BODY", "MISMATCH_TEXT",
            "NO_OFFERS_TEXT", "PAUSE_POINTS",
            "REPORT_DONE_REASONS", "ROUTE",

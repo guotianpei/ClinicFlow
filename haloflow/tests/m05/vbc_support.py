@@ -89,6 +89,31 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   [], "reply_text": NO_OFFERS_TEXT}`. Earlier option rows stay as history; a later book of
   one of them is outside the current generation (LATEST_TEXT, no VB1 call). A book already
   claimed keeps its immutable resolved_payload.
+  EARLIEST AVAILABILITY (v1r24 C2-E1..E6, Codex ALIGN 6e6e9254; owner decision "option A, plus
+  provide the earliest availability"; window and lead wording PENDING OWNER CONFIRMATION):
+  (E1) only when VB1's FIRST `offers(visit_type)` reply is OFFERS with no offer, the same claimed
+  execution makes exactly ONE more VB1 call, `offers(visit_type, window_days=
+  vbc_contract.EARLIEST_WINDOW_DAYS)` (same session and visit type; VB1 unchanged, its own clock);
+  a non-empty first reply and a non-OFFERS first reply make no second call; there is never a
+  third call. (E2) If the second reply is OFFERS with at least one offer, the Translator selects
+  exactly ONE: the minimum `start_utc` instant (never the display string), a tie resolved by VB1's
+  reply order (the first of the tied offers), and publishes it alone, handle and seven book fields
+  together as VB1 gave them, by ONE `publish_offers` with the extra member `"lead": "earliest"`
+  (`vbc_contract.EARLIEST_LEAD`); the same protected transaction: generation + 1,
+  next_option_no + 1, one option row, and the gateway composes `reply_text` = NO_OFFERS_TEXT + " "
+  + EARLIEST_LEAD_TEXT + " Option {n}: {display_text}."; it returns `{"outcome": "PUBLISHED",
+  "generation", "option_nos": [n], "reply_text"}`. The other minted offers get no mapping. The
+  option is an ordinary option of its generation (`book(n)` books it). (E3) A second reply of
+  OFFERS with no offer, and (E4) a returned non-OFFERS second reply (e.g. TEMPORARILY_UNAVAILABLE),
+  both publish the EMPTY generation above (lead absent, NO_OFFERS_TEXT); E4 invalidates the
+  previous list, unlike a non-OFFERS FIRST reply (finish only). (E5) `lead` is optional; absent
+  is the behaviour above; `"earliest"` requires exactly one offer; any other supplied value
+  (another string, JSON null, a non-string) and `"earliest"` with 0 or 2+ offers raise P0001
+  `VBC_COMMAND_MALFORMED` and change nothing; the token fence, lock order, rollback and lost-ack
+  rules are unchanged. (E6) The `between_searches` pause sits after the first (empty) reply and
+  before the second call; `after_effect` sits after the LAST VB1 call; a death at either leaves
+  the row CLAIMED with nothing published and recovery follows the non-book rule (no search is
+  repeated); a DONE row replays its stored text with no VB1 call.
 - A failed publication call (lead decision on Codex F2, fbf41a4 review; `vbc_vapi` rule 7): the
   Translator never infers rollback from an exception. A KNOWN abort is the port raising
   `vb1_support.GatewayError` for the database's own error response from inside the transaction
@@ -448,9 +473,12 @@ class VbcGateways:
     def __init__(self, inst: Any) -> None:
         self.inst = inst
         self.calls: list[str] = []
+        #: every (gateway, command) attempted, a deep copy (v1r24: the publish `lead` member)
+        self.commands: list[tuple[str, dict[str, Any]]] = []
 
     async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(gateway)
+        self.commands.append((gateway, json.loads(json.dumps(command))))
         out = await asyncio.to_thread(gw, self.inst, gateway.removeprefix("m05_vbc_"), command)
         if out["outcome"] != "success":
             raise v.GatewayError(out.get("sqlstate"), out.get("message"))
@@ -482,6 +510,10 @@ class LostAckGateways:
     @property
     def calls(self) -> list[str]:
         return self.inner.calls
+
+    @property
+    def commands(self) -> list[tuple[str, dict[str, Any]]]:
+        return self.inner.commands
 
     async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
         snapshot = json.loads(json.dumps(command))

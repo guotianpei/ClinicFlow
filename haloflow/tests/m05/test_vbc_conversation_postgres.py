@@ -133,6 +133,26 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   books); T7d exact replay; T7e the gateway with `offers: []` (fence, PUBLISHED shape, the
   unchanged counter); T7f lost acknowledgement of the empty publication (the common rule 7
   path, no fast path). NO_OFFERS_TEXT is PENDING OWNER APPROVAL (K5). Red: SCAFFOLDING, T7e
+  SQL_SKELETON. v1r24 (C2-E1/E3): with every slot cleared BOTH searches are empty, so T7a / T7b
+  / T7d / T7f also pin exactly two simulator searches per empty availability, the first over
+  VB1's default 14 days and the second over EARLIEST_WINDOW_DAYS (`track_searches`), one more
+  LOOKUP read per VB1 offers invocation (lookup totals from the executed path) and a publish
+  command without `lead`; T7b's third availability (a non-empty first reply) and T7c (a
+  non-OFFERS first reply) pin that no second search is made.
+- T8a-T8h (v1r24, C2-E1..E6, Codex ALIGN 6e6e9254; owner decision "option A, plus provide the
+  earliest availability"; window and lead wording PENDING OWNER CONFIRMATION, K6) the EARLIEST
+  option after an empty two-week search: T8a[plus30_plus45_reversed | tie_natural |
+  tie_reversed] exactly one option (the minimum start_utc, a tie resolved by VB1's reply order,
+  read from the recorded VB1 reply), its full payload, the composed reply, (2, 1), and book(1)
+  books exactly it; T8b[mint_lost_before | mint_lost_after] (E4) the second search fails: one
+  EMPTY generation, no extended handle exposed, the older list invalidated, exact replay; T8c an
+  earliest option after a list (option 4, generation 2), the delayed old book refused, exact
+  replay, book(4); T8d the gateway `lead` (1 offer publishes; 0 / 2 offers, unknown string,
+  null, number, boolean, list, wrong case refused P0001 VBC_COMMAND_MALFORMED with every row
+  unchanged; stale token fenced before and after); T8e death at `between_searches` (CLAIMED,
+  nothing published, recovery without either search); T8f death at `after_effect` after the
+  second search (same); T8g lost acknowledgement of the earliest publication (rule 7 (b)); T8h
+  publication fault in the earliest publication (rule 7 (a)). Red: SCAFFOLDING, T8d
   SQL_SKELETON.
 
 Interface assumptions (beyond the shared contract in `vbc_support`'s docstring; the executable
@@ -165,7 +185,7 @@ import json
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import m02_support
@@ -181,6 +201,9 @@ from haloflow.m05.vb_contract import Slot
 from haloflow.m05.vbc_contract import (
     BUDGET_S,
     BUDGET_TEXT,
+    EARLIEST_LEAD,
+    EARLIEST_LEAD_TEXT,
+    EARLIEST_WINDOW_DAYS,
     HOLDING_TEXT,
     LATEST_TEXT,
     LEASE_S,
@@ -221,6 +244,11 @@ WHEN: Final = {
     "SLOT-NY-0101": "Tuesday March 16 at 10:00",     # 14:00Z (T3 list B)
     "SLOT-NY-0102": "Tuesday March 16 at 11:00",     # 15:00Z
     "SLOT-NY-0103": "Tuesday March 16 at 12:00",     # 16:00Z
+    # v1r24 T8: beyond VB1's 14-day window, inside EARLIEST_WINDOW_DAYS
+    "SLOT-NY-0201": "Wednesday April 14 at 10:00",   # 14:00Z (+30 days)
+    "SLOT-NY-0202": "Thursday April 29 at 10:00",    # 14:00Z (+45 days)
+    "SLOT-NY-0301": "Wednesday April 14 at 13:00",   # 17:00Z (tie)
+    "SLOT-AZ-0301": "Wednesday April 14 at 10:00",   # 17:00Z (tie, MST)
 }
 #: clinic A's offerable slots at the FakeClock start (PR-2 ineligible, fold slots outside hours)
 LIST_A: Final = frozenset({"SLOT-NY-0001", "SLOT-NY-0002", "SLOT-AZ-0001"})
@@ -284,14 +312,42 @@ class Worker:
         return [c for g, c in self.vb1_gws.commands if g == B1]
 
 
+@dataclass
+class OffersCall:
+    """One VB1 `offers` invocation as the Translator made it (v1r24 recorder)."""
+    window_days: Any
+    kind: str
+    offers: Any                       # the reply body's `offers` member (None if absent)
+
+
+def record_offers(vb1: VoiceBookingService, log: list[OffersCall]) -> None:
+    """Wrap the instance's `offers` (VB1 itself unchanged): every invocation is delegated with
+    exactly the arguments given and recorded with the window it asked for and VB1's reply."""
+    inner = vb1.offers
+
+    async def offers(auth: Any, session_id: str, visit_type_id: str, *args: Any,
+                     **kwargs: Any) -> Any:
+        days = args[0] if args else kwargs.get("window_days", 14)
+        reply = await inner(auth, session_id, visit_type_id, *args, **kwargs)
+        body = json.loads(reply.body)
+        log.append(OffersCall(days, reply.kind,
+                              body.get("offers") if isinstance(body, dict) else None))
+        return reply
+
+    setattr(vb1, "offers", offers)    # noqa: B010 - an instance attribute, not the method
+
+
 def worker(inst: Any, sim: Any, clock: v.FakeClock, *, name: str = "w1", pause: Any = None,
            display_map: dict[str, Any] | None = None,
-           wrap_vbc: Callable[[w.VbcGateways], w.LostAckGateways] | None = None) -> Worker:
+           wrap_vbc: Callable[[w.VbcGateways], w.LostAckGateways] | None = None,
+           offers_log: list[OffersCall] | None = None) -> Worker:
     vb1_gws = w.FaultGateways(inst)
     vbc_gws: w.VbcGateways | w.LostAckGateways = w.VbcGateways(inst)
     if wrap_vbc is not None:
         vbc_gws = wrap_vbc(vbc_gws)
     vb1 = VoiceBookingService(vb1_gws, sim, worker_id=name, clock=clock)
+    if offers_log is not None:
+        record_offers(vb1, offers_log)
     if display_map is None:
         t = w.translator(vbc_gws, vb1, clock, pause=pause)
     else:
@@ -1314,6 +1370,27 @@ def _restore_slots(sim: Any, saved: dict[str, Slot]) -> None:
     sim.clinics[v.CLINIC_A].slots.update(saved)
 
 
+D14: Final = timedelta(days=14)
+D_EARLIEST: Final = timedelta(days=EARLIEST_WINDOW_DAYS)
+
+
+def track_searches(sim: Any, *, reverse: bool = False) -> list[timedelta]:
+    """Record the window length of every later `search_open_slots` of the simulator instance
+    (the window VB1 actually searched; `sim.calls` still counts). `reverse=True` makes the
+    simulator list its slots latest first, so VB1's reply order is the reverse of time order
+    (the tie / first-offer seam of T8a; VB1 mints and replies in the adapter's order)."""
+    windows: list[timedelta] = []
+    inner = sim.search_open_slots
+
+    async def search(b: Any, visit: Any, window: Any) -> Any:
+        windows.append(window.end_utc - window.start_utc)
+        found = await inner(b, visit, window)
+        return list(reversed(found)) if reverse and isinstance(found, list) else found
+
+    setattr(sim, "search_open_slots", search)   # noqa: B010 - an instance attribute
+    return windows
+
+
 def test_vbc_t7a_initial_empty_availability_publishes_an_empty_generation(
         install: Any, sim: Any, clock: v.FakeClock) -> None:
     """T7a (F2, initial empty). VERIFIED, clinic A has no open slot: availability answers
@@ -1328,9 +1405,12 @@ def test_vbc_t7a_initial_empty_availability_publishes_an_empty_generation(
         wk, call = worker(install, sim, clock), new_call()
         sid = await verified(wk, call)
         _clear_slots(sim)
+        windows = track_searches(sim)
         start = len(wk.vbc_gws.calls)
         out = await call_tool(wk, call, "tc-avail", "availability", VT1)
         assert out == NO_OFFERS_TEXT, out
+        # v1r24 E1/E3: both searches empty: exactly two, the second with the extended window
+        assert windows == [D14, D_EARLIEST], windows
         new = wk.vbc_gws.calls[start:]
         assert new.count(PUBLISH) == 1 and FINISH not in new, new
         assert options_state(install, call) == (1, 1)
@@ -1338,8 +1418,11 @@ def test_vbc_t7a_initial_empty_availability_publishes_an_empty_generation(
         row = must_ledger(install, call, "tc-avail")
         assert (row["state"], row["reply_text"], row["resolved_payload"], row["claim_token"]) \
             == ("DONE", NO_OFFERS_TEXT, None, None), row
-        assert wk.effects() == [VERIFY, VERIFY] and wk.lookups() == 3, wk.effects()
-        assert sim.calls["search_open_slots"] == 1 and minted(install, sid) == {}
+        # totals: verified() made 2 LOOKUP reads; each VB1 offers invocation makes one more
+        assert wk.effects() == [VERIFY, VERIFY] and wk.lookups() == 4, wk.effects()
+        assert sim.calls["search_open_slots"] == 2 and minted(install, sid) == {}
+        [pub] = [c for g, c in wk.vbc_gws.commands if g == PUBLISH]
+        assert pub["offers"] == [] and "lead" not in pub, pub
         stale = await call_tool(wk, call, "tc-book", "book", {"option": 1})
         assert stale == LATEST_TEXT, stale
         assert wk.b1_commands() == [] and n_ops(install) == 0 and sim.calls["book"] == 0
@@ -1365,9 +1448,11 @@ def test_vbc_t7b_replacement_empty_then_delayed_old_selection_refused(
                                 slots=LIST_A)
         assert options_state(install, call) == (4, 1)
         saved = _clear_slots(sim)
+        windows = track_searches(sim)
         start = len(wk.vbc_gws.calls)
         out = await call_tool(wk, call, "tc-avail-empty", "availability", VT1)
         assert out == NO_OFFERS_TEXT, out
+        assert windows == [D14, D_EARLIEST], windows
         new = wk.vbc_gws.calls[start:]
         assert new.count(PUBLISH) == 1 and FINISH not in new, new
         assert options_state(install, call) == (4, 2)
@@ -1387,6 +1472,8 @@ def test_vbc_t7b_replacement_empty_then_delayed_old_selection_refused(
         rows_c = assert_mapping(install, call, sid, generation=3, numbers=[4, 5, 6],
                                 slots=LIST_A)
         assert text_c == expected_options(rows_c) and text_c.startswith("Option 4: "), text_c
+        # a non-empty FIRST reply makes no second call (v1r24 E1)
+        assert windows == [D14, D_EARLIEST, D14], windows
         assert options_state(install, call) == (7, 3)
         booked_out = await call_tool(wk, call, "tc-book-new", "book", {"option": 5})
         assert_booked_option(install, sim, call, sid, "tc-book-new", 5, booked_out,
@@ -1412,10 +1499,12 @@ def test_vbc_t7c_unavailable_publishes_nothing_prior_option_still_books(
         rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
                                 slots=LIST_A)
         wk.vb1_gws.plan[MINT] = "before"
+        windows = track_searches(sim)
         start = len(wk.vbc_gws.calls)
         out = await call_tool(wk, call, "tc-unavail", "availability", VT1)
         assert out == vb_text.temporarily_unavailable_text(), out
         assert out != NO_OFFERS_TEXT
+        assert windows == [D14], windows       # a non-OFFERS FIRST reply: no second call (E1)
         new = wk.vbc_gws.calls[start:]
         assert PUBLISH not in new and new.count(FINISH) == 1, new
         assert wk.vb1_gws.calls.count(MINT + ":lost-before") == 1
@@ -1445,8 +1534,10 @@ def test_vbc_t7d_empty_generation_replays_exactly(install: Any, sim: Any,
         await verified(wk, call)
         await call_tool(wk, call, "tc-avail-a", "availability", VT1)
         _clear_slots(sim)
+        windows = track_searches(sim)
         assert await call_tool(wk, call, "tc-avail-empty", "availability", VT1) == \
             NO_OFFERS_TEXT
+        assert windows == [D14, D_EARLIEST], windows
         snap = publication_snapshot(install, call, "tc-avail-empty")
         assert snap[1] == (4, 2)
         searches = sim.calls["search_open_slots"]
@@ -1455,6 +1546,7 @@ def test_vbc_t7d_empty_generation_replays_exactly(install: Any, sim: Any,
         assert again == NO_OFFERS_TEXT, again
         assert wb.vb1_gws.commands == [] and wb.lookups() == 0
         assert sim.calls["search_open_slots"] == searches
+        assert windows == [D14, D_EARLIEST], windows
         assert PUBLISH not in wb.vbc_gws.calls and FINISH not in wb.vbc_gws.calls, \
             wb.vbc_gws.calls
         assert publication_snapshot(install, call, "tc-avail-empty") == snap
@@ -1532,6 +1624,7 @@ def test_vbc_t7f_empty_publication_lost_ack_follows_the_common_rule(
         call, tc = new_call(), "tc-avail"
         await verified(worker(install, sim, clock, name="w0"), call)
         _clear_slots(sim)
+        windows = track_searches(sim)
         seam: list[w.LostAckGateways] = []
 
         def lost_ack(inner: w.VbcGateways) -> w.LostAckGateways:
@@ -1544,6 +1637,9 @@ def test_vbc_t7f_empty_publication_lost_ack_follows_the_common_rule(
         assert len(seam[0].lost) == 1, seam[0].lost
         gateway, command, value = seam[0].lost[0]
         assert gateway == PUBLISH and command["offers"] == [], seam[0].lost
+        assert "lead" not in command, command
+        assert windows == [D14, D_EARLIEST], windows
+        assert wa.effects() == [] and wa.lookups() == 2      # two VB1 offers, no mint
         assert value == {"outcome": "PUBLISHED", "generation": 1, "option_nos": [],
                          "reply_text": NO_OFFERS_TEXT}, value
         calls = wa.vbc_gws.calls
@@ -1555,5 +1651,494 @@ def test_vbc_t7f_empty_publication_lost_ack_follows_the_common_rule(
         wb = worker(install, sim, clock, name="wb")
         assert await call_tool(wb, call, tc, "availability", VT1) == NO_OFFERS_TEXT
         assert wb.vb1_gws.commands == [] and wb.lookups() == 0
+        assert windows == [D14, D_EARLIEST], windows          # the replay searched nothing
+
+    asyncio.run(scenario())
+
+
+# --- T8 (v1r24, C2-E1..E6, Codex ALIGN 6e6e9254): the earliest option after an empty search ------
+
+
+def _slot(ref: str, dept: str, start: datetime) -> Slot:
+    return Slot(ref, v.PRACTICE_A, start, start + timedelta(minutes=30), dept, "PR-1", "L-1",
+                ("VVT-1",))
+
+
+#: VB1's default window from the FakeClock start ends 2027-03-29 13:00Z; these are after it and
+#: inside EARLIEST_WINDOW_DAYS, in their department's open hours
+E30: Final = _slot("SLOT-NY-0201", "D-NY", datetime(2027, 4, 14, 14, 0, tzinfo=UTC))
+E45: Final = _slot("SLOT-NY-0202", "D-NY", datetime(2027, 4, 29, 14, 0, tzinfo=UTC))
+#: two offers at the SAME instant with different booking identities (department, slot, zone)
+TIE_NY: Final = _slot("SLOT-NY-0301", "D-NY", datetime(2027, 4, 14, 17, 0, tzinfo=UTC))
+TIE_AZ: Final = _slot("SLOT-AZ-0301", "D-AZ", datetime(2027, 4, 14, 17, 0, tzinfo=UTC))
+#: +100 days: beyond EARLIEST_WINDOW_DAYS, never searched for, never minted
+LATE: Final = _slot("SLOT-NY-0401", "D-NY", datetime(2027, 6, 23, 14, 0, tzinfo=UTC))
+
+
+def _extended(sim: Any, *slots: Slot) -> dict[str, Slot]:
+    """Clinic A keeps exactly `slots` (none within VB1's default 14 days)."""
+    _clear_slots(sim)
+    found = {s.slot_ref: s for s in slots}
+    _restore_slots(sim, found)
+    return found
+
+
+def earliest_text(rows: list[dict[str, Any]]) -> str:
+    """The pinned earliest reply (C2-E2) for the ONE mapping row of the earliest publication."""
+    assert len(rows) == 1, rows
+    return f"{NO_OFFERS_TEXT} {EARLIEST_LEAD_TEXT} {expected_options(rows)}"
+
+
+def _instant(offer: dict[str, Any]) -> datetime:
+    return datetime.strptime(str(offer["start_utc"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def assert_earliest(inst: Any, call_id: str, sid: str, log: list[OffersCall], *,
+                    generation: int, number: int, expect: str) -> list[dict[str, Any]]:
+    """The execution made exactly two VB1 offers calls (the first OFFERS with no offer over the
+    default window, the second over EARLIEST_WINDOW_DAYS with offers) and published exactly ONE
+    option: the second reply's minimum start_utc INSTANT, the first such offer in VB1's reply
+    order on a tie (`expect` states that slot independently), with that offer's raw handle and
+    seven book fields together; every other offer of that reply was minted by VB1 and has no
+    mapping row at all."""
+    assert [(c.window_days, c.kind) for c in log] == [
+        (14, "OFFERS"), (EARLIEST_WINDOW_DAYS, "OFFERS")], log
+    assert log[0].offers == [] and isinstance(log[1].offers, list) and log[1].offers, log
+    listed = log[1].offers
+    first = min(range(len(listed)), key=lambda i: (_instant(listed[i]), i))
+    selected = listed[first]
+    assert selected["slot_ref"] == expect, (selected, listed)
+    rows = assert_mapping(inst, call_id, sid, generation=generation, numbers=[number],
+                          slots=frozenset({expect}))
+    assert rows[0]["handle"] == selected["handle"], "published another offer's handle"
+    assert rows[0]["fields"] == {k: selected[k] for k in BOOK_FIELDS}, (rows, selected)
+    offers = minted(inst, sid)
+    mapped = {c["handle"] for c in choices(inst, call_id)}
+    for other in listed[:first] + listed[first + 1:]:
+        assert sha(other["handle"]) in offers, "VB1 did not mint an offer it listed"
+        assert other["handle"] not in mapped, f"an unselected offer is mapped: {other}"
+    return rows
+
+
+T8A_CASES: Final = {
+    # case: (clinic slots, simulator order reversed, VB1's listed order, the expected selection)
+    "plus30_plus45_reversed": ((E30, E45, LATE), True, ["SLOT-NY-0202", "SLOT-NY-0201"],
+                               "SLOT-NY-0201"),
+    "tie_natural": ((TIE_NY, TIE_AZ, E45), False,
+                    ["SLOT-AZ-0301", "SLOT-NY-0301", "SLOT-NY-0202"], "SLOT-AZ-0301"),
+    "tie_reversed": ((TIE_NY, TIE_AZ, E45), True,
+                     ["SLOT-NY-0202", "SLOT-NY-0301", "SLOT-AZ-0301"], "SLOT-NY-0301"),
+}
+
+
+@pytest.mark.parametrize("case", list(T8A_CASES))
+def test_vbc_t8a_earliest_option_published_alone_and_books(install: Any, sim: Any,
+                                                           clock: v.FakeClock,
+                                                           case: str) -> None:
+    """T8a (C2-E1/E2). VERIFIED; no slot within 14 days. The availability makes exactly two VB1
+    offers calls (recorded: 14 days then EARLIEST_WINDOW_DAYS; the simulator searched exactly
+    those two windows; no third), VB1 lists its offers in the case's order (`track_searches`
+    reverse seam; asserted from the recorded reply) and exactly ONE option is published: the
+    minimum start_utc instant, a tie resolved by VB1's reply order (both orders of the same tied
+    pair select different slots), never the first listed offer as such, never the +100-day slot.
+    One publish_offers with `lead` "earliest" and that one offer, no finish; reply = the pinned
+    composition; (2, 1); ledger DONE; VB1 minted every listed offer, only the selected one is
+    mapped; effects [VERIFY, VERIFY, MINT], LOOKUP total 4. book(1) books exactly that slot with
+    its full payload. Kills M92 (14-day second window), M93 (all offers), M94 (first listed /
+    last tied), M95 (lead text missing), M99 (finish instead of publish). Red: SCAFFOLDING."""
+    slots, reverse, listed_order, expect = T8A_CASES[case]
+
+    async def scenario() -> None:
+        log: list[OffersCall] = []
+        wk, call = worker(install, sim, clock, offers_log=log), new_call()
+        sid = await verified(wk, call)
+        ext = _extended(sim, *slots)
+        windows = track_searches(sim, reverse=reverse)
+        start = len(wk.vbc_gws.calls)
+        out = await call_tool(wk, call, "tc-avail", "availability", VT1)
+        assert windows == [D14, D_EARLIEST], windows
+        assert len(log) == 2 and [o["slot_ref"] for o in log[1].offers or []] == listed_order, log
+        rows = assert_earliest(install, call, sid, log, generation=1, number=1, expect=expect)
+        assert out == earliest_text(rows), out
+        assert out.startswith(f"{NO_OFFERS_TEXT} {EARLIEST_LEAD_TEXT} Option 1: "), out
+        assert options_state(install, call) == (2, 1)
+        new = wk.vbc_gws.calls[start:]
+        assert new.count(PUBLISH) == 1 and FINISH not in new, new
+        [pub] = [c for g, c in wk.vbc_gws.commands[start:] if g == PUBLISH]
+        assert pub["lead"] == EARLIEST_LEAD and len(pub["offers"]) == 1, pub
+        assert pub["offers"][0]["handle"] == rows[0]["handle"], pub
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["resolved_payload"], row["claim_token"]) \
+            == ("DONE", out, None, None), row
+        assert wk.effects() == [VERIFY, VERIFY, MINT] and wk.lookups() == 4, wk.effects()
+        assert len(minted(install, sid)) == len(listed_order)
+        assert_not_exposed(install, call, out, sid)
+        booked_out = await call_tool(wk, call, "tc-book", "book", {"option": 1})
+        assert_booked_option(install, sim, call, sid, "tc-book", 1, booked_out, ext)
+        [b1] = wk.b1_commands()
+        assert b1["handle_sha256"] == sha(rows[0]["handle"]), b1
+        assert len(log) == 2                       # the book made no offers call
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["before", "after"], ids=["mint_lost_before", "mint_lost_after"])
+def test_vbc_t8b_second_search_fails_publishes_the_empty_generation(
+        install: Any, sim: Any, clock: v.FakeClock, mode: str) -> None:
+    """T8b (C2-E4). List A is published ((4, 1)). No slot within 14 days, two later slots; the
+    SECOND search's VB1 mint is lost before commit (`before`: nothing minted) or committed with
+    its reply lost (`after`: VB1 minted both, the Translator never saw a handle). VB1 answers
+    non-OFFERS; the Translator publishes the EMPTY generation: NO_OFFERS_TEXT, one publish_offers
+    without `lead` and with no offer, no finish, (4, 2), no generation-2 row, list A kept as
+    history; no extended handle is mapped or spoken; the delayed book(2) of list A is
+    LATEST_TEXT with no VB1 book call; a redelivery replays NO_OFFERS_TEXT with no VB1 call and
+    no search, every row unchanged. Kills M98 (the unavailable text answered / finished, list A
+    still bookable). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        log: list[OffersCall] = []
+        wk, call = worker(install, sim, clock, offers_log=log), new_call()
+        sid = await verified(wk, call)
+        await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
+                                slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        minted_a = minted(install, sid)
+        _extended(sim, E30, E45)
+        windows = track_searches(sim)
+        log.clear()
+        wk.vb1_gws.plan[MINT] = mode
+        start = len(wk.vbc_gws.calls)
+        out = await call_tool(wk, call, "tc-avail-e4", "availability", VT1)
+        assert out == NO_OFFERS_TEXT, out
+        assert windows == [D14, D_EARLIEST], windows
+        assert len(log) == 2 and (log[0].window_days, log[0].kind) == (14, "OFFERS"), log
+        assert log[0].offers == [] and log[1].window_days == EARLIEST_WINDOW_DAYS, log
+        assert log[1].kind != "OFFERS" and log[1].offers is None, log
+        assert wk.vb1_gws.calls.count(f"{MINT}:lost-{mode}") == 1
+        new = wk.vbc_gws.calls[start:]
+        assert new.count(PUBLISH) == 1 and FINISH not in new, new
+        [pub] = [c for g, c in wk.vbc_gws.commands[start:] if g == PUBLISH]
+        assert pub["offers"] == [] and "lead" not in pub, pub
+        assert options_state(install, call) == (4, 2)
+        assert choices(install, call) == rows_a                  # history, no generation 2
+        row = must_ledger(install, call, "tc-avail-e4")
+        assert (row["state"], row["reply_text"], row["resolved_payload"], row["claim_token"]) \
+            == ("DONE", NO_OFFERS_TEXT, None, None), row
+        extended = {h: o for h, o in minted(install, sid).items() if h not in minted_a}
+        assert {o["slot_ref"] for o in extended.values()} == (
+            set() if mode == "before" else {"SLOT-NY-0201", "SLOT-NY-0202"}), extended
+        assert not {sha(c["handle"]) for c in choices(install, call)} & set(extended)
+        assert_not_exposed(install, call, out, sid)
+        snap = publication_snapshot(install, call, "tc-avail-e4")
+        stale = await call_tool(wk, call, "tc-book-old", "book", {"option": 2})
+        assert stale == LATEST_TEXT, stale
+        assert wk.b1_commands() == [] and n_ops(install) == 0 and sim.calls["book"] == 0
+        wr = worker(install, sim, clock, name="wr", offers_log=log)
+        again = await call_tool(wr, call, "tc-avail-e4", "availability", VT1)
+        assert again == NO_OFFERS_TEXT, again
+        assert wr.vb1_gws.commands == [] and wr.lookups() == 0 and len(log) == 2
+        assert windows == [D14, D_EARLIEST], windows
+        assert PUBLISH not in wr.vbc_gws.calls and FINISH not in wr.vbc_gws.calls
+        assert publication_snapshot(install, call, "tc-avail-e4") == snap
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t8c_earliest_after_a_list_numbers_on_old_list_refused_replays_and_books(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T8c (C2-E2, E3 inheritance). List A is published (options 1-3, (4, 1)); then no slot
+    within 14 days: the earliest option is option 4 of generation 2, (5, 2), list A kept as
+    history; the delayed book(2) of list A is LATEST_TEXT with no VB1 book call; a redelivery of
+    the earliest availability replays its reply exactly with no VB1 call and no search, every
+    row unchanged; book(4) books the earliest slot. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        log: list[OffersCall] = []
+        wk, call = worker(install, sim, clock, offers_log=log), new_call()
+        sid = await verified(wk, call)
+        await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
+                                slots=LIST_A)
+        ext = _extended(sim, E30, E45)
+        windows = track_searches(sim, reverse=True)
+        log.clear()
+        out = await call_tool(wk, call, "tc-avail-e", "availability", VT1)
+        assert windows == [D14, D_EARLIEST], windows
+        rows = assert_earliest(install, call, sid, log, generation=2, number=4,
+                               expect="SLOT-NY-0201")
+        assert out == earliest_text(rows) and " Option 4: " in out, out
+        assert options_state(install, call) == (5, 2)
+        assert choices(install, call) == rows_a + rows
+        stale = await call_tool(wk, call, "tc-book-old", "book", {"option": 2})
+        assert stale == LATEST_TEXT, stale
+        assert wk.b1_commands() == [] and n_ops(install) == 0
+        snap = publication_snapshot(install, call, "tc-avail-e")
+        wr = worker(install, sim, clock, name="wr", offers_log=log)
+        again = await call_tool(wr, call, "tc-avail-e", "availability", VT1)
+        assert again == out, again
+        assert wr.vb1_gws.commands == [] and wr.lookups() == 0 and len(log) == 2
+        assert windows == [D14, D_EARLIEST], windows
+        assert PUBLISH not in wr.vbc_gws.calls and FINISH not in wr.vbc_gws.calls
+        assert publication_snapshot(install, call, "tc-avail-e") == snap
+        booked_out = await call_tool(wk, call, "tc-book-new", "book", {"option": 4})
+        assert_booked_option(install, sim, call, sid, "tc-book-new", 4, booked_out, ext)
+
+    asyncio.run(scenario())
+
+
+T8D_ONE: Final = [_offer("SLOT-NY-0201", "2027-04-14T14:00:00Z", "2027-04-14T14:30:00Z")]
+T8D_TWO: Final = [*T8D_ONE, _offer("SLOT-NY-0202", "2027-04-29T14:00:00Z",
+                                   "2027-04-29T14:30:00Z")]
+T8D_MALFORMED: Final = {
+    "earliest_zero_offers": (EARLIEST_LEAD, []),
+    "earliest_two_offers": (EARLIEST_LEAD, T8D_TWO),
+    "unknown_string": ("latest", T8D_ONE),
+    "wrong_case": ("EARLIEST", T8D_ONE),
+    "empty_string": ("", T8D_ONE),
+    "json_null": (None, T8D_ONE),
+    "number": (1, T8D_ONE),
+    "boolean": (True, T8D_ONE),
+    "list": ([EARLIEST_LEAD], T8D_ONE),
+    "object": ({"lead": EARLIEST_LEAD}, T8D_ONE),
+}
+MALFORMED: Final = {"outcome": "error", "sqlstate": "P0001", "message": "VBC_COMMAND_MALFORMED"}
+
+
+def _t8d_reply() -> str:
+    return f"{NO_OFFERS_TEXT} {EARLIEST_LEAD_TEXT} Option 1: {T8D_ONE[0]['display_text']}."
+
+
+@pytest.mark.parametrize("label", list(T8D_MALFORMED))
+def test_vbc_t8d_publish_gateway_malformed_lead_refused(install: Any, label: str) -> None:
+    """T8d (C2-E5, refusals). On a CLAIMED availability row with the CURRENT token, a `lead` that
+    is not exactly "earliest" with exactly one offer raises P0001 VBC_COMMAND_MALFORMED and
+    changes nothing (option rows, (1, 0) and the full ledger row equal the snapshot); the same row
+    then publishes the valid earliest command (the refusal did not consume it). Kills M97.
+    SQL_SKELETON at red."""
+    lead, offers = T8D_MALFORMED[label]
+    call, tc, token = new_call(), "tc-avail-earliest", str(uuid.uuid4())
+    w.seed_binding(install, call)
+    _seed_claimed(install, call, tc, token)
+    before = publication_snapshot(install, call, tc)
+    assert before[0] == [] and before[1] == (1, 0)
+    out = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token,
+                                           "offers": offers, "lead": lead})
+    assert out == MALFORMED, (label, out)
+    assert publication_snapshot(install, call, tc) == before, label
+    ok = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token,
+                                          "offers": T8D_ONE, "lead": EARLIEST_LEAD})
+    assert ok == {"outcome": "success",
+                  "value": {"outcome": "PUBLISHED", "generation": 1, "option_nos": [1],
+                            "reply_text": _t8d_reply()}}, ok
+
+
+def test_vbc_t8d_publish_gateway_earliest_publishes_one_and_fences(install: Any) -> None:
+    """T8d (C2-E5, success and fence). A stale token with a valid earliest command RETURNS
+    VBC_FENCED (reply null) and changes nothing; the current token publishes exactly one option
+    (generation 1, option_nos [1], the composed reply NO_OFFERS_TEXT + " " + EARLIEST_LEAD_TEXT
+    + " Option 1: <display_text>."), (2, 1), one option row with the given handle and fields,
+    ledger DONE with that reply, token NULL; the stale token on the DONE row is fenced with the
+    stored reply and changes nothing. SQL_SKELETON at red."""
+    call, tc = new_call(), "tc-avail-earliest"
+    w.seed_binding(install, call)
+    token_a, token_b = str(uuid.uuid4()), str(uuid.uuid4())
+    _seed_claimed(install, call, tc, token_b)
+    before = publication_snapshot(install, call, tc)
+    command = {**w.tool_key(call, tc), "offers": T8D_ONE, "lead": EARLIEST_LEAD}
+    stale = w.gw(install, "publish_offers", {**command, "claim_token": token_a})
+    assert stale == {"outcome": "success",
+                     "value": {"outcome": "VBC_FENCED", "reply_text": None}}, stale
+    assert publication_snapshot(install, call, tc) == before
+    ok = w.gw(install, "publish_offers", {**command, "claim_token": token_b})
+    reply = _t8d_reply()
+    assert ok == {"outcome": "success",
+                  "value": {"outcome": "PUBLISHED", "generation": 1, "option_nos": [1],
+                            "reply_text": reply}}, ok
+    assert options_state(install, call) == (2, 1)
+    assert [(c["option_no"], c["generation"], c["handle"], c["fields"])
+            for c in choices(install, call)] == [
+        (1, 1, T8D_ONE[0]["handle"], T8D_ONE[0]["fields"])]
+    row = must_ledger(install, call, tc)
+    assert (row["state"], row["reply_text"], row["claim_token"]) == ("DONE", reply, None), row
+    after = publication_snapshot(install, call, tc)
+    late = w.gw(install, "publish_offers", {**command, "claim_token": token_a})
+    assert late == {"outcome": "success",
+                    "value": {"outcome": "VBC_FENCED", "reply_text": reply}}, late
+    assert publication_snapshot(install, call, tc) == after
+
+
+async def _converges_as_t3c(inst: Any, sim: Any, clock: v.FakeClock, call: str, sid: str,
+                            log: list[OffersCall], windows: list[timedelta]) -> None:
+    """After the lease the redelivery follows the non-book rule (RECOVERY_PENDING, VB1
+    handoff(staff_request), RECOVERED with CALLBACK_TEXT): neither search is re-executed (no
+    VB1 offers call, no simulator search, no mint), nothing is published; book(1) is then
+    LATEST_TEXT with no VB1 book call."""
+    calls_before, windows_before, offers = len(log), list(windows), minted(inst, sid)
+    clock.advance(seconds=LEASE_S + 1)
+    wb = worker(inst, sim, clock, name="wb", offers_log=log)
+    out = await call_tool(wb, call, "tc-avail", "availability", VT1)
+    assert out == CALLBACK_TEXT, out
+    assert len(log) == calls_before and windows == windows_before, (log, windows)
+    assert MINT not in wb.effects() and H1 in wb.effects(), wb.effects()
+    assert PUBLISH not in wb.vbc_gws.calls, wb.vbc_gws.calls
+    assert minted(inst, sid) == offers
+    assert choices(inst, call) == [] and options_state(inst, call) == (1, 0)
+    row = must_ledger(inst, call, "tc-avail")
+    assert (row["state"], row["reply_text"], row["claim_token"]) == (
+        "RECOVERED", CALLBACK_TEXT, None), row
+    s = v.session_row(inst, sid)
+    assert (s["handoff_reasons"], s["handoff_done"]) == ([REASON], [REASON]), s
+    stale = await call_tool(wb, call, "tc-book", "book", {"option": 1})
+    assert stale == LATEST_TEXT, stale
+    assert wb.b1_commands() == [] and n_ops(inst) == 0
+
+
+def test_vbc_t8e_death_between_searches_leaves_claimed_and_recovers_without_search(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T8e (C2-E6, Codex: the boundary between the first empty reply and the second call). The
+    worker dies at `between_searches`: exactly ONE VB1 offers call was made (OFFERS, no offer,
+    14 days; one simulator search, no mint, one LOOKUP read), `after_effect` was never reached,
+    nothing is published ((1, 0), no option row), no publish / finish was attempted, the ledger
+    row is CLAIMED with its token and no reply. The redelivery after the lease converges as T3c
+    without either search. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        call, log = new_call(), []
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        _extended(sim, E30, E45)
+        windows = track_searches(sim)
+        dying = w.VbcPauses()
+        dying.kill("between_searches")
+        wa = worker(install, sim, clock, name="wa", pause=dying, offers_log=log)
+        with pytest.raises(v.WorkerKilled):
+            await call_tool(wa, call, "tc-avail", "availability", VT1)
+        assert "between_searches" in dying.seen and "after_effect" not in dying.seen, dying.seen
+        assert [(c.window_days, c.kind, c.offers) for c in log] == [(14, "OFFERS", [])], log
+        assert windows == [D14], windows
+        assert wa.effects() == [] and wa.lookups() == 1, wa.effects()
+        assert PUBLISH not in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls
+        assert minted(install, sid) == {}
+        assert choices(install, call) == [] and options_state(install, call) == (1, 0)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+        assert row["claim_token"] is not None
+        await _converges_as_t3c(install, sim, clock, call, sid, log, windows)
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t8f_death_after_second_search_leaves_claimed_and_recovers_without_search(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T8f (C2-E6). The worker dies at `after_effect`, which comes after the SECOND search
+    (`between_searches` was passed first): two VB1 offers calls, VB1 minted both extended offers,
+    nothing is published, no publish / finish attempted, ledger CLAIMED with no reply. The
+    redelivery after the lease converges as T3c without either search and without a mint. Kills
+    an `after_effect` placed after the first search. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        call, log = new_call(), []
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        _extended(sim, E30, E45)
+        windows = track_searches(sim)
+        dying = w.VbcPauses()
+        dying.kill("after_effect")
+        wa = worker(install, sim, clock, name="wa", pause=dying, offers_log=log)
+        with pytest.raises(v.WorkerKilled):
+            await call_tool(wa, call, "tc-avail", "availability", VT1)
+        assert dying.seen[-2:] == ["between_searches", "after_effect"], dying.seen
+        assert [(c.window_days, c.kind) for c in log] == [
+            (14, "OFFERS"), (EARLIEST_WINDOW_DAYS, "OFFERS")], log
+        assert windows == [D14, D_EARLIEST], windows
+        assert wa.effects() == [MINT] and wa.lookups() == 2, wa.effects()
+        assert PUBLISH not in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls
+        assert {o["slot_ref"] for o in minted(install, sid).values()} == {
+            "SLOT-NY-0201", "SLOT-NY-0202"}
+        assert choices(install, call) == [] and options_state(install, call) == (1, 0)
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+        await _converges_as_t3c(install, sim, clock, call, sid, log, windows)
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t8g_earliest_publication_lost_ack_follows_the_common_rule(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T8g (C2-E2 under rule 7 (b), as T3g / T7f). The earliest publication commits and its
+    acknowledgement is lost: HOLDING_TEXT, the wrapper saw one PUBLISHED (generation 1,
+    option_nos [1], the composed reply) for a command with `lead` "earliest" and one offer, no
+    further vbc call, one claim, no recovery; in fresh sessions (2, 1), the one earliest row,
+    ledger DONE with the captured reply; the redelivery replays it exactly with no VB1 call and
+    no search, every row unchanged. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        call, tc, log = new_call(), "tc-avail", []
+        sid = await verified(worker(install, sim, clock, name="w0"), call)
+        _extended(sim, E30, E45)
+        windows = track_searches(sim)
+        seam: list[w.LostAckGateways] = []
+
+        def lost_ack(inner: w.VbcGateways) -> w.LostAckGateways:
+            seam.append(w.LostAckGateways(inner, name="publish_offers", mode="after"))
+            return seam[0]
+
+        wa = worker(install, sim, clock, name="wa", wrap_vbc=lost_ack, offers_log=log)
+        out = await call_tool(wa, call, tc, "availability", VT1)
+        assert out == HOLDING_TEXT, out
+        [(gateway, command, value)] = seam[0].lost
+        assert gateway == PUBLISH and command["lead"] == EARLIEST_LEAD, command
+        assert len(command["offers"]) == 1, command
+        assert (value["outcome"], value["generation"], value["option_nos"]) == (
+            "PUBLISHED", 1, [1]), value
+        calls = wa.vbc_gws.calls
+        assert calls[calls.index(PUBLISH) + 1:] == [] and FINISH not in calls, calls
+        assert calls.count(CLAIM) == 1 and not set(RECOVERY_GWS) & set(calls), calls
+        assert wa.effects() == [MINT] and wa.lookups() == 2, wa.effects()
+        assert windows == [D14, D_EARLIEST], windows
+        rows = assert_earliest(install, call, sid, log, generation=1, number=1,
+                               expect="SLOT-NY-0201")
+        assert value["reply_text"] == earliest_text(rows), value
+        assert options_state(install, call) == (2, 1)
+        row = must_ledger(install, call, tc)
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "DONE", value["reply_text"], None), row
+        snap = publication_snapshot(install, call, tc)
+        wb = worker(install, sim, clock, name="wb", offers_log=log)
+        again = await call_tool(wb, call, tc, "availability", VT1)
+        assert again == value["reply_text"], again
+        assert wb.vb1_gws.commands == [] and wb.lookups() == 0 and len(log) == 2
+        assert windows == [D14, D_EARLIEST], windows
+        assert PUBLISH not in wb.vbc_gws.calls and FINISH not in wb.vbc_gws.calls
+        assert publication_snapshot(install, call, tc) == snap
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t8h_earliest_publication_fault_commits_nothing(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T8h (C2-E2 under rule 7 (a), as T3d variant (a)). The earliest publication's ledger DONE
+    write raises (test trigger): HOLDING_TEXT; publish_offers attempted (with `lead`), finish
+    never; nothing of the publication committed ((1, 0), no option row, ledger CLAIMED with NULL
+    reply); VB1's two minted offers as VB1 left them. After the trigger is dropped the
+    redelivery converges as T3c without either search. Red: SCAFFOLDING (the trigger is
+    installed first and must succeed at red)."""
+    async def scenario() -> None:
+        call, log = new_call(), []
+        name, table = fault_on_ledger_reply(install, call, "tc-avail")
+        try:
+            sid = await verified(worker(install, sim, clock, name="w0"), call)
+            _extended(sim, E30, E45)
+            windows = track_searches(sim)
+            wa = worker(install, sim, clock, name="wa", offers_log=log)
+            out = await call_tool(wa, call, "tc-avail", "availability", VT1)
+            assert out == HOLDING_TEXT, out
+            assert PUBLISH in wa.vbc_gws.calls and FINISH not in wa.vbc_gws.calls, \
+                wa.vbc_gws.calls
+            [pub] = [c for g, c in wa.vbc_gws.commands if g == PUBLISH]
+            assert pub["lead"] == EARLIEST_LEAD and len(pub["offers"]) == 1, pub
+            assert wa.effects() == [MINT] and wa.lookups() == 2, wa.effects()
+            assert windows == [D14, D_EARLIEST], windows
+            assert choices(install, call) == [] and options_state(install, call) == (1, 0)
+            row = must_ledger(install, call, "tc-avail")
+            assert (row["state"], row["reply_text"]) == ("CLAIMED", None), row
+            assert len(minted(install, sid)) == 2
+        finally:
+            drop_trigger(install, name, table)
+        await _converges_as_t3c(install, sim, clock, call, sid, log, windows)
 
     asyncio.run(scenario())

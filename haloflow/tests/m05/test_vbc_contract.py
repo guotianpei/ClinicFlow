@@ -20,6 +20,13 @@ fails a test.
   answered with another branch's wording. The literal is the lead's recommendation A, PENDING
   OWNER APPROVAL (`claude_owner-question-no-open-times-wording-2026-12-22.md`); the package does
   not freeze until the owner approves it (a different approved wording changes this row only).
+  v1r24: the owner chose option A ("option A, plus provide the earliest availability").
+- K6 (v1r24, C2-E1/E2, Codex ALIGN 6e6e9254) EARLIEST_WINDOW_DAYS is 90 and inside VB1's accepted
+  window 1..400 and longer than VB1's default 14; EARLIEST_LEAD is "earliest"; EARLIEST_LEAD_TEXT
+  is the pinned literal, differs from every other fixed reply and, composed after NO_OFFERS_TEXT,
+  never starts a reply with "Option ". The window and lead wording are PENDING OWNER CONFIRMATION
+  (`claude_owner-question-earliest-availability-2026-12-22.md`); a confirmed different value
+  changes this row only. K3 pins the new `between_searches` pause point.
 """
 
 from __future__ import annotations
@@ -96,7 +103,7 @@ def test_vbc_k3_state_tool_and_pause_tables_are_exact() -> None:
     assert k.LEDGER_STATES == ("CLAIMED", "DONE", "RECOVERY_PENDING", "RECOVERED")
     assert k.TOOLS == ("lookup", "verify", "availability", "book", "decline", "handoff")
     assert k.ALLOWED_EVENTS == ("tool-calls", "status-update", "end-of-call-report")
-    assert k.PAUSE_POINTS == ("before_claim", "after_claim", "after_effect",
+    assert k.PAUSE_POINTS == ("before_claim", "after_claim", "between_searches", "after_effect",
                               "after_recovery_pending", "after_handoff_return",
                               "before_end_begin")
 
@@ -130,3 +137,25 @@ def test_vbc_k5_no_offers_text_is_the_pinned_literal_and_distinct() -> None:
               k.HOLDING_TEXT, k.BUDGET_TEXT, k.ENDED_TEXT, k.MISMATCH_TEXT}
     assert k.NO_OFFERS_TEXT not in others
     assert not k.NO_OFFERS_TEXT.startswith("Option ")
+
+
+#: PENDING OWNER CONFIRMATION (lead recommendation); see the module docstring, K6.
+K6_WINDOW_DAYS: int = 90
+K6_LEAD_TEXT: str = "The earliest open time is"
+
+
+def test_vbc_k6_earliest_window_and_lead_are_pinned() -> None:
+    """K6: the second search's window and the earliest-option lead are pinned and distinct."""
+    from haloflow.m05 import vb_text
+
+    assert k.EARLIEST_WINDOW_DAYS == K6_WINDOW_DAYS
+    assert type(k.EARLIEST_WINDOW_DAYS) is int and 14 < k.EARLIEST_WINDOW_DAYS <= 400
+    assert k.EARLIEST_LEAD == "earliest"
+    assert k.EARLIEST_LEAD_TEXT == K6_LEAD_TEXT
+    for name in ("EARLIEST_WINDOW_DAYS", "EARLIEST_LEAD", "EARLIEST_LEAD_TEXT"):
+        assert name in k.__all__
+    others = {vb_text.temporarily_unavailable_text(), vb_text.ENDED_TEXT, k.LATEST_TEXT,
+              k.HOLDING_TEXT, k.BUDGET_TEXT, k.ENDED_TEXT, k.MISMATCH_TEXT, k.NO_OFFERS_TEXT}
+    assert k.EARLIEST_LEAD_TEXT not in others
+    composed = f"{k.NO_OFFERS_TEXT} {k.EARLIEST_LEAD_TEXT} Option 1: x."
+    assert composed.startswith(k.NO_OFFERS_TEXT + " ") and not composed.startswith("Option ")
