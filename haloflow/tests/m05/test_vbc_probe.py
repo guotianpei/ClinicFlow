@@ -29,7 +29,10 @@ P3  Write-ahead provenance; the booking RESULT is the reply's appointment id (di
     injected fsync before the PUT saw exactly the bytes on disk, and those fsynced bytes hold the
     complete intent record), on a fresh and on an existing ledger; P3e the booking PUT carries
     exactly the synthetic form (patientid, departmentid, appointmenttypeid), form-encoded, for
-    two distinguishable probes.
+    two distinguishable probes. v1r22 (Codex 37b845e5): the fsync seam is descriptor-aware;
+    only an fsync whose descriptor IS the ledger file (same device and inode, regular file)
+    counts as durability for P3d and the P4 cancellation rows; a sync of another file or of the
+    directory never does (control: test_p4_fsync_recorder_counts_only_the_ledger_file_...).
 P4  Cancel only on a full read-back of the RESULT appointment id; never sent to the slot id.
     Cancellation durability: read-back GET, then a durable (fsynced) cancel_intent, then the
     PUT, then a cancel_result; append/fsync failure sends no PUT ("LEDGER"); a lost or
@@ -49,10 +52,11 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import stat
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 import pytest
@@ -688,9 +692,10 @@ def test_p3d_booking_intent_is_durable_before_the_booking_put(
 ) -> None:
     """P3d (v1r21, Codex dc295cc2 F1; design C5 write-ahead, M34/M75). SCAFFOLDING at red.
     Observed at the transport with the injected fsync seam: when the booking PUT arrives,
-    (a) at least one fsync of the ledger has completed and the LAST one saw exactly the bytes on
-    disk at that moment (nothing unsynced at the PUT); (b) those bytes keep every earlier line and
-    add exactly one booking intent; (c) the fsynced snapshot itself, read as a ledger, holds the
+    (a) at least one fsync of the LEDGER FILE's own descriptor has completed (v1r22: a sync of
+    another file or of the directory does not count) and the LAST such one saw exactly the bytes
+    on disk at that moment (nothing unsynced at the PUT); (b) those bytes keep every earlier line
+    and add exactly one booking intent; (c) the fsynced snapshot itself, read as a ledger, holds the
     complete intent record (every ProvenanceRecord field) with no result yet. With an EXISTING
     ledger (a conclusive BOOKED op-1 written first), syncing the earlier record cannot count: an
     fsync taken before the new intent was written leaves the last snapshot at the old bytes."""
@@ -1114,23 +1119,87 @@ GET_A900 = ("GET", f"{BASE}/appointments/{APPT}")
 PUT_A900_CANCEL = ("PUT", f"{BASE}/appointments/{APPT}/cancel")
 
 
+LEDGER_FILE: Final = "ledger-file"
+LEDGER_DIR: Final = "ledger-dir"
+OTHER_FD: Final = "other"
+
+
 class FsyncRecorder:
-    """Injected ledger fsync: performs the real fsync, then snapshots the ledger bytes, so a test
-    can tell what was durable at each fsync. `fail=True` raises an injected OSError instead;
-    `fail_when(bytes_on_disk)` raises only for the fsync calls it selects (e.g. the one whose
-    file already holds the cancel_result line)."""
+    """Injected ledger fsync (v1r22, Codex 37b845e5: descriptor-aware). Performs the real fsync,
+    then classifies the descriptor by identity: `fstat(fd)` is a REGULAR file with the same
+    (st_dev, st_ino) as `stat(path)` -> LEDGER_FILE; a directory with the identity of
+    `path.parent` -> LEDGER_DIR; anything else -> OTHER_FD. Every completed fsync is kept in
+    `events` as (kind, snapshot-or-None); `snapshots` holds the ledger bytes ONLY for LEDGER_FILE
+    events, so durability rows (booking P3d, cancel P4) count a sync of the ledger file itself and
+    never a sync of another file or of the directory (a valid directory sync after creating the
+    file is recorded, not rejected). `fail=True` raises an injected OSError instead;
+    `fail_when(bytes_on_disk)` raises only for the fsync calls it selects (e.g. the one whose file
+    already holds the cancel_result line)."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.snapshots: list[bytes] = []
+        self.events: list[tuple[str, bytes | None]] = []
         self.fail = False
         self.fail_when: Callable[[bytes], bool] | None = None
 
+    def _kind(self, fd: int) -> str:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            try:
+                ledger = os.stat(self.path)
+            except FileNotFoundError:
+                return OTHER_FD
+            same = (st.st_dev, st.st_ino) == (ledger.st_dev, ledger.st_ino)
+            return LEDGER_FILE if same and stat.S_ISREG(ledger.st_mode) else OTHER_FD
+        if stat.S_ISDIR(st.st_mode):
+            parent = os.stat(self.path.parent)
+            return LEDGER_DIR if (st.st_dev, st.st_ino) == (parent.st_dev, parent.st_ino) else (
+                OTHER_FD)
+        return OTHER_FD
+
     def __call__(self, fd: int) -> None:
-        if self.fail or (self.fail_when is not None and self.fail_when(self.path.read_bytes())):
+        on_disk = self.path.read_bytes() if self.path.exists() else b""
+        if self.fail or (self.fail_when is not None and self.fail_when(on_disk)):
             raise OSError(5, "injected fsync failure")
         os.fsync(fd)
-        self.snapshots.append(self.path.read_bytes())
+        kind = self._kind(fd)
+        snapshot = self.path.read_bytes() if kind == LEDGER_FILE else None
+        self.events.append((kind, snapshot))
+        if snapshot is not None:
+            self.snapshots.append(snapshot)
+
+
+def test_p4_fsync_recorder_counts_only_the_ledger_file_descriptor_control(tmp_path: Path) -> None:
+    """Control (passes at red; no vbc code): the SAME FsyncRecorder used by P3d and P4, driven
+    with real descriptors. A sync of an unrelated regular file in the same directory and of an
+    unrelated directory records OTHER_FD with no snapshot; a sync of the ledger's directory records
+    LEDGER_DIR with no snapshot; only a sync of the ledger file's own descriptor records
+    LEDGER_FILE with a snapshot equal to the ledger bytes; a hard-link-free copy with the same
+    bytes is still OTHER_FD (identity, not content, decides)."""
+    ledger = tmp_path / "provenance.jsonl"
+    ledger.write_bytes(b'{"x": 1}\n')
+    other = tmp_path / "other.jsonl"
+    other.write_bytes(ledger.read_bytes())
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    recorder = FsyncRecorder(ledger)
+
+    def sync(path: Path, flags: int) -> None:
+        fd = os.open(path, flags)
+        try:
+            recorder(fd)
+        finally:
+            os.close(fd)
+
+    sync(other, os.O_RDONLY)
+    sync(elsewhere, os.O_RDONLY)
+    sync(tmp_path, os.O_RDONLY)
+    assert recorder.snapshots == [], recorder.events
+    sync(ledger, os.O_RDONLY)
+    assert recorder.events == [(OTHER_FD, None), (OTHER_FD, None), (LEDGER_DIR, None),
+                               (LEDGER_FILE, ledger.read_bytes())]
+    assert recorder.snapshots == [ledger.read_bytes()]
 
 
 class FailingCancelAppend(ProvenanceLedger):
