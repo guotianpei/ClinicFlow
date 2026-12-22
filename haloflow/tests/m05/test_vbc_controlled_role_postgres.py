@@ -4,8 +4,8 @@
 Green adds Alembic revision 010 (`010_vbc_controlled_role.py`, the 005/008 pattern), the
 `provisioning.json` USAGE-only profile and migrator edge, and moves the t251/t252 EXECUTE grants
 (`m05_vbc_reconcile`, `m05_vbc_read_canonical`) from haloflow_runtime to the new role. Every row
-below but the R13c control fails at red because none of that exists; each docstring states why
-("SEMANTIC at red"); R13c's says "Control (passes at red)".
+below but the R12c and R13c controls fails at red because none of that exists; each docstring
+states why ("SEMANTIC at red"); R12c's and R13c's say "Control (passes at red)".
 
 Pinned rule (the 008 rule, applied to one role; the strict identity-owner variant for incoming
 members, because nothing may reach this role but the migrator's SET-only edge):
@@ -38,10 +38,12 @@ Rows:
   haloflow_runtime (R09); migrator edge with other options (R10). A refusal leaves alembic at 009
   and the role exactly as the test left it.
 - R11..R14 effective privileges on a REAL t252 vbc tenant: tenant-schema USAGE without CREATE
-  (R11); EXECUTE on exactly the two controlled gateways, by direct ACL and effectively among the
-  vbc gateways (R12); no relation ACL entry, no EFFECTIVE privilege on any tenant relation
-  (all eight PG17 table privileges incl. SELECT/MAINTAIN, sequence USAGE/SELECT/UPDATE), and
-  an actual SELECT plus direct DML/TRUNCATE refused with 42501 (R13; Codex correction 2);
+  (R11); EXECUTE on exactly the two controlled jsonb gateways, by direct ACL and EFFECTIVELY,
+  over every routine of the tenant schema by full identity (R12; v1r20, Codex 12c2775a F1);
+  R12c is the control proving that routine oracle detects PUBLIC-derived EXECUTE and tells
+  overloads apart (passes at red); no relation ACL entry, no EFFECTIVE privilege on any tenant
+  relation (all eight PG17 table privileges incl. SELECT/MAINTAIN, sequence USAGE/SELECT/UPDATE),
+  and an actual SELECT plus direct DML/TRUNCATE refused with 42501 (R13; Codex correction 2);
   R13c is the control proving that effective helper detects PUBLIC SELECT (passes at red);
   haloflow_runtime cannot EXECUTE the two and still executes the other eleven (R14; overlaps S6e
   in test_vbc_staging_postgres.py, kept here as this package's own row).
@@ -186,13 +188,45 @@ def _effective_relation_violations(
     return held
 
 
-def _executable(inst: Any, role: str) -> dict[str, bool]:
-    rows = w.q(inst, "SELECT p.proname, pg_catalog.has_function_privilege(%s, p.oid, 'EXECUTE')"
+# A routine's identity: its name and its INPUT argument types (what tells overloads apart),
+# printed by format_type, so `m05_vbc_reconcile(jsonb)` and a `m05_vbc_reconcile(text)` overload
+# are two identities. Argument NAMES are not part of the identity and are not printed.
+_IDENTITY: Final = (
+    "p.proname || '(' || COALESCE((SELECT pg_catalog.string_agg("
+    "pg_catalog.format_type(a.t, NULL), ',' ORDER BY a.i)"
+    " FROM pg_catalog.unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(t, i)), '') || ')'")
+CONTROLLED_IDENTITIES: Final = frozenset({"m05_vbc_reconcile(jsonb)",
+                                          "m05_vbc_read_canonical(jsonb)"})
+
+
+def _routine_execute(run: Callable[[str, tuple[Any, ...]], list[tuple[Any, ...]]], role: str,
+                     schema: str) -> tuple[dict[str, bool], set[str]]:
+    """Every routine (function, procedure, aggregate, window; any name) in `schema`, by full
+    identity: (identity -> EFFECTIVE EXECUTE for `role`, the identities on which `role` holds a
+    DIRECT EXECUTE ACL entry). Effective is has_function_privilege on the oid, so PUBLIC-derived
+    and inherited EXECUTE count; direct is aclexplode on proacl for the role's own grantee oid.
+    Duplicate identities are refused (they would collapse in the map)."""
+    rows = run(f"SELECT {_IDENTITY}, pg_catalog.has_function_privilege(%s, p.oid, 'EXECUTE'),"
+               " EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) acl"
+               " WHERE acl.grantee = %s::regrole AND acl.privilege_type = 'EXECUTE')"
                " FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n"
-               " ON n.oid = p.pronamespace WHERE n.nspname = %s"
-               " AND p.proname LIKE 'm05\\_vbc\\_%%'", (role, inst.schema))
-    out = {str(name): bool(ok) for name, ok in rows}
-    assert set(out) == set(GATEWAY_NAMES), out
+               " ON n.oid = p.pronamespace WHERE n.nspname = %s ORDER BY 1",
+               (role, role, schema))
+    assert rows, ("no routine in the schema: the check would be vacuous", schema)
+    identities = [str(r[0]) for r in rows]
+    assert len(identities) == len(set(identities)), ("duplicate identity", identities)
+    effective = {str(ident): bool(ok) for ident, ok, _ in rows}
+    direct = {str(ident) for ident, _, has in rows if has}
+    return effective, direct
+
+
+def _executable(inst: Any, role: str) -> dict[str, bool]:
+    """The vbc gateways only (R14's intended set), keyed by full identity: exactly one jsonb
+    identity per gateway name, so an overload can neither hide nor be collapsed."""
+    effective, _ = _routine_execute(lambda query, params: w.q(inst, query, params), role,
+                                    inst.schema)
+    out = {ident: ok for ident, ok in effective.items() if ident.startswith("m05_vbc_")}
+    assert set(out) == {f"{name}(jsonb)" for name in GATEWAY_NAMES}, out
     return out
 
 
@@ -530,17 +564,67 @@ def test_vbc_role_r11_tenant_schema_usage_without_create(install: w.VbcInstall) 
 
 def test_vbc_role_r12_executes_exactly_the_two_controlled_gateways(
         install: w.VbcInstall) -> None:
-    """R12. SEMANTIC at red: the role does not exist; t251/t252 are granted to the runtime."""
+    """R12 (v1r20, Codex 12c2775a F1). SEMANTIC at red: the role does not exist; t251/t252 are
+    granted to the runtime. Over EVERY routine of the tenant schema, by full identity: the role
+    holds a direct EXECUTE entry on exactly the two jsonb gateways, and EFFECTIVE EXECUTE
+    (direct, PUBLIC-derived or inherited) on exactly those two and nothing else. R12c proves the
+    oracle sees PUBLIC-derived EXECUTE and tells overloads apart."""
     install.require()
     _require_role(install.ids.admin)
-    direct = {str(r[0]) for r in w.q(
-        install, "SELECT p.proname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n"
-        " ON n.oid = p.pronamespace, LATERAL pg_catalog.aclexplode(p.proacl) acl"
-        " WHERE n.nspname = %s AND acl.grantee = %s::regrole AND acl.privilege_type = 'EXECUTE'",
-        (install.schema, ROLE))}
-    assert direct == set(CONTROLLED_GATEWAYS), direct
-    effective = _executable(install, ROLE)
-    assert {name for name, ok in effective.items() if ok} == set(CONTROLLED_GATEWAYS), effective
+    effective, direct = _routine_execute(lambda query, params: w.q(install, query, params),
+                                         ROLE, install.schema)
+    assert direct == set(CONTROLLED_IDENTITIES), direct
+    assert {ident for ident, ok in effective.items() if ok} == set(CONTROLLED_IDENTITIES), (
+        sorted(ident for ident, ok in effective.items() if ok))
+    assert {f"{name}(jsonb)" for name in GATEWAY_NAMES} <= set(effective), sorted(effective)
+
+
+def test_vbc_role_r12c_routine_oracle_detects_public_execute_and_overloads_control(
+        admin: str) -> None:
+    """R12c. Control (passes at red): the SAME `_routine_execute` used by R12, run for a
+    throwaway NOLOGIN probe role on a disposable scratch schema holding an overload pair
+    `f(jsonb)` / `f(text)` and `g(jsonb)`. With EXECUTE revoked from PUBLIC it reports nothing
+    (clean); after `GRANT EXECUTE ON FUNCTION f(jsonb) TO PUBLIC` it reports effective EXECUTE on
+    exactly `f(jsonb)` - not `f(text)` - and no direct entry (a direct-ACL-only or name-keyed
+    oracle would miss or blur it); a direct grant on `f(text)` shows as exactly that direct and
+    effective identity; after the REVOKEs nothing again. Schema and role are dropped in
+    `finally`."""
+    probe = f"haloflow_test_vbcr_{secrets.token_hex(3)}"
+    schema = f"vbcr_fctl_{secrets.token_hex(3)}"
+    sch, role = sql.Identifier(schema), sql.Identifier(probe)
+
+    def fn(name: str, arg: str) -> sql.Composable:
+        return sql.SQL("{}.{}({})").format(sch, sql.Identifier(name), sql.SQL(arg))
+
+    def held() -> tuple[set[str], set[str]]:
+        effective, direct = _routine_execute(
+            lambda query, params: _admin_all(admin, query, params), probe, schema)
+        assert set(effective) == {"f(jsonb)", "f(text)", "g(jsonb)"}, effective
+        return {ident for ident, ok in effective.items() if ok}, direct
+
+    try:
+        _admin_exec(admin, sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+        _admin_exec(admin, sql.SQL("CREATE SCHEMA {}").format(sch))
+        for name, arg in (("f", "jsonb"), ("f", "text"), ("g", "jsonb")):
+            _admin_exec(admin, sql.SQL("CREATE FUNCTION {} RETURNS int LANGUAGE sql"
+                                       " AS 'SELECT 1'").format(fn(name, arg)))
+            _admin_exec(admin, sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM PUBLIC").format(
+                fn(name, arg)))
+        assert held() == (set(), set()), "clean control: the probe role executes nothing"
+        _admin_exec(admin, sql.SQL("GRANT EXECUTE ON FUNCTION {} TO PUBLIC").format(
+            fn("f", "jsonb")))
+        assert held() == ({"f(jsonb)"}, set()), held()
+        _admin_exec(admin, sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(
+            fn("f", "text"), role))
+        assert held() == ({"f(jsonb)", "f(text)"}, {"f(text)"}), held()
+        _admin_exec(admin, sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM PUBLIC").format(
+            fn("f", "jsonb")))
+        _admin_exec(admin, sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM {}").format(
+            fn("f", "text"), role))
+        assert held() == (set(), set()), "after REVOKE the probe role executes nothing again"
+    finally:
+        _admin_exec(admin, sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sch))
+        _drop_role(admin, probe)
 
 
 def test_vbc_role_r13_no_table_privilege_and_direct_writes_refused(
@@ -621,7 +705,7 @@ def test_vbc_role_r14_runtime_cannot_execute_the_two_and_keeps_the_rest(
     """R14 (overlaps S6e). SEMANTIC at red: t251/t252 are still granted to haloflow_runtime."""
     install.require()
     effective = _executable(install, RUNTIME)
-    assert {name for name, ok in effective.items() if not ok} == set(CONTROLLED_GATEWAYS), (
+    assert {ident for ident, ok in effective.items() if not ok} == set(CONTROLLED_IDENTITIES), (
         f"SEMANTIC at red: runtime EXECUTE map {effective}")
     for name in CONTROLLED_GATEWAYS:
         out = w.gw(install, name.removeprefix("m05_vbc_"), {}, rollback=True)
