@@ -38,6 +38,7 @@ from haloflow.m05.vbc_contract import (
     LATEST_TEXT,
     LEASE_S,
     LEDGER_STATES,
+    NO_OFFERS_TEXT,
     TOOLS,
     VBC_BINDING_CONFLICT,
     VBC_FENCED,
@@ -643,8 +644,7 @@ _PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_tok
     IF pg_catalog.jsonb_typeof(p_command -> 'offers') IS DISTINCT FROM 'array' THEN
         """ + _MALFORMED + r"""
     END IF;
-    IF pg_catalog.jsonb_array_length(p_command -> 'offers') < 1
-       OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') AS e
+    IF EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') AS e
                    WHERE pg_catalog.jsonb_typeof(e -> 'handle') IS DISTINCT FROM 'string'
                       OR pg_catalog.jsonb_typeof(e -> 'fields') IS DISTINCT FROM 'object'
                       OR pg_catalog.jsonb_typeof(e -> 'display_text')
@@ -664,6 +664,9 @@ _PUBLISH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys((*_TOOL_KEY, "claim_tok
            pg_catalog.jsonb_agg(v_no + (x.ord - 1)::integer ORDER BY x.ord)
       INTO v_reply, v_nos
       FROM pg_catalog.jsonb_array_elements(p_command -> 'offers') WITH ORDINALITY AS x(e, ord);
+    -- an EMPTY generation (v1r23 F2): no option row, the counter unchanged, the fixed reply
+    v_reply := COALESCE(v_reply, """ + _lit(NO_OFFERS_TEXT) + r""");
+    v_nos := COALESCE(v_nos, '[]'::jsonb);
     UPDATE {schema}.m05_vbc_calls AS c
        SET next_option_no = v_no + v_n, offer_generation = v_gen
      WHERE c.provider = v_b.provider AND c.org_id = v_b.org_id AND c.call_id = v_b.call_id;

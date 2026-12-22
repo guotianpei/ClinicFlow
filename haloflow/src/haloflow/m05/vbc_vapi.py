@@ -201,8 +201,12 @@ def _valid_args(name: object, args: object) -> bool:
     if name in ("lookup", "decline"):
         return args == {}
     if name == "verify":
-        return ((set(args) == {"dob"} and isinstance(args["dob"], str) and bool(args["dob"]))
-                or args in ({"declined": True}, {"new_patient": True}))
+        if len(args) != 1:
+            return False
+        [(key, value)] = args.items()
+        if key == "dob":
+            return isinstance(value, str) and bool(value)
+        return key in ("declined", "new_patient") and value is True  # JSON true only
     if name == "availability":
         return set(args) == {"visit_type"} and isinstance(args["visit_type"], str) \
             and bool(args["visit_type"])
@@ -544,7 +548,7 @@ class Translator:
             return await self._finish(call, tc, token, text)
         reply = await self._vb1_call(call, message, tc, name, args, payload)
         offers = _body(reply).get("offers") if name == "availability" else None
-        if reply.kind == "OFFERS" and isinstance(offers, list) and offers:
+        if reply.kind == "OFFERS" and isinstance(offers, list):  # empty too: v1r23 F2
             published = [self._offer(o) for o in offers]
             await self._pause("after_effect")
             try:
