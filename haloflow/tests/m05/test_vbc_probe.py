@@ -25,6 +25,11 @@ P3  Write-ahead provenance; the booking RESULT is the reply's appointment id (di
     RESULT_UNKNOWN blocks every later new write ("UNRECONCILED", no request, no new intent,
     provenance unchanged) in the same process and after a ledger reopen, for both capability
     settings, while reads stay available; a conclusive BOOKED result does not block.
+    v1r21 (Codex dc295cc2): P3d the booking intent is DURABLE at the booking PUT (the last
+    injected fsync before the PUT saw exactly the bytes on disk, and those fsynced bytes hold the
+    complete intent record), on a fresh and on an existing ledger; P3e the booking PUT carries
+    exactly the synthetic form (patientid, departmentid, appointmenttypeid), form-encoded, for
+    two distinguishable probes.
 P4  Cancel only on a full read-back of the RESULT appointment id; never sent to the slot id.
     Cancellation durability: read-back GET, then a durable (fsynced) cancel_intent, then the
     PUT, then a cancel_result; append/fsync failure sends no PUT ("LEDGER"); a lost or
@@ -667,6 +672,86 @@ def test_p3_intent_is_on_disk_before_the_write_request(tmp_path: Path, rec: Reco
         cfg.ledger_path.exists() and "op-new" in cfg.ledger_path.read_text(encoding="utf-8"))
     _runner(cfg, rec).book(_book())
     assert seen == [True], "the booking PUT was sent before its provenance record was on disk"
+
+
+def _ledger_from_bytes(tmp_path: Path, name: str, data: bytes) -> ProvenanceLedger:
+    """A ledger over a COPY of `data` (e.g. an fsync snapshot), so what those exact bytes hold
+    is read through the contract's own `find` / `outcome`."""
+    path = tmp_path / name
+    path.write_bytes(data)
+    return ProvenanceLedger(path)
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["fresh-ledger", "existing-ledger"])
+def test_p3d_booking_intent_is_durable_before_the_booking_put(
+    tmp_path: Path, rec: Recorder, existing: bool
+) -> None:
+    """P3d (v1r21, Codex dc295cc2 F1; design C5 write-ahead, M34/M75). SCAFFOLDING at red.
+    Observed at the transport with the injected fsync seam: when the booking PUT arrives,
+    (a) at least one fsync of the ledger has completed and the LAST one saw exactly the bytes on
+    disk at that moment (nothing unsynced at the PUT); (b) those bytes keep every earlier line and
+    add exactly one booking intent; (c) the fsynced snapshot itself, read as a ledger, holds the
+    complete intent record (every ProvenanceRecord field) with no result yet. With an EXISTING
+    ledger (a conclusive BOOKED op-1 written first), syncing the earlier record cannot count: an
+    fsync taken before the new intent was written leaves the last snapshot at the old bytes."""
+    cfg = _writes(tmp_path)
+    if existing:
+        _booked(cfg, _record("op-1"))
+    before = _ledger_bytes(cfg)
+    fsync = FsyncRecorder(cfg.ledger_path)
+    at_put: list[tuple[bytes, int]] = []
+    rec.on_put = lambda _r: at_put.append((_ledger_bytes(cfg), len(fsync.snapshots)))
+    assert _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path, fsync=fsync)).book(_book()) == APPT
+    assert len(at_put) == 1, at_put
+    put_bytes, put_fsyncs = at_put[0]
+    assert put_fsyncs >= 1, "the booking PUT was sent before any fsync"
+    synced = fsync.snapshots[put_fsyncs - 1]
+    assert synced == put_bytes, "unsynced ledger bytes at the booking PUT"
+    assert put_bytes[:len(before)] == before, "earlier ledger lines were rewritten"
+    added = [ln for ln in put_bytes[len(before):].decode("utf-8").splitlines() if ln.strip()]
+    assert len(added) == 1, added
+    snap = _ledger_from_bytes(tmp_path, "snapshot.jsonl", synced)
+    assert snap.find("op-new") == (_record("op-new"), None)
+    assert snap.outcome("op-new") is None
+    assert [r.operation_id for r in snap.open_records()] == ["op-new"]
+    if existing:
+        assert snap.find("op-1") == (_record("op-1"), APPT)
+
+
+BOOK_FORM_PROBES = pytest.mark.parametrize(("probe", "form"), [
+    (_book(), {"patientid": PATIENT, "departmentid": "D1", "appointmenttypeid": "AT2"}),
+    (BookProbe(operation_id="op-b", department_id="D7", patient_id=PATIENT_2, slot_id="S-101",
+               expected_start="12/22/2026 14:30", provider_id="PR8", appointment_type_id="AT9",
+               expected_status="f"),
+     {"patientid": PATIENT_2, "departmentid": "D7", "appointmenttypeid": "AT9"}),
+], ids=["probe-a", "probe-b"])
+
+
+@BOOK_FORM_PROBES
+def test_p3e_booking_put_sends_exactly_the_synthetic_form(
+    tmp_path: Path, rec: Recorder, probe: BookProbe, form: dict[str, str]
+) -> None:
+    """P3e (v1r21, Codex dc295cc2 F2; synthetic transport contract "book: PUT .../appointments/
+    {slot_id} (form: patientid, departmentid, appointmenttypeid)", M76). SCAFFOLDING at red.
+    The ONE outbound booking request, as the transport received it: PUT to exactly
+    appointments/{slot_id}, Content-Type application/x-www-form-urlencoded, and a body that
+    decodes (strict, blank values kept) to exactly the three fields with this probe's values.
+    Two probes with different patient, department, type and slot catch a constant or default
+    substitution."""
+    from urllib.parse import parse_qs
+
+    cfg = _writes(tmp_path)
+    assert _runner(cfg, rec).book(probe) == APPT
+    assert len(rec.seen) == 1, rec.requests
+    request = rec.seen[0]
+    assert request.method == "PUT"
+    assert _target(request) == _expected(f"appointments/{probe.slot_id}")
+    assert request.url.query == b""
+    content_type = request.headers.get("content-type", "")
+    assert content_type.split(";")[0].strip() == "application/x-www-form-urlencoded", content_type
+    decoded = parse_qs(request.content.decode("ascii"), keep_blank_values=True,
+                       strict_parsing=True)
+    assert decoded == {key: [value] for key, value in form.items()}, decoded
 
 
 def test_p3_book_records_the_reply_appointment_id_not_the_slot_id(
