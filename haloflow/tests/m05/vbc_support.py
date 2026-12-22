@@ -36,8 +36,21 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   `endedReason` when present (`end_report()`).
 - Replies: `tool-calls` -> `{"results": [{"name", "toolCallId", "result": <flat string>}, ...]}`
   in list order (`result()` / `only_result()` extract one); every other type -> `{}`.
-- Tool arguments: lookup `{}`, verify `{"dob"}`, availability `{"visit_type"}`, book
-  `{"option"}`, handoff `{"reason"}`.
+- Tool arguments (v1r23, Codex 57805b99 F1 / ALIGN 571a1558): lookup `{}`; verify exactly one
+  of `{"dob": <str>}`, `{"declined": true}`, `{"new_patient": true}`; availability
+  `{"visit_type"}`; book `{"option"}`; decline `{}`; handoff `{"reason"}`. Dispatch to VB1:
+  verify passes the object unchanged to VB1 `verify` (VB1 maps declined / new_patient to its
+  INTERNAL verify_record result kinds VERIFY_DECLINED / NEW_PATIENT; the public reply is VB1's
+  HANDOFF: session PENDING_STAFF, one item with reason verification_declined / new_patient);
+  decline is VB1 `decline` (VB1 delegates internally to `end("declined")`: session DECLINED,
+  reply SESSION_ENDED with VB1's text); handoff is VB1 `handoff(staff_request)`, the model's
+  `reason` string is never forwarded to VB1.
+- Caller number (v1r23, F3): `lookup` calls VB1 `identify` with `message.customer.number` when
+  it is a non-empty string, else `message.call.customer.number` when that is a non-empty string;
+  with neither it calls VB1 `handoff(unknown_caller)` instead (no identify, no adapter patient
+  search) and that VB1 reply is the tool's reply. An absent `call.phoneNumberId` binds on the
+  assistant's route with `phone_number_id` NULL; a present phoneNumberId that is not the
+  assistant's stays refused (B1 / B5).
 - VB1 `provider_call_id` is `"vapi:" + orgId + ":" + call.id` (`pcid()`); a book's VB1
   `client_op_id` is `vbc_contract.client_op_id(provider_call_id, toolCallId)`.
 - Gateway commands are ONE flat JSON object: the call key `{"provider": "vapi", "org_id",
@@ -49,7 +62,8 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   `m05_vbc_publish_offers(jsonb)` with the command
   `{**tool_key, "claim_token": <uuid>, "offers": [{"handle": <raw VB1 handle>, "fields": <VB1's
   seven BOOK_FIELDS of the offer>, "display_text": "<when> <with ...> <at ...>"}, ...]}` (VB1's
-  offer order, at least one offer). It is ONE transaction under the binding row's FOR UPDATE lock
+  offer order, ZERO or more offers: v1r23 F2). It is ONE transaction under the binding row's
+  FOR UPDATE lock
   and the ledger row's token check: option numbers `next_option_no .. next_option_no+n-1` in
   list order, `next_option_no += n`, `offer_generation += 1`, one `m05_vbc_offer_choices` row
   per offer (generation = the new generation, `handle`, `fields`, `display_text` as given), and
@@ -63,7 +77,18 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   unchanged, the ledger row unchanged. The gateway does not consult VB1 tables (the handle is
   stored as given). For an availability whose VB1 reply is OFFERS, `publish_offers` IS the
   finish: `m05_vbc_finish` is never called for that tool call; a non-OFFERS availability reply
-  is finished by `m05_vbc_finish` and publishes nothing.
+  (e.g. VB1's TEMPORARILY_UNAVAILABLE) is finished by `m05_vbc_finish` with VB1's text and
+  publishes nothing (generation and next_option_no unchanged; the current generation's options
+  stay eligible).
+  EMPTY OFFERS (v1r23, Codex 57805b99 F2 / ALIGN 571a1558): VB1's OFFERS reply with no offer is
+  published like any other, by exactly ONE `publish_offers` call with `"offers": []` through
+  the same protected transaction (same lock, token fence, rollback and lost-ack rules; no fast
+  path): `offer_generation += 1`, `next_option_no` unchanged, no option row, the ledger row
+  CLAIMED -> DONE with `reply_text` = `vbc_contract.NO_OFFERS_TEXT` (composed by the gateway),
+  `claim_token` NULL; it returns `{"outcome": "PUBLISHED", "generation": <new>, "option_nos":
+  [], "reply_text": NO_OFFERS_TEXT}`. Earlier option rows stay as history; a later book of
+  one of them is outside the current generation (LATEST_TEXT, no VB1 call). A book already
+  claimed keeps its immutable resolved_payload.
 - A failed publication call (lead decision on Codex F2, fbf41a4 review; `vbc_vapi` rule 7): the
   Translator never infers rollback from an exception. A KNOWN abort is the port raising
   `vb1_support.GatewayError` for the database's own error response from inside the transaction
@@ -295,13 +320,19 @@ def pcid(call_id: str, org: str = ORG) -> str:
 
 
 def envelope(kind: str | None, call_id: str, assistant: str = ASSIST_A1, *,
-             org: str = ORG, phone: str | None = PHONE_A1) -> dict[str, Any]:
-    call: dict[str, Any] = {"id": call_id, "orgId": org, "assistantId": assistant,
-                            "customer": {"number": CALLER}}
+             org: str = ORG, phone: str | None = PHONE_A1, customer: str | None = CALLER,
+             call_customer: str | None = CALLER) -> dict[str, Any]:
+    """`phone`, `customer` (`message.customer.number`) and `call_customer`
+    (`message.call.customer.number`): None OMITS that member (its whole `customer` object)."""
+    call: dict[str, Any] = {"id": call_id, "orgId": org, "assistantId": assistant}
+    if call_customer is not None:
+        call["customer"] = {"number": call_customer}
     if phone is not None:
         call["phoneNumberId"] = phone
-    msg: dict[str, Any] = {"call": call, "customer": {"number": CALLER},
-                           "timestamp": 1_800_000_000_000}
+    msg: dict[str, Any] = {"call": call}
+    if customer is not None:
+        msg["customer"] = {"number": customer}
+    msg["timestamp"] = 1_800_000_000_000
     if kind is not None:
         msg["type"] = kind
     return msg

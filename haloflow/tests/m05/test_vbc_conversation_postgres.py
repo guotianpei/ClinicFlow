@@ -124,6 +124,16 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
 - T6 display: the same list spoken with the full DISPLAY_MAP, a provider-only map and an empty
   map: mapped names, "with a clinician", "at the clinic"; no provider, location, department,
   slot, visit type, clinic, session or handle id in any reply. Red: SCAFFOLDING.
+- T7a-T7f (v1r23, Codex 57805b99 F2 / ALIGN 571a1558; shared contract "EMPTY OFFERS") VB1's
+  genuine empty availability is published as an EMPTY generation by exactly one publish_offers
+  (generation + 1, next_option_no unchanged, no option row, ledger DONE NO_OFFERS_TEXT, token
+  NULL): T7a initial empty, then book(1) LATEST_TEXT; T7b replacement empty, the delayed
+  book(2) of list A refused LATEST_TEXT, then list 4-6 as generation 3 and book(5); T7c the
+  TEMPORARILY_UNAVAILABLE control (finish only, nothing published, a prior option still
+  books); T7d exact replay; T7e the gateway with `offers: []` (fence, PUBLISHED shape, the
+  unchanged counter); T7f lost acknowledgement of the empty publication (the common rule 7
+  path, no fast path). NO_OFFERS_TEXT is PENDING OWNER APPROVAL (K5). Red: SCAFFOLDING, T7e
+  SQL_SKELETON.
 
 Interface assumptions (beyond the shared contract in `vbc_support`'s docstring; the executable
 freeze reviews these):
@@ -140,7 +150,8 @@ freeze reviews these):
 - A book option outside the current generation is stored like N7's refusal: ledger DONE with
   LATEST_TEXT and no resolved_payload.
 - A RETURNED non-OFFERS availability reply publishes nothing (generation and next_option_no
-  unchanged); its ledger row is DONE with VB1's text.
+  unchanged); its ledger row is DONE with VB1's text. An OFFERS reply with no offer is NOT
+  that case: it publishes an empty generation (shared contract, v1r23; T7).
 - WAIT re-calls `m05_vbc_claim` (so B's claim count rises while it waits); a WAIT entry whose
   claimant is still working when the budget runs out answers HOLDING_TEXT.
 - T6 builds the Translator directly with the shared constructor and another `display_map`.
@@ -173,6 +184,7 @@ from haloflow.m05.vbc_contract import (
     HOLDING_TEXT,
     LATEST_TEXT,
     LEASE_S,
+    NO_OFFERS_TEXT,
     PAUSE_POINTS,
     client_op_id,
 )
@@ -1282,5 +1294,266 @@ def test_vbc_t6_option_text_uses_display_map_never_ids(install: Any, sim: Any,
                 assert line.rstrip().endswith(f"{GENERIC_AT}."), line
         assert_not_exposed(install, call, text, sid)
         assert must_ledger(install, call, "tc-avail")["reply_text"] == text
+
+    asyncio.run(scenario())
+
+
+# --- T7 (v1r23, Codex 57805b99 F2 / ALIGN 571a1558): empty availability ---------------------------
+
+
+def _clear_slots(sim: Any) -> dict[str, Slot]:
+    """Remove every open slot of clinic A (VB1 then answers OFFERS with no offer: its genuine
+    empty availability, `vb_booking.py` offers); returns them for `_restore_slots`."""
+    clinic = sim.clinics[v.CLINIC_A]
+    saved = dict(clinic.slots)
+    clinic.slots.clear()
+    return saved
+
+
+def _restore_slots(sim: Any, saved: dict[str, Slot]) -> None:
+    sim.clinics[v.CLINIC_A].slots.update(saved)
+
+
+def test_vbc_t7a_initial_empty_availability_publishes_an_empty_generation(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T7a (F2, initial empty). VERIFIED, clinic A has no open slot: availability answers
+    NO_OFFERS_TEXT through exactly ONE publish_offers and no finish (the common publication
+    path); (next_option_no, offer_generation) (1, 0) -> (1, 1); no option row; ledger DONE with
+    NO_OFFERS_TEXT, no resolved_payload, token NULL; VB1 made no mint (effects [VERIFY, VERIFY],
+    one more LOOKUP read, one slot search). A later book(1) is outside the (empty) current
+    generation: LATEST_TEXT with no VB1 book call. Kills: no generation bump (M81), empty
+    answered with the unavailable text / finished without publication (M83). Red:
+    SCAFFOLDING."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        sid = await verified(wk, call)
+        _clear_slots(sim)
+        start = len(wk.vbc_gws.calls)
+        out = await call_tool(wk, call, "tc-avail", "availability", VT1)
+        assert out == NO_OFFERS_TEXT, out
+        new = wk.vbc_gws.calls[start:]
+        assert new.count(PUBLISH) == 1 and FINISH not in new, new
+        assert options_state(install, call) == (1, 1)
+        assert choices(install, call) == []
+        row = must_ledger(install, call, "tc-avail")
+        assert (row["state"], row["reply_text"], row["resolved_payload"], row["claim_token"]) \
+            == ("DONE", NO_OFFERS_TEXT, None, None), row
+        assert wk.effects() == [VERIFY, VERIFY] and wk.lookups() == 3, wk.effects()
+        assert sim.calls["search_open_slots"] == 1 and minted(install, sid) == {}
+        stale = await call_tool(wk, call, "tc-book", "book", {"option": 1})
+        assert stale == LATEST_TEXT, stale
+        assert wk.b1_commands() == [] and n_ops(install) == 0 and sim.calls["book"] == 0
+        assert options_state(install, call) == (1, 1)
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t7b_replacement_empty_then_delayed_old_selection_refused(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T7b (F2, replacement empty). List A is published (options 1-3, (4, 1)); the slots go
+    away; a second availability publishes an EMPTY generation: NO_OFFERS_TEXT, (4, 2) (the
+    counter unchanged, the generation bumped), the generation-1 rows kept byte-equal as history,
+    no generation-2 row. The delayed book(2) from list A is refused LATEST_TEXT with no VB1 book
+    call (ledger DONE LATEST_TEXT, no payload, 0 operations). The slots return: a third
+    availability publishes options 4-6 as generation 3, (7, 3); book(5) books its second slot.
+    Kills M81 (no bump: the old book(2) would book). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        sid = await verified(wk, call)
+        await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
+                                slots=LIST_A)
+        assert options_state(install, call) == (4, 1)
+        saved = _clear_slots(sim)
+        start = len(wk.vbc_gws.calls)
+        out = await call_tool(wk, call, "tc-avail-empty", "availability", VT1)
+        assert out == NO_OFFERS_TEXT, out
+        new = wk.vbc_gws.calls[start:]
+        assert new.count(PUBLISH) == 1 and FINISH not in new, new
+        assert options_state(install, call) == (4, 2)
+        assert choices(install, call) == rows_a                      # history, unchanged
+        row = must_ledger(install, call, "tc-avail-empty")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "DONE", NO_OFFERS_TEXT, None), row
+        stale = await call_tool(wk, call, "tc-book-old", "book", {"option": 2})
+        assert stale == LATEST_TEXT, stale
+        assert wk.b1_commands() == [] and n_ops(install) == 0 and sim.calls["book"] == 0
+        row = must_ledger(install, call, "tc-book-old")
+        assert (row["state"], row["reply_text"], row["resolved_payload"]) == (
+            "DONE", LATEST_TEXT, None), row
+        assert v.session_row(install, sid)["status"] == "VERIFIED"
+        _restore_slots(sim, saved)
+        text_c = await call_tool(wk, call, "tc-avail-c", "availability", VT1)
+        rows_c = assert_mapping(install, call, sid, generation=3, numbers=[4, 5, 6],
+                                slots=LIST_A)
+        assert text_c == expected_options(rows_c) and text_c.startswith("Option 4: "), text_c
+        assert options_state(install, call) == (7, 3)
+        booked_out = await call_tool(wk, call, "tc-book-new", "book", {"option": 5})
+        assert_booked_option(install, sim, call, sid, "tc-book-new", 5, booked_out,
+                             slots_a(sim))
+        assert len(wk.b1_commands()) == 1
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t7c_unavailable_publishes_nothing_prior_option_still_books(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T7c (F2, unavailable control). List A is published ((4, 1)); the next availability's
+    VB1 mint is lost before commit, so VB1 answers its TEMPORARILY_UNAVAILABLE text: finished by
+    exactly one finish and NO publish_offers, generation and counter unchanged (4, 1), option
+    rows unchanged, ledger DONE with VB1's text. A prior option (2, valid and unexpired: the
+    FakeClock has not moved) still books its slot. A redelivery of the unavailable tool call
+    replays its text with no VB1 call. Kills: unavailable publishing an empty generation (M82:
+    (4, 2) and book(2) refused LATEST_TEXT). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        sid = await verified(wk, call)
+        await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        rows_a = assert_mapping(install, call, sid, generation=1, numbers=[1, 2, 3],
+                                slots=LIST_A)
+        wk.vb1_gws.plan[MINT] = "before"
+        start = len(wk.vbc_gws.calls)
+        out = await call_tool(wk, call, "tc-unavail", "availability", VT1)
+        assert out == vb_text.temporarily_unavailable_text(), out
+        assert out != NO_OFFERS_TEXT
+        new = wk.vbc_gws.calls[start:]
+        assert PUBLISH not in new and new.count(FINISH) == 1, new
+        assert wk.vb1_gws.calls.count(MINT + ":lost-before") == 1
+        assert options_state(install, call) == (4, 1)
+        assert choices(install, call) == rows_a
+        row = must_ledger(install, call, "tc-unavail")
+        assert (row["state"], row["reply_text"], row["claim_token"]) == ("DONE", out, None), row
+        booked_out = await call_tool(wk, call, "tc-book", "book", {"option": 2})
+        assert_booked_option(install, sim, call, sid, "tc-book", 2, booked_out, slots_a(sim))
+        wr = worker(install, sim, clock, name="wr")
+        assert await call_tool(wr, call, "tc-unavail", "availability", VT1) == out
+        assert wr.vb1_gws.commands == [] and wr.lookups() == 0
+        assert PUBLISH not in wr.vbc_gws.calls and FINISH not in wr.vbc_gws.calls
+        assert options_state(install, call) == (4, 1)
+
+    asyncio.run(scenario())
+
+
+def test_vbc_t7d_empty_generation_replays_exactly(install: Any, sim: Any,
+                                                   clock: v.FakeClock) -> None:
+    """T7d (F2, exact replay). After list A and an empty replacement ((4, 2), NO_OFFERS_TEXT), a
+    redelivery of the empty availability on a fresh worker returns NO_OFFERS_TEXT exactly with
+    no VB1 call (no command, no LOOKUP read, no slot search), no publish / finish, and the
+    option rows, counters and full ledger row byte-identical. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        wk, call = worker(install, sim, clock), new_call()
+        await verified(wk, call)
+        await call_tool(wk, call, "tc-avail-a", "availability", VT1)
+        _clear_slots(sim)
+        assert await call_tool(wk, call, "tc-avail-empty", "availability", VT1) == \
+            NO_OFFERS_TEXT
+        snap = publication_snapshot(install, call, "tc-avail-empty")
+        assert snap[1] == (4, 2)
+        searches = sim.calls["search_open_slots"]
+        wb = worker(install, sim, clock, name="wb")
+        again = await call_tool(wb, call, "tc-avail-empty", "availability", VT1)
+        assert again == NO_OFFERS_TEXT, again
+        assert wb.vb1_gws.commands == [] and wb.lookups() == 0
+        assert sim.calls["search_open_slots"] == searches
+        assert PUBLISH not in wb.vbc_gws.calls and FINISH not in wb.vbc_gws.calls, \
+            wb.vbc_gws.calls
+        assert publication_snapshot(install, call, "tc-avail-empty") == snap
+
+    asyncio.run(scenario())
+
+
+def _seed_claimed(inst: Any, call: str, tc: str, token: str) -> None:
+    """An availability ledger row CLAIMED under `token` (owner DML, as T3f)."""
+    out = w.as_role(inst, w.OWNER,
+                    "INSERT INTO {schema}.m05_vbc_tool_calls (provider, org_id, call_id,"
+                    " tool_call_id, clinic_id, digest, tool_name, state, claim_token,"
+                    " lease_until, created_at, updated_at) VALUES ('vapi', %s, %s, %s, %s, %s,"
+                    " 'availability', 'CLAIMED', %s::uuid,"
+                    " %s::timestamptz + interval '30 seconds', %s, %s)",
+                    (ORG, call, tc, v.CLINIC_A, w.request_digest("availability", VT1), token,
+                     w.NOW, w.NOW, w.NOW))
+    assert out["outcome"] == "success", out
+
+
+def test_vbc_t7e_publish_gateway_empty_offers(install: Any) -> None:
+    """T7e (F2, gateway). `m05_vbc_publish_offers` with `"offers": []`: a stale token RETURNS
+    VBC_FENCED (reply null) and changes nothing; the current token returns PUBLISHED with the new
+    generation, option_nos [] and reply NO_OFFERS_TEXT; (1, 0) -> (1, 1), no option row, ledger
+    DONE NO_OFFERS_TEXT, token NULL. The stale token on the DONE empty row is fenced with the
+    stored reply. A following non-empty publication on another CLAIMED row numbers from the
+    UNCHANGED counter: options 1-2 as generation 2, (3, 2). SQL_SKELETON at red."""
+    call, tc, tc2 = new_call(), "tc-avail-empty", "tc-avail-next"
+    w.seed_binding(install, call)
+    token_a, token_b, token_c = (str(uuid.uuid4()) for _ in range(3))
+    _seed_claimed(install, call, tc, token_b)
+    before = publication_snapshot(install, call, tc)
+    assert before[0] == [] and before[1] == (1, 0)
+    stale = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_a,
+                                             "offers": []})
+    assert stale == {"outcome": "success",
+                     "value": {"outcome": "VBC_FENCED", "reply_text": None}}, stale
+    assert publication_snapshot(install, call, tc) == before
+    ok = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_b,
+                                          "offers": []})
+    assert ok == {"outcome": "success",
+                  "value": {"outcome": "PUBLISHED", "generation": 1, "option_nos": [],
+                            "reply_text": NO_OFFERS_TEXT}}, ok
+    assert options_state(install, call) == (1, 1) and choices(install, call) == []
+    row = must_ledger(install, call, tc)
+    assert (row["state"], row["reply_text"], row["claim_token"]) == (
+        "DONE", NO_OFFERS_TEXT, None), row
+    after = publication_snapshot(install, call, tc)
+    late = w.gw(install, "publish_offers", {**w.tool_key(call, tc), "claim_token": token_a,
+                                            "offers": []})
+    assert late == {"outcome": "success",
+                    "value": {"outcome": "VBC_FENCED", "reply_text": NO_OFFERS_TEXT}}, late
+    assert publication_snapshot(install, call, tc) == after
+    _seed_claimed(install, call, tc2, token_c)
+    offers = [_offer("SLOT-NY-0001", "2027-03-15T14:30:00Z", "2027-03-15T15:00:00Z"),
+              _offer("SLOT-NY-0002", "2027-03-15T15:00:00Z", "2027-03-15T15:30:00Z")]
+    nxt = w.gw(install, "publish_offers", {**w.tool_key(call, tc2), "claim_token": token_c,
+                                           "offers": offers})
+    assert nxt["outcome"] == "success", nxt
+    assert (nxt["value"]["generation"], nxt["value"]["option_nos"]) == (2, [1, 2]), nxt
+    assert options_state(install, call) == (3, 2)
+    assert [(c["option_no"], c["generation"]) for c in choices(install, call)] == [
+        (1, 2), (2, 2)]
+
+
+def test_vbc_t7f_empty_publication_lost_ack_follows_the_common_rule(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """T7f (F2, same protected path). The EMPTY publication commits and its acknowledgement is
+    lost (`LostAckGateways(mode="after")`, as T3g): the request answers HOLDING_TEXT and makes
+    no further vbc call; the wrapper saw PUBLISHED (generation 1, option_nos [], NO_OFFERS_TEXT);
+    in fresh sessions (1, 1), no option row, ledger DONE NO_OFFERS_TEXT; the redelivery replays
+    NO_OFFERS_TEXT with no VB1 call. Kills an empty fast path that bypasses publish_offers (the
+    seam never fires: NO_OFFERS_TEXT instead of HOLDING_TEXT). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        call, tc = new_call(), "tc-avail"
+        await verified(worker(install, sim, clock, name="w0"), call)
+        _clear_slots(sim)
+        seam: list[w.LostAckGateways] = []
+
+        def lost_ack(inner: w.VbcGateways) -> w.LostAckGateways:
+            seam.append(w.LostAckGateways(inner, name="publish_offers", mode="after"))
+            return seam[0]
+
+        wa = worker(install, sim, clock, name="wa", wrap_vbc=lost_ack)
+        out = await call_tool(wa, call, tc, "availability", VT1)
+        assert out == HOLDING_TEXT, out
+        assert len(seam[0].lost) == 1, seam[0].lost
+        gateway, command, value = seam[0].lost[0]
+        assert gateway == PUBLISH and command["offers"] == [], seam[0].lost
+        assert value == {"outcome": "PUBLISHED", "generation": 1, "option_nos": [],
+                         "reply_text": NO_OFFERS_TEXT}, value
+        calls = wa.vbc_gws.calls
+        assert calls[calls.index(PUBLISH) + 1:] == [] and FINISH not in calls, calls
+        assert options_state(install, call) == (1, 1) and choices(install, call) == []
+        row = must_ledger(install, call, tc)
+        assert (row["state"], row["reply_text"], row["claim_token"]) == (
+            "DONE", NO_OFFERS_TEXT, None), row
+        wb = worker(install, sim, clock, name="wb")
+        assert await call_tool(wb, call, tc, "availability", VT1) == NO_OFFERS_TEXT
+        assert wb.vb1_gws.commands == [] and wb.lookups() == 0
 
     asyncio.run(scenario())

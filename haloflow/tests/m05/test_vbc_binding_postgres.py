@@ -24,7 +24,8 @@ Additional assumptions specific to this file:
 - Envelope violation (E2): `handle` RAISES `ValueError` (the listener answers 400 as for
   `parse_strict`). Authority refusal (B1, B3, B5) and binding conflict: RAISES an exception
   (any type other than `NotImplementedError`); nothing is created.
-- `lookup` reads `message.customer.number` (also present as `message.call.customer.number`).
+- The caller-number source, the verify / decline / handoff arguments and their VB1 dispatch are
+  the shared contract's (v1r23); B8-B10 and V1-V4 pin them.
 - A book option that is not in the binding's current generation is answered `LATEST_TEXT` with
   no VB1 book call.
 - `report_kind` stores the report's `endedReason` verbatim (no case here pins the value stored
@@ -60,6 +61,24 @@ skeleton")` from `handle`; `handle_` turns that into an explicit `SCAFFOLDING at
   refused with no VB1 call; VB1 state unchanged. Red: SCAFFOLDING.
 - B7 calls A and B at one clinic: B cannot reach A's session or options (book(1) on B is
   `LATEST_TEXT`, 0 operations anywhere; A's own book still works). Red: SCAFFOLDING.
+- B8[message-only | call-only | message-empty-falls-back | both-differ | both-differ-reversed]
+  (v1r23, Codex 57805b99 F3) `lookup` identifies exactly message.customer.number, else
+  message.call.customer.number; the recorded identify argument, one patient search and the
+  reply are asserted. Red: SCAFFOLDING.
+- B9 (F3) no caller number at all: no identify, no patient search, one VB1
+  handoff(unknown_caller), CALLBACK_TEXT, PENDING_STAFF with one unknown_caller item, ledger
+  DONE, pure replay. Red: SCAFFOLDING.
+- B10 (F3) absent phoneNumberId binds with phone_number_id NULL and serves lookup / verify; a
+  later foreign phoneNumberId on that call is still refused. Red: SCAFFOLDING.
+- V1 (F1) decline: VB1 decline -> end(declined), DECLINED, SESSION_ENDED text, no item, pure
+  replay. Red: SCAFFOLDING.
+- V2 (F1) handoff: one H1 with staff_request, the model reason reaches no VB1 command,
+  CALLBACK_TEXT, PENDING_STAFF with one staff_request item, pure replay. Red: SCAFFOLDING.
+- V3[declined | new_patient] (F1) verify alternatives: internal verify_record kind
+  VERIFY_DECLINED / NEW_PATIENT, public HANDOFF + CALLBACK_TEXT, PENDING_STAFF with one item
+  (verification_declined / new_patient), no H1, pure replay. Red: SCAFFOLDING.
+- V4 (F1) malformed verify / decline arguments (incl. 1 / 1.0 for true) never reach VB1; the
+  session stays OPEN; a well-formed verify still works. Red: SCAFFOLDING.
 - N1 report reasons map to end kinds (done / disconnect), and no other kind ever reaches VB1.
   Red: SCAFFOLDING.
 - N2 status-update ended first: ENDING observed while VB1 `end(disconnect)` runs, then ENDED
@@ -185,6 +204,8 @@ class RecordingService(VoiceBookingService):
         super().__init__(*args, **kw)
         self.replies: list[tuple[str, Reply]] = []
         self.on_end: Callable[[], Any] | None = None
+        #: the `phone` argument of every `identify` call, in order (v1r23 B8 / B9)
+        self.identified: list[str] = []
 
     def of(self, method: str) -> list[Reply]:
         return [r for m, r in self.replies if m == method]
@@ -196,6 +217,7 @@ class RecordingService(VoiceBookingService):
         return r
 
     async def identify(self, auth: Any, session_id: str, phone: str) -> Reply:
+        self.identified.append(phone)
         r = await super().identify(auth, session_id, phone)
         self.replies.append(("identify", r))
         return r
@@ -215,6 +237,11 @@ class RecordingService(VoiceBookingService):
                    fields: dict[str, str]) -> Reply:
         r = await super().book(auth, session_id, client_op_id, offer_handle, fields)
         self.replies.append(("book", r))
+        return r
+
+    async def decline(self, auth: Any, session_id: str) -> Reply:
+        r = await super().decline(auth, session_id)   # VB1 delegates to `end` (recorded too)
+        self.replies.append(("decline", r))
         return r
 
     async def handoff(self, auth: Any, session_id: str, reason: str) -> Reply:
@@ -310,6 +337,13 @@ async def refused(t: Translator, message: dict[str, Any], *,
 async def tool(r: Rig, call_id: str, tc: str, name: str, args: dict[str, Any],
                assistant: str = ASSIST_A1) -> str:
     reply = await handle_(r.t, w.tool_calls(call_id, [(tc, name, args)], assistant))
+    return w.only_result(reply, tc, name)
+
+
+async def tool_(r: Rig, call_id: str, tc: str, name: str, args: dict[str, Any],
+                **kw: Any) -> str:
+    """`tool()` with envelope options (`phone`, `customer`, `call_customer`; vbc_support)."""
+    reply = await handle_(r.t, w.tool_calls(call_id, [(tc, name, args)], **kw))
     return w.only_result(reply, tc, name)
 
 
@@ -695,6 +729,268 @@ def test_b7_cross_call_cannot_reach_another_calls_session_or_options(install: An
         assert [o["client_op_id"] for o in v.ops_of(install, sid_a)] == \
             [client_op_id(pcid(ca), "tc-a-book")]
         assert v.ops_of(install, sid_b) == []
+
+    run(scenario)
+
+
+# =================================================================================================
+# v1r23 (Codex 57805b99 F1 / F3, ALIGN 571a1558): caller-number source, absent phoneNumberId,
+# decline, handoff, verify declined / new_patient, argument shapes
+# =================================================================================================
+
+CALLBACK_TEXT: Final = v.CALLBACK_SENTENCE.format(callback=v.CALLBACK)
+UNKNOWN_PHONE: Final = v.UNKNOWN_PHONE
+VERIFY_GW: Final = "m05_vb_verify_record"
+
+
+def h1_reasons(r: Rig) -> list[str]:
+    """The `reason` of every VB1 H1 (handoff request) command this rig attempted."""
+    return [str(c["reason"]) for g, c in r.vb1_gws.commands if g == H1_GW]
+
+
+def verify_kinds(r: Rig) -> list[str]:
+    """The result kind of every VB1 verify_record command (LOOKUP reads included), in order."""
+    return [str(c["result"]["kind"]) for g, c in r.vb1_gws.commands if g == VERIFY_GW]
+
+
+def item_reasons(inst: Any, sid: str) -> list[str]:
+    return sorted(reason for reason, _d in v.items(inst, sid))
+
+
+def session_id_of(inst: Any, call_id: str) -> str:
+    b = binding(inst, call_id)
+    assert b is not None and b["session_id"] is not None, b
+    return str(b["session_id"])
+
+
+async def replay_is_pure(inst: Any, sim: Any, clock: Any, call_id: str, tc: str, name: str,
+                         args: dict[str, Any], stored: str, **kw: Any) -> None:
+    """A redelivery of (tc, name, args) on a FRESH rig returns `stored` exactly, with no VB1
+    call at all (no reply, no gateway command) and the ledger row unchanged."""
+    before = ledger_claim(inst, call_id, tc)
+    r2 = rig(inst, sim, clock, worker="w-replay")
+    reply = await handle_(r2.t, w.tool_calls(call_id, [(tc, name, args)], **kw))
+    assert w.only_result(reply, tc, name) == stored
+    assert r2.vb1.replies == [] and r2.vb1_gws.commands == [], "a replay invoked VB1"
+    assert ledger_claim(inst, call_id, tc) == before
+
+
+@pytest.mark.parametrize("label,customer,call_customer,expected", [
+    ("message-only", w.CALLER, None, w.CALLER),
+    ("call-only", None, w.CALLER, w.CALLER),
+    ("message-empty-falls-back", "", w.CALLER, w.CALLER),
+    ("both-differ", w.CALLER, UNKNOWN_PHONE, w.CALLER),
+    ("both-differ-reversed", UNKNOWN_PHONE, w.CALLER, UNKNOWN_PHONE),
+])
+def test_b8_lookup_caller_number_source_and_precedence(install: Any, sim: Any, clock: Any,
+                                                        label: str, customer: str | None,
+                                                        call_customer: str | None,
+                                                        expected: str) -> None:
+    """B8 (v1r23 F3). `lookup` calls VB1 `identify` with exactly `expected`:
+    message.customer.number when it is a non-empty string, else message.call.customer.number.
+    Single-source controls (message-only, call-only), the empty-string fallback, and both
+    present with DIFFERENT numbers in both directions (the reversed case identifies the unknown
+    number, so a call-first reader fails both directions). Asserted: the recorded identify
+    argument, one adapter patient search, no handoff request, and the reply (P1 is clinic A's
+    single candidate: VERIFY_PROMPT_TEXT, session OPEN; the unknown number: VB1's
+    unknown-caller handoff, CALLBACK_TEXT, one unknown_caller item). Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        out = await tool_(r, c, "tc-lookup", "lookup", {}, customer=customer,
+                          call_customer=call_customer)
+        assert r.vb1.identified == [expected], (label, r.vb1.identified)
+        assert sim.calls["search_patients"] == 1, label
+        sid = session_id_of(install, c)
+        if expected == w.CALLER:
+            assert out == vb_text.VERIFY_PROMPT_TEXT, (label, out)
+            assert v.session_row(install, sid)["status"] == "OPEN"
+            assert h1_reasons(r) == [] and item_reasons(install, sid) == []
+        else:
+            assert out == CALLBACK_TEXT, (label, out)
+            assert v.session_row(install, sid)["status"] == "PENDING_STAFF"
+            assert item_reasons(install, sid) == ["unknown_caller"]
+        row = ledger(install, c, "tc-lookup")
+        assert row == {"state": "DONE", "tool_name": "lookup", "reply_text": out,
+                       "has_payload": False}, row
+
+    run(scenario)
+
+
+def test_b9_lookup_without_caller_number_hands_off_unknown_caller(install: Any, sim: Any,
+                                                                  clock: Any) -> None:
+    """B9 (v1r23 F3). Neither message.customer nor message.call.customer: `lookup` makes NO
+    identify call and NO adapter patient search; it calls VB1 `handoff(unknown_caller)` (one H1
+    with that reason) and answers VB1's reply (CALLBACK_TEXT); VB1 session PENDING_STAFF with
+    exactly one item, reason unknown_caller; the vbc ledger row is DONE with that reply; a
+    redelivery on a fresh rig replays it with no VB1 call and nothing changes. Red:
+    SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        out = await tool_(r, c, "tc-lookup", "lookup", {}, customer=None, call_customer=None)
+        assert r.vb1.identified == [] and sim.calls["search_patients"] == 0
+        assert h1_reasons(r) == ["unknown_caller"], h1_reasons(r)
+        assert [m for m, _r in r.vb1.replies if m != "open_session"] == ["handoff"], \
+            r.vb1.replies
+        assert r.vb1.of("handoff")[0].kind == "HANDOFF"
+        assert out == CALLBACK_TEXT, out
+        sid = session_id_of(install, c)
+        assert v.session_row(install, sid)["status"] == "PENDING_STAFF"
+        assert item_reasons(install, sid) == ["unknown_caller"]
+        assert ledger(install, c, "tc-lookup") == {"state": "DONE", "tool_name": "lookup",
+                                                   "reply_text": CALLBACK_TEXT,
+                                                   "has_payload": False}
+        await replay_is_pure(install, sim, clock, c, "tc-lookup", "lookup", {}, CALLBACK_TEXT,
+                             customer=None, call_customer=None)
+        assert item_reasons(install, sid) == ["unknown_caller"]
+        assert sim.calls["search_patients"] == 0
+
+    run(scenario)
+
+
+def test_b10_absent_phone_number_id_binds_null_and_serves_tools(install: Any, sim: Any,
+                                                                clock: Any) -> None:
+    """B10 (v1r23 F3). A first event with NO call.phoneNumberId binds on the assistant's route:
+    binding row phone_number_id NULL, assistant / line / clinic A, one VB1 session; a normal
+    tool call (lookup, then verify) works on it; a later event on that call carrying ANOTHER
+    assistant's phoneNumberId is still refused and changes nothing. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        assert await tool_(r, c, "tc-lookup", "lookup", {}, phone=None) == \
+            vb_text.VERIFY_PROMPT_TEXT
+        b = assert_binding(install, c, assistant_id=ASSIST_A1, line_id="LINE-A1",
+                           clinic_id=v.CLINIC_A, phone_number_id=None, state="BOUND")
+        assert sessions_of(install, pcid(c)) == [(b["session_id"], v.CLINIC_A)]
+        assert await tool_(r, c, "tc-verify", "verify", {"dob": DOB_OK}, phone=None) == \
+            vb_text.VERIFIED_TEXT
+        assert v.session_row(install, str(b["session_id"]))["status"] == "VERIFIED"
+        before, n_vb1 = binding(install, c), len(r.vb1.replies)
+        await refused(r.t, w.tool_calls(c, [("tc-x", "lookup", {})], phone=PHONE_B1))
+        assert binding(install, c) == before and len(r.vb1.replies) == n_vb1
+        assert ledger(install, c, "tc-x") is None and n_sessions(install) == 1
+
+    run(scenario)
+
+
+def test_v1_decline_ends_the_vb1_session_declined(install: Any, sim: Any, clock: Any) -> None:
+    """V1 (v1r23 F1). `decline {}` on a VERIFIED call: VB1 `decline` (one VB1 end command, kind
+    declined; no H1), session DECLINED, no item; the reply is VB1's SESSION_ENDED text
+    (vb_text.ENDED_TEXT, not the vbc ENDED_TEXT); ledger DONE with it; a redelivery replays it
+    with no VB1 call. Kills a decline dispatched to handoff (HANDOFF / PENDING_STAFF / an item)
+    or to anything else. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        sid = await verified_call(r, c)
+        out = await tool(r, c, "tc-decline", "decline", {})
+        assert vb1_end_kinds(r) == ["declined"] and h1_reasons(r) == []
+        assert [m for m, _r in r.vb1.replies[-2:]] == ["end", "decline"], r.vb1.replies
+        assert r.vb1.of("decline")[0].kind == "SESSION_ENDED"
+        assert out == vb_text.ENDED_TEXT and out != ENDED_TEXT, out
+        assert v.session_row(install, sid)["status"] == "DECLINED"
+        assert item_reasons(install, sid) == []
+        assert ledger(install, c, "tc-decline") == {"state": "DONE", "tool_name": "decline",
+                                                    "reply_text": out, "has_payload": False}
+        await replay_is_pure(install, sim, clock, c, "tc-decline", "decline", {}, out)
+
+    run(scenario)
+
+
+def test_v2_handoff_requests_staff_request_never_the_model_reason(install: Any, sim: Any,
+                                                                  clock: Any) -> None:
+    """V2 (v1r23 F1). `handoff {"reason": <free model text>}`: exactly one VB1 H1 with reason
+    staff_request; the model's text reaches no VB1 command; reply CALLBACK_TEXT; session
+    PENDING_STAFF with exactly one item, reason staff_request; ledger DONE; a redelivery replays
+    with no VB1 call. Kills forwarding the model reason (VB1 refuses an unlisted reason) and a
+    handoff dispatched elsewhere. Red: SCAFFOLDING."""
+    model_reason = "caller wants a person about SLOT-NY-0001"
+
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        sid = await verified_call(r, c)
+        args = {"reason": model_reason}
+        out = await tool(r, c, "tc-handoff", "handoff", args)
+        assert h1_reasons(r) == [REASON], h1_reasons(r)
+        for g, cmd in r.vb1_gws.commands:
+            assert model_reason not in set(string_leaves(cmd)), f"{g} carries the model reason"
+        assert r.vb1.of("handoff")[0].kind == "HANDOFF"
+        assert out == CALLBACK_TEXT, out
+        assert v.session_row(install, sid)["status"] == "PENDING_STAFF"
+        assert item_reasons(install, sid) == [REASON]
+        assert ledger(install, c, "tc-handoff") == {"state": "DONE", "tool_name": "handoff",
+                                                    "reply_text": out, "has_payload": False}
+        await replay_is_pure(install, sim, clock, c, "tc-handoff", "handoff", args, out)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("arg,internal,reason", [
+    ({"declined": True}, "VERIFY_DECLINED", "verification_declined"),
+    ({"new_patient": True}, "NEW_PATIENT", "new_patient"),
+])
+def test_v3_verify_declined_or_new_patient_hands_off(install: Any, sim: Any, clock: Any,
+                                                     arg: dict[str, Any], internal: str,
+                                                     reason: str) -> None:
+    """V3 (v1r23 F1). After lookup (session OPEN), verify with the alternative argument: the
+    INTERNAL boundary is VB1's verify_record result kind (`internal`; the raw kinds are
+    [LOOKUP, CANDIDATES, LOOKUP, internal]); the PUBLIC boundary is VB1's reply kind HANDOFF and
+    the model reply CALLBACK_TEXT; session PENDING_STAFF with exactly one item (`reason`); no H1
+    (the reason is recorded by verify_record); ledger DONE; a redelivery replays with no VB1
+    call. Red: SCAFFOLDING."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        assert await tool(r, c, "tc-lookup", "lookup", {}) == vb_text.VERIFY_PROMPT_TEXT
+        sid = session_id_of(install, c)
+        out = await tool(r, c, "tc-verify", "verify", arg)
+        assert verify_kinds(r) == ["LOOKUP", "CANDIDATES", "LOOKUP", internal], verify_kinds(r)
+        assert r.vb1.of("verify")[0].kind == "HANDOFF"
+        assert out == CALLBACK_TEXT, out
+        assert h1_reasons(r) == []
+        assert v.session_row(install, sid)["status"] == "PENDING_STAFF"
+        assert item_reasons(install, sid) == [reason]
+        assert ledger(install, c, "tc-verify") == {"state": "DONE", "tool_name": "verify",
+                                                   "reply_text": out, "has_payload": False}
+        await replay_is_pure(install, sim, clock, c, "tc-verify", "verify", arg, out)
+
+    run(scenario)
+
+
+def test_v4_malformed_verify_and_decline_arguments_never_reach_vb1(install: Any, sim: Any,
+                                                                   clock: Any) -> None:
+    """V4 (v1r23 F1, the argument contract). verify must be exactly one of {"dob": str},
+    {"declined": true}, {"new_patient": true}; decline must be {}. Each malformed shape is
+    refused with no VB1 call (no reply, no gateway command), and the session stays OPEN with no
+    item. Control: a well-formed verify afterwards still verifies. Red: SCAFFOLDING."""
+    bad: list[tuple[str, str, dict[str, Any]]] = [
+        ("tc-b1", "verify", {"declined": False}),
+        ("tc-b2", "verify", {"new_patient": "yes"}),
+        ("tc-b3", "verify", {"declined": True, "new_patient": True}),
+        ("tc-b4", "verify", {"dob": DOB_OK, "declined": True}),
+        ("tc-b5", "verify", {}),
+        ("tc-b6", "verify", {"dob": 19700101}),
+        ("tc-b7", "decline", {"reason": "not now"}),
+        ("tc-b8", "verify", {"new_patient": 1}),      # 1 == True in Python; JSON true only
+        ("tc-b9", "verify", {"declined": 1.0}),
+    ]
+
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        assert await tool(r, c, "tc-lookup", "lookup", {}) == vb_text.VERIFY_PROMPT_TEXT
+        sid = session_id_of(install, c)
+        for tc, name, args in bad:
+            n_vb1, n_cmd = len(r.vb1.replies), len(r.vb1_gws.commands)
+            text = await tool(r, c, tc, name, args)
+            assert (len(r.vb1.replies), len(r.vb1_gws.commands)) == (n_vb1, n_cmd), \
+                f"{tc} {name}{args} reached VB1"
+            assert text not in (CALLBACK_TEXT, vb_text.ENDED_TEXT, vb_text.VERIFIED_TEXT), tc
+            assert v.session_row(install, sid)["status"] == "OPEN", tc
+            assert item_reasons(install, sid) == [], tc
+        assert await tool(r, c, "tc-verify", "verify", {"dob": DOB_OK}) == vb_text.VERIFIED_TEXT
 
     run(scenario)
 
