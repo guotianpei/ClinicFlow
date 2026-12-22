@@ -132,7 +132,7 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   TEMPORARILY_UNAVAILABLE control (finish only, nothing published, a prior option still
   books); T7d exact replay; T7e the gateway with `offers: []` (fence, PUBLISHED shape, the
   unchanged counter); T7f lost acknowledgement of the empty publication (the common rule 7
-  path, no fast path). NO_OFFERS_TEXT is PENDING OWNER APPROVAL (K5). Red: SCAFFOLDING, T7e
+  path, no fast path). NO_OFFERS_TEXT is owner-approved (K5). Red: SCAFFOLDING, T7e
   SQL_SKELETON. v1r24 (C2-E1/E3): with every slot cleared BOTH searches are empty, so T7a / T7b
   / T7d / T7f also pin exactly two simulator searches per empty availability, the first over
   VB1's default 14 days and the second over EARLIEST_WINDOW_DAYS (`track_searches`), one more
@@ -140,7 +140,7 @@ SQL_SKELETON at red. Claim-time option resolution stays Translator-level.
   command without `lead`; T7b's third availability (a non-empty first reply) and T7c (a
   non-OFFERS first reply) pin that no second search is made.
 - T8a-T8h (v1r24, C2-E1..E6, Codex ALIGN 6e6e9254; owner decision "option A, plus provide the
-  earliest availability"; window and lead wording PENDING OWNER CONFIRMATION, K6) the EARLIEST
+  earliest availability"; window, bookability and lead wording owner-approved, K6) the EARLIEST
   option after an empty two-week search: T8a[plus30_plus45_reversed | tie_natural |
   tie_reversed] exactly one option (the minimum start_utc, a tie resolved by VB1's reply order,
   read from the recorded VB1 reply), its full payload, the composed reply, (2, 1), and book(1)

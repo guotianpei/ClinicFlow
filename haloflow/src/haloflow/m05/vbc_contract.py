@@ -96,16 +96,16 @@ LATEST_TEXT: Final = "Please choose from the latest options."
 #: The stored reply of an availability whose VB1 reply is OFFERS with NO offer (VB1's genuine
 #: empty availability over its default 14-day window): `m05_vbc_publish_offers` stores it as the
 #: reply of the empty generation (shared contract in `tests/m05/vbc_support.py`). PATIENT-FACING
-#: WORDING PENDING OWNER APPROVAL (`claude_owner-question-no-open-times-wording-2026-12-22.md`,
-#: lead recommendation A); the package is not frozen until the owner has approved this literal.
+#: WORDING APPROVED BY THE OWNER 2026-12-22 (option A of
+#: `claude_owner-question-no-open-times-wording-2026-12-22.md`).
 NO_OFFERS_TEXT: Final = "I don't see any open times for that visit in the next two weeks."
 #: v1r24 C2-E1..E6 (Codex ALIGN 6e6e9254; owner decision "option A, plus provide the earliest
 #: availability"): when VB1's first offers reply is OFFERS with no offer, the Translator makes
 #: exactly ONE more VB1 offers call with this window (days); the earliest offer it returns is
 #: published alone as one bookable option with the lead `EARLIEST_LEAD`, and the gateway
 #: composes NO_OFFERS_TEXT + " " + EARLIEST_LEAD_TEXT + " Option {n}: {display_text}.".
-#: EARLIEST_WINDOW_DAYS and EARLIEST_LEAD_TEXT are PENDING OWNER CONFIRMATION
-#: (`claude_owner-question-earliest-availability-2026-12-22.md`); no freeze before she confirms.
+#: EARLIEST_WINDOW_DAYS, the bookable single option and EARLIEST_LEAD_TEXT are APPROVED BY THE
+#: OWNER 2026-12-22 (`claude_owner-question-earliest-availability-2026-12-22.md`: "yes").
 EARLIEST_WINDOW_DAYS: Final = 90
 EARLIEST_LEAD_TEXT: Final = "The earliest open time is"
 #: the `lead` member value of `m05_vbc_publish_offers` for the earliest-availability publication

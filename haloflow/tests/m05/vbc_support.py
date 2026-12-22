@@ -90,7 +90,8 @@ The shared contract (every vbc test file relies on exactly this; nothing restate
   one of them is outside the current generation (LATEST_TEXT, no VB1 call). A book already
   claimed keeps its immutable resolved_payload.
   EARLIEST AVAILABILITY (v1r24 C2-E1..E6, Codex ALIGN 6e6e9254; owner decision "option A, plus
-  provide the earliest availability"; window and lead wording PENDING OWNER CONFIRMATION):
+  provide the earliest availability"; window, bookability and lead wording owner-approved
+  2026-12-22):
   (E1) only when VB1's FIRST `offers(visit_type)` reply is OFFERS with no offer, the same claimed
   execution makes exactly ONE more VB1 call, `offers(visit_type, window_days=
   vbc_contract.EARLIEST_WINDOW_DAYS)` (same session and visit type; VB1 unchanged, its own clock);
