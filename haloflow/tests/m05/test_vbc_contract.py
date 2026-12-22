@@ -14,6 +14,12 @@ fails a test.
   design (v1r3 section 2b) fixes.
 - K4 MISMATCH_TEXT is the approved BUDGET_TEXT wording (F3), and the request budget ends inside
   one recovery lease (F1: WAIT_POLL_S < BUDGET_S < LEASE_S).
+- K5 (v1r23, Codex 57805b99 F2 / ALIGN 571a1558) NO_OFFERS_TEXT, the stored reply of an empty
+  offer generation, is exactly the pinned literal and differs from every other fixed reply (the
+  unavailable, latest, holding, budget and ended texts), so an empty availability can never be
+  answered with another branch's wording. The literal is the lead's recommendation A, PENDING
+  OWNER APPROVAL (`claude_owner-question-no-open-times-wording-2026-12-22.md`); the package does
+  not freeze until the owner approves it (a different approved wording changes this row only).
 """
 
 from __future__ import annotations
@@ -108,3 +114,19 @@ def test_vbc_k4_request_budget_ends_inside_one_recovery_lease() -> None:
     reply and then, after the lease, an eligible retry."""
     assert (k.WAIT_POLL_S, k.BUDGET_S, k.LEASE_S) == (0.25, 15.0, 30)
     assert k.WAIT_POLL_S < k.BUDGET_S < k.LEASE_S
+
+
+#: PENDING OWNER APPROVAL (lead recommendation A); see the module docstring, K5.
+K5_NO_OFFERS: str = "I don't see any open times for that visit in the next two weeks."
+
+
+def test_vbc_k5_no_offers_text_is_the_pinned_literal_and_distinct() -> None:
+    """K5: the empty-generation reply is pinned and is no other branch's wording."""
+    from haloflow.m05 import vb_text
+
+    assert k.NO_OFFERS_TEXT == K5_NO_OFFERS
+    assert "NO_OFFERS_TEXT" in k.__all__
+    others = {vb_text.temporarily_unavailable_text(), vb_text.ENDED_TEXT, k.LATEST_TEXT,
+              k.HOLDING_TEXT, k.BUDGET_TEXT, k.ENDED_TEXT, k.MISMATCH_TEXT}
+    assert k.NO_OFFERS_TEXT not in others
+    assert not k.NO_OFFERS_TEXT.startswith("Option ")
