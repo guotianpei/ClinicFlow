@@ -262,19 +262,17 @@ def _substitutions(state: Mapping[str, Any],
              (str(sup["actor_id"]), "<SUPPORT_ACTOR>")]
     subs += [(digest, f"<VERIFIER:{suffix}>") for suffix, digest in verifiers.items()]
     subs.append((str(state["target"]), "<TARGETDB>"))
-    subs.append((nonce[:8], "<N8>"))
+    # VBC P1a V25a/V26a: n8 is normalised ONLY in the install's own login role names (its one
+    # remaining intent-derived form), never as a bare 8-hex string: n8 may equal deterministic
+    # text, inside a token (a ledger checksum, CI 51174207528) or as a whole token (the fixed
+    # workload ids 00000000-..., Codex 82c11d6c). Longest name first.
+    for suffix, login in sorted(state["logins"].items(), key=lambda kv: -len(kv[1]["role"])):
+        subs.append((str(login["role"]), f"haloflow_syn_<N8>_{suffix}"))
     return subs
 
 
 def _norm(value: str, subs: list[tuple[str, str]], boot: re.Pattern[str] | None = None) -> str:
     for old, new in subs:
-        if new == "<N8>":
-            # VBC P1a V25a: the 8-hex nonce prefix only as a WHOLE alphanumeric token (the intent
-            # forms `haloflow_syn_<n8>_x`, `"<n8>"`); inside a longer token (a migration
-            # checksum, a digest) it is deterministic text, never intent (CI 51174207528).
-            value = re.sub(r"(?<![0-9A-Za-z])" + re.escape(old) + r"(?![0-9A-Za-z])", new,
-                           value)
-            continue
         value = value.replace(old, new)
     if boot is not None:                       # the bootstrap superuser's name, as a whole word
         value = boot.sub("<BOOT>", value)
