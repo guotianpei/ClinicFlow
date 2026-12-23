@@ -1413,6 +1413,49 @@ def test_vbc_r5_book_crash_reexecutes_with_same_client_op_id(install: Any, sim: 
     asyncio.run(scenario())
 
 
+def test_vbc_r5b_stale_finish_during_a_live_book_takeover_is_fenced(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """R5b (v1r27, green fault campaign M53: every other stale-finish row reaches the fence
+    through the row's STATE, so a takeover that kept the old claim token passed them). A book
+    takeover of an expired CLAIMED row takes a NEW token; while the takeover is live (held at
+    `after_claim`, row still CLAIMED) the dead worker's finish with the OLD token returns
+    VBC_FENCED and changes nothing; the takeover then completes the row."""
+    async def scenario() -> None:
+        call = new_call()
+        w0 = worker(install, sim, clock, name="w0")
+        await verified(w0, call)
+        await available(w0, call)
+        dying = VbcPauses()
+        dying.kill("after_effect")
+        with pytest.raises(v.WorkerKilled):
+            await call_tool(worker(install, sim, clock, name="wa", pause=dying), call, "tc-bk",
+                            "book", {"option": 1})
+        dead_token = must_ledger(install, call, "tc-bk")["claim_token"]
+        clock.advance(seconds=LEASE_S + 1)
+        held = VbcPauses()
+        held.hold("after_claim")
+        wb = worker(install, sim, clock, name="wb", pause=held)
+        task = asyncio.create_task(call_tool(wb, call, "tc-bk", "book", {"option": 1}))
+        try:
+            await asyncio.wait_for(held.reached("after_claim"), 20)
+            live = must_ledger(install, call, "tc-bk")
+            assert live["state"] == "CLAIMED", live                               # (a)
+            assert live["claim_token"] is not None and live["claim_token"] != dead_token, live
+            before = ledger_json(install, call)
+            stale = w.gw(install, "finish", {**key(call, "tc-bk"), "claim_token": dead_token,
+                                             "reply_text": "late"})
+            assert stale["outcome"] == "success", stale                           # (b)
+            assert stale["value"] == {"outcome": VBC_FENCED, "reply_text": None}, stale
+            assert ledger_json(install, call) == before                          # (c)
+        finally:
+            held.release("after_claim")
+        out = (await v.settle(task))[0]
+        row = must_ledger(install, call, "tc-bk")
+        assert (row["state"], row["reply_text"]) == ("DONE", out), (row, out)   # (d)
+
+    asyncio.run(scenario())
+
+
 # --- R6 ------------------------------------------------------------------------------------------
 
 

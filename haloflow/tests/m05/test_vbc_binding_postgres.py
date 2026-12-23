@@ -162,6 +162,7 @@ from haloflow.m05.vbc_contract import (
     LATEST_TEXT,
     LEASE_S,
     PAUSE_POINTS,
+    VBC_BINDING_CONFLICT,
     VBC_FENCED,
     VBC_NOT_COMPLETE,
     client_op_id,
@@ -608,6 +609,38 @@ def test_b3_same_call_with_another_clinics_assistant_conflicts(install: Any, sim
         assert sessions_of(install, pcid(c)) == [(before["session_id"], v.CLINIC_A)]
         assert v.q(install, "SELECT count(*) FROM {schema}.m05_vb_call_sessions"
                    " WHERE clinic_id = %s", (v.CLINIC_B,)) == [(0,)]
+        assert len(r.vb1.replies) == n_vb1, "a conflicting event reached VB1"
+        assert ledger(install, c, "tc-2") is None
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("first_phone,second_phone", [("first-phone", None), (None, None)],
+                         ids=["second-no-phone", "both-no-phone"])
+def test_b3b_other_clinic_without_phone_number_id_conflicts(
+        install: Any, sim: Any, clock: Any, first_phone: str | None,
+        second_phone: str | None) -> None:
+    """B3b (v1r27, green fault campaign M07a: B3-B5 always carry a conflicting phoneNumberId, so
+    a binding that compared only the phone passed them). The same call from ANOTHER clinic's
+    assistant WITHOUT call.phoneNumberId is still refused at the binding (VBC_BINDING_CONFLICT),
+    whether or not the first event carried a phone; nothing changes and nothing reaches VB1."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        phone1 = PHONE_A1 if first_phone else None
+        assert await tool_(r, c, "tc-1", "lookup", {}, phone=phone1) == vb_text.VERIFY_PROMPT_TEXT
+        before = binding(install, c)
+        assert before is not None and before["clinic_id"] == v.CLINIC_A
+        assert before["phone_number_id"] == phone1
+        n_vb1 = len(r.vb1.replies)
+        error = await refused(r.t, w.tool_calls(c, [("tc-2", "lookup", {})], ASSIST_B1,
+                                               phone=second_phone))
+        assert str(error) == VBC_BINDING_CONFLICT, error
+        assert binding(install, c) == before
+        error = await refused(r.t, w.status_ended(c, assistant=ASSIST_B1, phone=second_phone))
+        assert str(error) == VBC_BINDING_CONFLICT, error
+        assert binding(install, c) == before
+        assert sessions_of(install, pcid(c)) == [(before["session_id"], v.CLINIC_A)]
         assert len(r.vb1.replies) == n_vb1, "a conflicting event reached VB1"
         assert ledger(install, c, "tc-2") is None
 
@@ -1200,6 +1233,24 @@ def test_n5_end_done_refuses_non_predicate_kinds_in_sql(install: Any, kind: str)
     assert binding(install, c) == before
 
 
+def test_n5c_end_done_on_an_ended_binding_is_noop_in_sql(install: Any) -> None:
+    """N5c (v1r27, green fault campaign M13b: the Translator never sends end_done for an ENDED
+    row except in a sweep / request race, so no row pinned it). At the gateway: the first
+    end-predicate kind ends the ENDING row; a second end_done with ANOTHER end-predicate kind
+    returns NOOP and leaves the binding (end_result_kind included) unchanged."""
+    c = new_call()
+    w.seed_binding(install, c, state="ENDING", end_kind="disconnect", end_attempts=1)
+    first = end_done(install, c, "SESSION_ENDED")
+    assert first.get("outcome") == "success" and first["value"]["outcome"] == "ENDED", first
+    ended = binding(install, c)
+    assert ended is not None
+    assert (ended["state"], ended["end_result_kind"]) == ("ENDED", "SESSION_ENDED"), ended
+    again = end_done(install, c, "END_RECORDED")
+    assert again.get("outcome") == "success" and again["value"]["outcome"] == "NOOP", again
+    assert again["value"]["end_result_kind"] == "SESSION_ENDED", again
+    assert binding(install, c) == ended
+
+
 def test_n5b_repeated_end_after_ended_calls_nothing(install: Any, sim: Any,
                                                     clock: Any) -> None:
     """N5b. Red: SCAFFOLDING."""
@@ -1245,6 +1296,27 @@ def test_n6_idle_binding_swept_to_disconnect_after_30_minutes(install: Any, sim:
                        end_result_kind="SESSION_ENDED", report_kind=None)
         assert v.session_row(install, sid)["status"] == "ABANDONED"
         assert await sweep_(r.t.idle_sweep, "idle_sweep") == 0
+
+    run(scenario)
+
+
+def test_n6b_idle_threshold_is_inclusive_at_exactly_30_minutes(install: Any, sim: Any,
+                                                              clock: Any) -> None:
+    """N6b (v1r27, green fault campaign M14b: N6 checks 29:00 and 30:01 only). A BOUND row whose
+    last event is EXACTLY 30 minutes old is idle: the idle sweep takes it (`last_event_at <=
+    now - 30 minutes`, design C2 "no event for 30 minutes")."""
+    async def scenario() -> None:
+        r = rig(install, sim, clock)
+        c = new_call()
+        await tool(r, c, "tc-1", "lookup", {})
+        assert_binding(install, c, state="BOUND")
+        last = v.q(install, "SELECT last_event_at FROM {schema}.m05_vbc_calls"
+                   " WHERE provider = 'vapi' AND call_id = %s", (c,))[0][0]
+        assert last == clock(), (last, clock())
+        clock.advance(minutes=30)
+        assert await sweep_(r.t.idle_sweep, "idle_sweep") == 1
+        assert vb1_end_kinds(r) == ["disconnect"]
+        assert_binding(install, c, state="ENDED", end_kind="disconnect")
 
     run(scenario)
 

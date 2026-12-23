@@ -80,7 +80,7 @@ equals the installer's comment, whatever the substitution order.
            digest; (c) the normalised database row is name `<TARGETDB>` and comment
            `haloflow-synthetic:<NONCE>`; (d) read independently by SQL: current_database() is the
            raw target and its comment is the raw `haloflow-synthetic:<nonce>`.
-The database row is written by the shared `logins`-phase path for every profile (one target-row
+The database row is written by the shared `stamped`-phase path for every profile (one target-row
 comment, one name), so `default` covers it; P2/P3 exercise the other profiles' installs.
 """
 from __future__ import annotations
