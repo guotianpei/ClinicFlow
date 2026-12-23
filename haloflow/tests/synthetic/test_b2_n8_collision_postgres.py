@@ -71,7 +71,8 @@ login role name of the same install. The database row must normalise field by fi
 value: name `<TARGETDB>` iff it equals the target, comment `haloflow-synthetic:<NONCE>` iff it
 equals the installer's comment, whatever the substitution order.
 - V26g-U5  unit, `view._norm_database` (the database-row normaliser): targets
-           haloflow_test_<nonce>, haloflow_test_tenant_<n16>, haloflow_test_haloflow_syn_<n8>_support
+           haloflow_test_<nonce>, haloflow_test_tenant_<n16>,
+           haloflow_test_haloflow_syn_<n8>_support
            and a non-overlapping control -> name `<TARGETDB>`, comment `haloflow-synthetic:<NONCE>`,
            owner and ACL fields still take the view-wide normaliser (login role, <BOOT>).
 - V26g-P4  PostgreSQL, profile `default`, the same four targets (each created on a fresh cluster
@@ -330,7 +331,9 @@ def test_v26g_p4_target_name_overlapping_intent_install_reaches_ready(
     st = s.state_dir(tmp_path)
     with s.cluster(tmp_path / "x") as c:
         with c.connect("postgres") as d:
-            d.execute(f'CREATE DATABASE "{target}"')
+            # the fresh baseline admits exactly postgres/template0/template1/target:
+            # rename the fixture's fresh target rather than adding a second database
+            d.execute(f'ALTER DATABASE "{s.TARGET_DB}" RENAME TO "{target}"')
         env = s.environ_for(c, st, HALOFLOW_SYNTHETIC_ADMIN_DSN=c.dsn(target))
         assert provision.init(env, attest_flag=True).phase == "ready", target  # (a)
         state, cap = _ready_capture(c, st, "default", target)                # (b)
