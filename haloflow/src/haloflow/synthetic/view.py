@@ -254,7 +254,7 @@ def _substitutions(state: Mapping[str, Any],
     are hash-derived from the nonce (uuid5 ids, decision ref, verifier digests). VBC P1a V26e:
     the frameless values the install draws or reads directly - the nonce, the target database
     name and the intent window - are NOT substituted view-wide; they are normalised only in
-    their measured intent contexts (`_database_substitutions`, `_CLOCK_COLUMNS`), because a
+    their measured intent contexts (`_norm_database`, `_CLOCK_COLUMNS`), because a
     legal value can equal deterministic text (a nonce equal to a checksum window, an install
     second equal to a seeded timestamp)."""
     nonce = str(state["nonce"])
@@ -277,13 +277,20 @@ def _substitutions(state: Mapping[str, Any],
     return subs
 
 
-def _database_substitutions(state: Mapping[str, Any],
-                            verifiers: Mapping[str, str]) -> list[tuple[str, str]]:
-    """The `database` component (the target database row: its name and the installer's
-    `haloflow-synthetic:<nonce>` comment) - the only measured context of the nonce and the
-    target database name (VBC P1a V26e)."""
-    return [(str(state["nonce"]), "<NONCE>"), *_substitutions(state, verifiers),
-            (str(state["target"]), "<TARGETDB>")]
+def _norm_database(row: list[str], state: Mapping[str, Any], subs: list[tuple[str, str]],
+                   boot: re.Pattern[str] | None = None) -> list[str]:
+    """The `database` component row (`_SHARED["database"]`: name, owner, ACL, allowconn,
+    connlimit, istemplate, comment) - the only measured context of the nonce and the target
+    database name (VBC P1a V26e/V26g). Field by field, by WHOLE value: the name is `<TARGETDB>`
+    iff it equals the target, the comment `haloflow-synthetic:<NONCE>` iff it equals the
+    installer's comment; no substring of either is rewritten, so an accepted target name that
+    contains the nonce, the schema key or a login role name still normalises as a whole. The
+    other fields take the view-wide substitutions."""
+    name, *middle, comment = row
+    return ["<TARGETDB>" if name == str(state["target"]) else name,
+            *(_norm(x, subs, boot) for x in middle),
+            "haloflow-synthetic:<NONCE>" if comment == f"haloflow-synthetic:{state['nonce']}"
+            else comment]
 
 
 # VBC P1a V26e: the intent window's only measured contexts - columns whose WHOLE value is the
@@ -459,9 +466,8 @@ def capture(conn: psycopg.Connection[Any], state: Mapping[str, Any],
             "SELECT migration_id, state, attempt, sanitized_error_code"
             " FROM shared.schema_migrations").fetchall()) if any(
             f"{n}.{r}" == LEDGER for n, r in tables) else []
-    db_subs = _database_substitutions(state, verifiers)
     normalised = {k: (v if k.startswith("rows:") else sorted(
-        [_norm(x, db_subs if k == "database" else subs, boot) for x in r] for r in v))
-        for k, v in view.items()}
+        _norm_database(r, state, subs, boot) if k == "database"
+        else [_norm(x, subs, boot) for x in r] for r in v)) for k, v in view.items()}
     digest = hashlib.sha256(json.dumps(normalised, sort_keys=True).encode()).hexdigest()
     return Capture(reservation, digest, nondet, identities, ledger, raw_rows, normalised)
