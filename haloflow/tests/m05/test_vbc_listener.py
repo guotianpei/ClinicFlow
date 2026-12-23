@@ -294,6 +294,9 @@ def _l4_cases() -> list[tuple[str, str, bytes]]:
         ("leading-space", " " + good, MINIMAL),
         ("trailing-space", good + " ", MINIMAL),
         ("other-timestamp", _sign(KEY, str(NOW_MS - 1), MINIMAL), MINIMAL),
+        # v1r27 (green fault campaign M01e): only the LAST hex digit differs, so a comparison
+        # of any prefix of the signature cannot accept it
+        ("last-hex-changed", good[:-1] + ("1" if good[-1] == "0" else "0"), MINIMAL),
     ]
 
 
