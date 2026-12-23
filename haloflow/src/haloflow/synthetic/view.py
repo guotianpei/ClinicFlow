@@ -268,6 +268,13 @@ def _substitutions(state: Mapping[str, Any],
 
 def _norm(value: str, subs: list[tuple[str, str]], boot: re.Pattern[str] | None = None) -> str:
     for old, new in subs:
+        if new == "<N8>":
+            # VBC P1a V25a: the 8-hex nonce prefix only as a WHOLE alphanumeric token (the intent
+            # forms `haloflow_syn_<n8>_x`, `"<n8>"`); inside a longer token (a migration
+            # checksum, a digest) it is deterministic text, never intent (CI 51174207528).
+            value = re.sub(r"(?<![0-9A-Za-z])" + re.escape(old) + r"(?![0-9A-Za-z])", new,
+                           value)
+            continue
         value = value.replace(old, new)
     if boot is not None:                       # the bootstrap superuser's name, as a whole word
         value = boot.sub("<BOOT>", value)
