@@ -652,6 +652,61 @@ def test_p2_appointment_of_non_allowlisted_patient_refused_and_not_recorded(
         encoding="utf-8")
 
 
+class _OtherIdRecorder(Recorder):
+    """The patient read answers a body whose id keys carry values that are NOT allowlisted
+    patient ids (an enterprise id and a nested patient_id of another record), so only key masking
+    (not the allowlisted-string replacement) can keep them out of the shareable record."""
+
+    BODY: list[dict[str, Any]] = [{
+        "patientid": PATIENT, "enterpriseid": "E-4401", "status": "active",
+        "related": [{"patient_id": "P-OTHER-3", "kind": "guarantor"}],
+    }]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/patients/" in request.url.path:
+            self.seen.append(request)
+            return httpx.Response(200, json=self.BODY)
+        return super().__call__(request)
+
+
+def test_p2b_id_keys_are_masked_even_when_the_value_is_not_an_allowlisted_id(
+    tmp_path: Path,
+) -> None:
+    """v1r28 (green fault campaign P14). MASKED_ID_KEYS are masked by KEY, whatever the value:
+    an enterpriseid and a nested patient_id whose values are not allowlisted patient ids are
+    still recorded as MASKED_ID_VALUE, and their raw values appear nowhere in the record."""
+    cfg = _config(tmp_path)
+    rec = _OtherIdRecorder()
+    _runner(cfg, rec).read_patient(PATIENT)
+    assert len(rec.seen) == 1
+    text = cfg.record_path.read_text(encoding="utf-8")
+    assert [v for v in ("E-4401", "P-OTHER-3", PATIENT) if v in text] == []
+    (line,) = _record_lines(cfg)
+    body = line["body"][0]
+    assert (body["patientid"], body["enterpriseid"]) == (MASKED, MASKED)
+    assert body["related"][0] == {"patient_id": MASKED, "kind": "guarantor"}
+    assert body["status"] == "active"
+
+
+def test_p2c_appointment_of_non_allowlisted_patient_records_nothing(
+    tmp_path: Path, rec: Recorder
+) -> None:
+    """v1r28 (green fault campaign P17). A refused appointment read ("PATIENT") leaves NO line
+    in the shareable record at all, masked or not: not only the raw id, the response itself is
+    not recorded. Control: an allowlisted appointment read in the same runner IS recorded."""
+    cfg = _config(tmp_path)
+    rec.appointments["A-777"] = {**READBACK, "appointmentid": "A-777", "patientid": "P-REAL-9"}
+    runner = _runner(cfg, rec)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.read_appointment("A-777")
+    assert refused.value.reason == "PATIENT"
+    assert len(rec.seen) == 1
+    assert not cfg.record_path.exists() or _record_lines(cfg) == []
+    assert runner.read_appointment(APPT) is not None
+    assert len(rec.seen) == 2
+    assert [ln["url"] for ln in _record_lines(cfg)] == [f"{BASE}/appointments/{APPT}"]
+
+
 # ---------------------------------------------------------------- P3
 
 
@@ -996,6 +1051,32 @@ def test_p3_result_unknown_hold_keeps_reads_available(
         runner.book(_book("op-next", slot="S-200"))
     assert refused.value.reason == "UNRECONCILED"
     assert len(rec.seen) == 3, rec.requests
+    assert len(rec.puts()) == 1
+    assert cfg.ledger_path.read_bytes() == before_bytes
+
+
+@CAPABILITY
+@RESTART
+def test_p3f_result_unknown_hold_keeps_open_slot_reads_available(
+    tmp_path: Path, rec: Recorder, capability: bool, reopen: bool
+) -> None:
+    """v1r28 (green fault campaign P21b). While a RESULT_UNKNOWN hold is in force,
+    read_open_slots sends exactly its one openslots GET and returns the rows; the read neither
+    clears nor alters the hold (ledger byte-identical; a later distinct book is still refused
+    "UNRECONCILED" with no request)."""
+    cfg, runner = _held_unknown(tmp_path, rec, [], capability)
+    before_bytes = cfg.ledger_path.read_bytes()
+    if reopen:
+        runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path))
+    rows = runner.read_open_slots("D1", START, START + timedelta(days=1))
+    assert [r["slotid"] for r in rows] == ["S-0", "S-1", "S-2"]
+    assert len(rec.seen) == 2, rec.requests
+    assert _target(rec.seen[1]) == _expected("openslots")
+    assert cfg.ledger_path.read_bytes() == before_bytes
+    with pytest.raises(ProbeRefused) as refused:
+        runner.book(_book("op-next", slot="S-200"))
+    assert refused.value.reason == "UNRECONCILED"
+    assert len(rec.seen) == 2, rec.requests
     assert len(rec.puts()) == 1
     assert cfg.ledger_path.read_bytes() == before_bytes
 

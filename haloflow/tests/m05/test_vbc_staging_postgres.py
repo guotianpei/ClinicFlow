@@ -485,6 +485,38 @@ def test_vbc_s1_a7_unresolved_committed_before_release(install: Any, sim: Any,
     run(go())
 
 
+def test_vbc_s1b_closed_latch_answers_every_attribution_read_unknown(
+        install: Any, sim: Any, clock: v.FakeClock) -> None:
+    """v1r28 (green fault campaign M35c). While the A7 attribution latch is closed, EACH of the
+    three attribution reads called directly on the staged adapter (get_appointment,
+    list_patient_appointments, read_slot) answers unknown and none reaches the inner adapter;
+    after release_attribution the same three calls reach the inner once each (control)."""
+    from haloflow.m05.vb_contract import SlotStateKind, Unknown, Window
+
+    svc = controlled(install, sim, clock)
+
+    async def go() -> None:
+        await _a7_staged(install, sim, svc)
+        assert svc.staged.attribution_closed
+        (appt,) = p1_active(sim)
+        b = v.binding()
+        win = Window(appt.start_utc, appt.end_utc)
+        before = reads(sim)
+        got = await svc.staged.get_appointment(b, appt.appointment_ref)
+        assert isinstance(got, Unknown) and reads(sim) == before, (got, reads(sim))
+        listed = await svc.staged.list_patient_appointments(b, PATIENT, win)
+        assert isinstance(listed, Unknown) and reads(sim) == before, (listed, reads(sim))
+        slot = await svc.staged.read_slot(b, "SLOT-NY-0001")
+        assert slot.kind is SlotStateKind.UNKNOWN and reads(sim) == before, (slot, reads(sim))
+        svc.staged.release_attribution()
+        await svc.staged.get_appointment(b, appt.appointment_ref)
+        await svc.staged.list_patient_appointments(b, PATIENT, win)
+        await svc.staged.read_slot(b, "SLOT-NY-0001")
+        assert reads(sim) == {k: n + 1 for k, n in before.items()}, (before, reads(sim))
+
+    run(go())
+
+
 def test_vbc_s2_release_then_reconcile_links_one_appointment(install: Any, sim: Any,
                                                              clock: v.FakeClock) -> None:
     """S2. SCAFFOLDING at red."""
@@ -906,6 +938,52 @@ def test_vbc_s5b_a6b_deadline_is_inconclusive_and_booking_completes(
         (op,) = v.ops_of(install, sid)
         assert op["state"] == "VERIFIED", op
         v.assert_session(install, sid, status="BOOKED_VERIFIED")
+        assert sim.calls["book"] == 1 and len(p1_active(sim)) == 1
+
+    run(go())
+
+
+@pytest.mark.parametrize("variant", ["other_result_kind", "other_call"])
+def test_vbc_s5c_a6b_latch_ignores_an_end_that_is_not_this_calls_end_recorded(
+        install: Any, sim: Any, clock: v.FakeClock, variant: str) -> None:
+    """v1r28 (green fault campaign M38c, M38d). The A6b latch releases as END_RECORDED only for
+    a committed end_done result of THE ARMED call that is ENDED with END_RECORDED. A committed
+    result of the armed call that is ENDED with another end_result_kind (SESSION_ENDED), or an
+    ENDED / END_RECORDED result of ANOTHER call, reported through the observer hook
+    (`note_end_done`), leaves the book held: no inner book, and only the injected-clock deadline
+    releases it, as INCONCLUSIVE."""
+    inner = BookSnapshot(sim, install)
+    svc = controlled(install, inner, clock)
+    call = w.new_call()
+    inner.call_id = call
+    other = w.new_call()
+    result = ({"call_id": call, "state": "ENDED", "end_result_kind": "SESSION_ENDED"}
+              if variant == "other_result_kind"
+              else {"call_id": other, "state": "ENDED", "end_result_kind": "END_RECORDED"})
+
+    async def go() -> None:
+        t = svc.translator
+        await _to_book_ready(t, call)
+        svc.arm_a6b(call)
+        task = asyncio.create_task(_tool(t, call, "tc-book", "book", {"option": 1}))
+        try:
+            await wait_until(lambda: bool(svc.staged.book_held) or task.done(), "the book hold")
+            svc.note_end_done(result)
+            await asyncio.sleep(0.5)   # wall time passes; the injected clock does not
+            assert svc.staged.book_held and not task.done() and sim.calls["book"] == 0, (
+                f"{variant}: the latch released on {result}")
+            assert svc.a6b_result is None, svc.a6b_result
+            clock.advance(seconds=11)
+            await asyncio.wait_for(task, WAIT_S)
+        finally:
+            if not task.done():
+                task.cancel()
+        assert svc.a6b_result == "INCONCLUSIVE", svc.a6b_result
+        (snap,) = inner.at_book
+        assert snap["binding"] is not None and snap["binding"]["state"] == "BOUND", snap
+        sid = sid_of(install, call)
+        (op,) = v.ops_of(install, sid)
+        assert op["state"] == "VERIFIED", op
         assert sim.calls["book"] == 1 and len(p1_active(sim)) == 1
 
     run(go())
