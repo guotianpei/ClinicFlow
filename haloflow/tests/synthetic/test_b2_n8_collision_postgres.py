@@ -65,6 +65,22 @@ Clock collision at install level is not reachable by a legitimate install today:
 must contain the real install time (the grant expires after 2 h and `_check_new_rows` bounds
 database clocks by the real clock) and every seeded literal is a past date; U4 pins the
 normaliser, P3 (f) pins the intent contexts.
+V26g (Codex f7124cec): the target database name is an accepted operator input (dsn.py: any
+`haloflow_test*` dbname) and may CONTAIN another intent value - the nonce, the schema key or a
+login role name of the same install. The database row must normalise field by field by whole
+value: name `<TARGETDB>` iff it equals the target, comment `haloflow-synthetic:<NONCE>` iff it
+equals the installer's comment, whatever the substitution order.
+- V26g-U5  unit, `view._norm_database` (the database-row normaliser): targets
+           haloflow_test_<nonce>, haloflow_test_tenant_<n16>, haloflow_test_haloflow_syn_<n8>_support
+           and a non-overlapping control -> name `<TARGETDB>`, comment `haloflow-synthetic:<NONCE>`,
+           owner and ACL fields still take the view-wide normaliser (login role, <BOOT>).
+- V26g-P4  PostgreSQL, profile `default`, the same four targets (each created on a fresh cluster
+           and passed to `init` in the admin DSN; nonce forced): (a) ready; (b) pinned ready
+           digest; (c) the normalised database row is name `<TARGETDB>` and comment
+           `haloflow-synthetic:<NONCE>`; (d) read independently by SQL: current_database() is the
+           raw target and its comment is the raw `haloflow-synthetic:<nonce>`.
+The database row is written by the shared `logins`-phase path for every profile (one target-row
+comment, one name), so `default` covers it; P2/P3 exercise the other profiles' installs.
 """
 from __future__ import annotations
 
@@ -149,6 +165,28 @@ def test_v26e_u4_seeded_timestamp_equal_to_the_window_is_not_normalised() -> Non
         assert view._norm(row, subs) == row, literal
 
 
+def _targets(nonce: str) -> dict[str, str]:
+    return {"nonce": f"haloflow_test_{nonce}", "schema": f"haloflow_test_tenant_{nonce[:16]}",
+            "login": f"haloflow_test_haloflow_syn_{nonce[:8]}_support",
+            "control": "haloflow_test_v26g_control"}
+
+
+@pytest.mark.parametrize("overlap", ["nonce", "schema", "login", "control"])
+def test_v26g_u5_target_name_overlapping_intent_normalises_whole(overlap: str) -> None:
+    view = s.mod("view")
+    nonce = CHECKSUM[:32]
+    state = _state(nonce)
+    state["target"] = _targets(nonce)[overlap]
+    subs = view._substitutions(state, {})
+    boot = re.compile(r"(?<![A-Za-z0-9_$])bootuser(?![A-Za-z0-9_$])")
+    row = [state["target"], "bootuser",
+           f"{{bootuser=CTc/bootuser,haloflow_syn_{nonce[:8]}_runtime=c/bootuser}}",
+           "True", "-1", "False", f"haloflow-synthetic:{nonce}"]
+    assert view._norm_database(row, state, subs, boot) == [
+        "<TARGETDB>", "<BOOT>", "{<BOOT>=CTc/<BOOT>,haloflow_syn_<N8>_runtime=c/<BOOT>}",
+        "True", "-1", "False", "haloflow-synthetic:<NONCE>"], (overlap, state["target"])
+
+
 def _forced(nonce: str) -> types.SimpleNamespace:
     """`secrets` as seen by provision, with only the 16-byte nonce draw forced."""
 
@@ -170,10 +208,10 @@ def _ledger_checksums(c: s.PgCluster) -> dict[str, str]:
             "SELECT migration_id, checksum FROM shared.schema_migrations ORDER BY 1")}
 
 
-def _ready_capture(c: s.PgCluster, st: Path, profile: str) -> Any:
+def _ready_capture(c: s.PgCluster, st: Path, profile: str, db: str = s.TARGET_DB) -> Any:
     provision, view = s.mod("provision"), s.mod("view")
     state = s.read_state(st)
-    with c.connect() as d, provision.active_profile(profile):
+    with c.connect(db) as d, provision.active_profile(profile):
         cap = view.capture(d, state)
         assert cap.profile_digest == provision.POINTS[provision.COMPLETION["ready"]]
     return state, cap
@@ -278,4 +316,30 @@ def test_v26e_p3_full_nonce_checksum_window_install_reaches_ready(
             ("<STARTS>", "<STARTS>", "<EXPIRES>")], grants                   # (f)
         logins = [json.loads(r) for r in cap.normalised["rows:shared.support_operator_logins"]]
         assert logins and all(x["added_at"] == "<STARTS>" for x in logins), logins
+    s.reap()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("overlap", ["nonce", "schema", "login", "control"])
+def test_v26g_p4_target_name_overlapping_intent_install_reaches_ready(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: str) -> None:
+    provision = s.mod("provision")
+    nonce = uuid.uuid4().hex
+    target = _targets(nonce)[overlap]
+    monkeypatch.setattr(provision, "secrets", _forced(nonce))
+    st = s.state_dir(tmp_path)
+    with s.cluster(tmp_path / "x") as c:
+        with c.connect("postgres") as d:
+            d.execute(f'CREATE DATABASE "{target}"')
+        env = s.environ_for(c, st, HALOFLOW_SYNTHETIC_ADMIN_DSN=c.dsn(target))
+        assert provision.init(env, attest_flag=True).phase == "ready", target  # (a)
+        state, cap = _ready_capture(c, st, "default", target)                # (b)
+        assert state["nonce"] == nonce and state["target"] == target
+        ((name, *_middle, comment),) = cap.normalised["database"]            # (c)
+        assert (name, comment) == ("<TARGETDB>", "haloflow-synthetic:<NONCE>"), (name, comment)
+        with c.connect(target) as d:                                         # (d) by SQL
+            raw = d.execute("SELECT current_database(), pg_catalog.shobj_description("
+                            "(SELECT oid FROM pg_catalog.pg_database"
+                            " WHERE datname = current_database()), 'pg_database')").fetchone()
+        assert raw == (target, f"haloflow-synthetic:{nonce}"), raw
     s.reap()
