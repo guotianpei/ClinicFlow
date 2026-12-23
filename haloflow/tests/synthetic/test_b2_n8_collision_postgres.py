@@ -37,7 +37,9 @@ Rows
            (b) profile_digest equals the pinned `ready` point; (c) every producer_workload_id read
            from the database by SQL appears verbatim in the normalised m05_intake_map rows and
            W_TIMER is among them; (d) for every row component, the count of `00000000` tokens in
-           the normalised rows equals the count in the raw database rows.
+           the normalised rows equals the count in the raw database rows once the install's own
+           n8-bearing identities (nonce, schema key, tenant id, ticket, support actor, login role
+           names, all read from the state file) are set aside.
 """
 from __future__ import annotations
 
@@ -181,11 +183,20 @@ def test_v26a_p2_zero_prefix_nonce_install_preserves_fixed_ids(
         text = json.dumps(cap.normalised["rows:<SCHEMA>.m05_intake_map"])
         for w in ids:
             assert w in text, w
+        intent = sorted({str(state["nonce"]), schema, str(state["tenant_id"]),
+                         str(state["ticket_reference"]), str(state["support"]["actor_id"]),
+                         *(str(v["role"]) for v in state["logins"].values())},
+                        key=len, reverse=True)       # the install's own n8-bearing identities
         for table, raws in cap.rows.items():                                 # (d)
             if not table.startswith((schema + ".", "shared.")):
                 continue
             key = "rows:" + table.replace(schema, "<SCHEMA>", 1)
-            raw = sum(len(TOKEN.findall(json.dumps(r, sort_keys=True))) for r in raws)
+            raw = 0
+            for r in raws:
+                text = json.dumps(r, sort_keys=True)
+                for value in intent:
+                    text = text.replace(value, "<intent>")
+                raw += len(TOKEN.findall(text))
             norm = sum(len(TOKEN.findall(x)) for x in cap.normalised.get(key, []))
             assert norm == raw, (table, raw, norm)
     s.reap()
