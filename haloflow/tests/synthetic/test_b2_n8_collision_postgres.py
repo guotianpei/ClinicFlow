@@ -40,6 +40,31 @@ Rows
            the normalised rows equals the count in the raw database rows once the install's own
            n8-bearing identities (nonce, schema key, tenant id, ticket, support actor, login role
            names, all read from the state file) are set aside.
+
+V26e (Codex c4084d27): a FULL-value substitution is no safer than n8. A legal 32-hex nonce can
+equal a 32-character window of a deterministic checksum, and the install's intent-window second
+can equal a seeded timestamp literal (`effective_from` 2026-11-05T00:00:00+00:00). Measured intent
+contexts (map v8 section 1): the nonce and the target database name occur only in the `database`
+component (its name and the installer's `haloflow-synthetic:<nonce>` comment); starts_at /
+expires_at only as the whole value of shared.support_access_grants.{starts_at, created_at,
+expires_at} and shared.support_operator_logins.added_at.
+- V26e-U3  unit, nonce = the first / last 32 characters of a 64-hex checksum: the view-wide
+           normaliser leaves the checksum row unchanged; the nonce's n8-bearing intent forms
+           still normalise.
+- V26e-U4  unit: a seeded `effective_from` literal equal to the install's starts_at, and one
+           equal to its expires_at, are unchanged by the view-wide normaliser.
+- V26e-P3  PostgreSQL, profiles `default` and `eligibility`: nonce FORCED to a 32-character window
+           of a live ledger checksum (reference install first): (a) ready; (b) pinned ready
+           digest; (c) the normalised ledger row carries the raw checksum; (d) the ledger equals
+           the reference install's; (e) intent still normalised: the `database` component
+           carries `haloflow-synthetic:<NONCE>` and `<TARGETDB>`, and every remaining occurrence of
+           the raw nonce in the normalised view lies inside that checksum; (f) the intent window
+           is normalised in exactly its contexts (grant starts_at / created_at = <STARTS>,
+           expires_at = <EXPIRES>, operator login added_at = <STARTS>).
+Clock collision at install level is not reachable by a legitimate install today: the window
+must contain the real install time (the grant expires after 2 h and `_check_new_rows` bounds
+database clocks by the real clock) and every seeded literal is a past date; U4 pins the
+normaliser, P3 (f) pins the intent contexts.
 """
 from __future__ import annotations
 
@@ -101,6 +126,27 @@ def test_v26a_u2_n8_as_a_separate_deterministic_token_is_not_normalised() -> Non
     for text in (f'"{ZERO}"', f"a {ZERO} b", f"[{ZERO}]"):
         assert view._norm(text, subs) == text, text
     _intent_normalised(view, subs, ZERO)
+
+
+@pytest.mark.parametrize("window", ["first", "last"])
+def test_v26e_u3_full_nonce_inside_a_checksum_is_not_normalised(window: str) -> None:
+    view = s.mod("view")
+    nonce = CHECKSUM[:32] if window == "first" else CHECKSUM[32:]
+    subs = view._substitutions(_state(nonce), {})
+    row = json.dumps({"checksum": CHECKSUM, "migration_id": "t063_m05_directory_v2"})
+    assert view._norm(row, subs) == row
+    _intent_normalised(view, subs, nonce[:8])
+
+
+def test_v26e_u4_seeded_timestamp_equal_to_the_window_is_not_normalised() -> None:
+    view = s.mod("view")
+    state = _state("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+    state["support"].update(starts_at="2026-11-05T00:00:00+00:00",
+                            expires_at="2026-11-05T02:00:00+00:00")
+    subs = view._substitutions(state, {})
+    for literal in ("2026-11-05T00:00:00+00:00", "2026-11-05T02:00:00+00:00"):
+        row = json.dumps({"effective_from": literal, "payer_id": "SYN-PAYER-1"})
+        assert view._norm(row, subs) == row, literal
 
 
 def _forced(nonce: str) -> types.SimpleNamespace:
@@ -199,4 +245,37 @@ def test_v26a_p2_zero_prefix_nonce_install_preserves_fixed_ids(
                 raw += len(TOKEN.findall(text))
             norm = sum(len(TOKEN.findall(x)) for x in cap.normalised.get(key, []))
             assert norm == raw, (table, raw, norm)
+    s.reap()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("profile", ["default", "eligibility"])
+def test_v26e_p3_full_nonce_checksum_window_install_reaches_ready(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str) -> None:
+    provision = s.mod("provision")
+    with s.cluster(tmp_path / "ref") as c:                     # reference install (random nonce)
+        assert _init(c, s.state_dir(tmp_path, "ref-state"), profile).phase == "ready"
+        checksums = _ledger_checksums(c)
+    s.reap()
+    mid, checksum = sorted(checksums.items())[len(checksums) // 2]
+    nonce = checksum[16:48]
+    monkeypatch.setattr(provision, "secrets", _forced(nonce))
+    st = s.state_dir(tmp_path)
+    with s.cluster(tmp_path / "x") as c:
+        assert _init(c, st, profile).phase == "ready", nonce                 # (a)
+        state, cap = _ready_capture(c, st, profile)                          # (b)
+        assert state["nonce"] == nonce
+        ledger = cap.normalised["rows:shared.schema_migrations"]
+        row = next(json.loads(r) for r in ledger if json.loads(r)["migration_id"] == mid)
+        assert row["checksum"] == checksum, row                                # (c)
+        assert _ledger_checksums(c) == checksums                               # (d)
+        database = json.dumps(cap.normalised["database"])                      # (e)
+        assert "haloflow-synthetic:<NONCE>" in database and "<TARGETDB>" in database, database
+        text = json.dumps(cap.normalised)
+        assert text.count(nonce) == text.count(checksum) >= 1, (text.count(nonce),)
+        grants = [json.loads(r) for r in cap.normalised["rows:shared.support_access_grants"]]
+        assert [(g["starts_at"], g["created_at"], g["expires_at"]) for g in grants] == [
+            ("<STARTS>", "<STARTS>", "<EXPIRES>")], grants                   # (f)
+        logins = [json.loads(r) for r in cap.normalised["rows:shared.support_operator_logins"]]
+        assert logins and all(x["added_at"] == "<STARTS>" for x in logins), logins
     s.reap()
