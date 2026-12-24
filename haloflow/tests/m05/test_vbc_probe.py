@@ -43,7 +43,12 @@ P4  Cancel only on a full read-back of the RESULT appointment id; never sent to 
     cancelled during a RESULT_UNKNOWN-only hold (same gate, intent and read-back), never the held
     record, and later bookings stay refused; with any open booking or uncertain cancellation
     (alone or mixed with RESULT_UNKNOWN) every cancel is refused before any request.
-Red for every P1-P4 test: SCAFFOLDING (ProvenanceLedger / ProbeRunner raise
+P5  v1r29 (Codex 68b10df8 R1): the target boundary holds on the ACTUAL requests. With an
+    injected client that follows redirects, a 307 from the Preview target to an outside
+    host or another practice is never followed: reads raise for the 307 after exactly one
+    request; a redirected booking PUT is RESULT_UNKNOWN and a redirected cancel PUT is
+    CANCEL_UNKNOWN (held, never resent); control: the same client works with no redirect.
+Red for every P1-P5 test: SCAFFOLDING (ProvenanceLedger / ProbeRunner raise
 NotImplementedError("VBC skeleton")).
 """
 
@@ -1802,3 +1807,147 @@ def test_p4_cancel_refused_while_an_open_or_uncertain_hold_is_outstanding(
     assert after.cancel_state("op-booked") is None
     assert after.find("op-booked") == (CLEANUP, APPT)
     assert after.outcome("op-booked") == "BOOKED"
+
+
+# ---------------------------------------------------------------- P5 (v1r29, Codex 68b10df8 R1)
+
+OUTSIDE_HOST = "outside-synthetic.invalid"
+OTHER_PRACTICE = "195901"
+REDIRECT_TARGETS = pytest.mark.parametrize(
+    "location",
+    [f"https://{OUTSIDE_HOST}/v1/{PRACTICE}", f"https://{PREVIEW_HOST}/v1/{OTHER_PRACTICE}"],
+    ids=["outside-host", "other-practice"],
+)
+
+
+class _RedirectRecorder(Recorder):
+    """Answers each selected request at the Preview target with a 307 whose Location is
+    `location` plus the same path tail (an outside host, or the Preview host under another
+    practice); any request that reaches the redirect target is answered as the ordinary
+    synthetic success, so following the redirect would succeed."""
+
+    def __init__(self, location: str, redirect: Callable[[httpx.Request], bool]) -> None:
+        super().__init__()
+        self.location = location
+        self.redirect = redirect
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        prefix = f"/v1/{PRACTICE}"
+        at_target = url.host == PREVIEW_HOST and url.path.startswith(prefix + "/")
+        if at_target and self.redirect(request):
+            self.seen.append(request)
+            location = self.location + url.path[len(prefix):]
+            return httpx.Response(307, headers={"Location": location})
+        return super().__call__(request)
+
+
+def _following_runner(cfg: ProbeConfig, rec: Recorder) -> ProbeRunner:
+    """The public runner API with an injected client whose policy FOLLOWS redirects."""
+    client = httpx.Client(transport=httpx.MockTransport(rec), follow_redirects=True)
+    return ProbeRunner(cfg, client, ProvenanceLedger(cfg.ledger_path))
+
+
+def _all_at_preview_target(rec: Recorder) -> bool:
+    return all(r.url.host == PREVIEW_HOST and r.url.path.startswith(f"/v1/{PRACTICE}/")
+               for r in rec.seen)
+
+
+READ_PATHS = {
+    "read_patient": f"patients/{PATIENT}",
+    "read_open_slots": "openslots",
+    "read_appointment": f"appointments/{APPT}",
+}
+
+
+@REDIRECT_TARGETS
+@pytest.mark.parametrize("method", sorted(READ_PATHS))
+def test_p5_read_never_follows_a_redirect_off_the_preview_target(
+    tmp_path: Path, location: str, method: str
+) -> None:
+    """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. C5 target boundary on the
+    ACTUAL requests: with an injected client that follows redirects, a 307 from the Preview
+    target to an outside host or another practice is not followed. Exactly one transport
+    request, to the exact Preview target; the read raises httpx.HTTPStatusError for the 307
+    (no successful return); no recorded line names the redirect target."""
+    cfg = _config(tmp_path)
+    rec = _RedirectRecorder(location, lambda r: r.method == "GET")
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        _call_read(_following_runner(cfg, rec), method)
+    assert err.value.response.status_code == 307
+    assert len(rec.seen) == 1, rec.requests
+    assert _target(rec.seen[0]) == _expected(READ_PATHS[method])
+    assert _all_at_preview_target(rec)
+    recorded = cfg.record_path.read_text(encoding="utf-8") if cfg.record_path.exists() else ""
+    assert OUTSIDE_HOST not in recorded
+    assert f"/v1/{OTHER_PRACTICE}" not in recorded
+
+
+@REDIRECT_TARGETS
+def test_p5_booking_redirect_is_result_unknown_and_never_resent(
+    tmp_path: Path, location: str
+) -> None:
+    """SCAFFOLDING at red: ProvenanceLedger raises NotImplementedError. A 307 answer to the
+    booking PUT is an uncertain write, never a booking at the redirect target: exactly one PUT,
+    to the Preview slot URL; ProbeRefused("RESULT_UNKNOWN"); the ledger result is
+    RESULT_UNKNOWN with no appointment id. Next step: a new booking is refused "UNRECONCILED"
+    with no further request."""
+    cfg = _writes(tmp_path)
+    rec = _RedirectRecorder(location, lambda r: r.method == "PUT")
+    runner = _following_runner(cfg, rec)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.book(_book())
+    assert refused.value.reason == "RESULT_UNKNOWN"
+    assert rec.requests == [("PUT", f"{BASE}/appointments/{SLOT}")]
+    ledger = ProvenanceLedger(cfg.ledger_path)
+    assert ledger.outcome("op-new") == "RESULT_UNKNOWN"
+    found = ledger.find("op-new")
+    assert found is not None
+    assert found[1] is None
+    with pytest.raises(ProbeRefused) as again:
+        runner.book(_book("op-2"))
+    assert again.value.reason == "UNRECONCILED"
+    assert len(rec.seen) == 1, rec.requests
+
+
+@REDIRECT_TARGETS
+def test_p5_cancel_redirect_is_cancel_unknown_and_never_resent(
+    tmp_path: Path, location: str
+) -> None:
+    """SCAFFOLDING at red: ProvenanceLedger raises NotImplementedError. After a matching
+    independent read-back, a 307 answer to the cancel PUT is an uncertain cancellation, never
+    a cancellation at the redirect target: exactly the read-back GET and one cancel PUT, both at
+    the Preview target; ProbeRefused("CANCEL_UNKNOWN"); a fresh ledger reads CANCEL_UNKNOWN.
+    Next step: a repeated cancel is refused "UNRECONCILED" with no further request."""
+    cfg = _writes(tmp_path)
+    _booked(cfg, _record("op-1"))
+    rec = _RedirectRecorder(location, lambda r: r.method == "PUT")
+    runner = _following_runner(cfg, rec)
+    with pytest.raises(ProbeRefused) as refused:
+        runner.cancel("op-1")
+    assert refused.value.reason == "CANCEL_UNKNOWN"
+    assert rec.requests == [("GET", f"{BASE}/appointments/{APPT}"),
+                            ("PUT", f"{BASE}/appointments/{APPT}/cancel")]
+    assert ProvenanceLedger(cfg.ledger_path).cancel_state("op-1") == "CANCEL_UNKNOWN"
+    with pytest.raises(ProbeRefused) as again:
+        runner.cancel("op-1")
+    assert again.value.reason == "UNRECONCILED"
+    assert len(rec.seen) == 2, rec.requests
+
+
+def test_p5_control_redirect_following_client_still_works_at_the_target(
+    tmp_path: Path, rec: Recorder
+) -> None:
+    """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. Control: the same
+    redirect-following client with no redirect in play reads, books and cancels normally, each
+    request at the exact Preview target (the boundary refuses only the redirect)."""
+    cfg = _writes(tmp_path)
+    runner = _following_runner(cfg, rec)
+    assert runner.read_patient(PATIENT) == PATIENT_BODY
+    assert runner.book(_book()) == APPT
+    runner.cancel("op-new")
+    assert rec.requests == [("GET", f"{BASE}/patients/{PATIENT}"),
+                            ("PUT", f"{BASE}/appointments/{SLOT}"),
+                            ("GET", f"{BASE}/appointments/{APPT}"),
+                            ("PUT", f"{BASE}/appointments/{APPT}/cancel")]
+    assert ProvenanceLedger(cfg.ledger_path).cancel_state("op-new") == "CANCELLED"

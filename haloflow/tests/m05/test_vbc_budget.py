@@ -25,6 +25,12 @@ C6  300 s = 5 min; the worst case of 0.1 + 0.2 per minute is exactly Decimal("1.
     gives 1.5000000000000002); bounds are Decimal; the ledger holds no JSON float; a float
     final cost is refused.
     Red: the constants test passes; the rest SCAFFOLDING.
+C7  v1r29 (Codex 68b10df8 R2): the cap decision is exact whatever the caller's Decimal
+    context (precision, rounding, traps): a mathematically over-cap total is refused "cap"
+    (default precision with a 1E-27 excess; 50.10 at precision 2; 50.005 at precision 3
+    with ROUND_FLOOR or a trapped Inexact), exactly the cap is accepted, and bound() and
+    worst_case() are exact; accumulated reservations and a reload stay exact at precision 3.
+    Red: SCAFFOLDING.
 C6d Durability (review F1 on d9d47dc; the durability rule in vbc_budget's module docstring).
     The ledger `write` and `fsync` seams are injected (IORecorder); the lock file is observed on
     the filesystem at every write and fsync. reserve: lock created < write(full RESERVED line)
@@ -123,6 +129,7 @@ C1h Rule H (lead 2026-12-19, review F1 on 087ffdd and F1 on b500fd4): reserve() 
 
 from __future__ import annotations
 
+import decimal
 import functools
 import json
 import os
@@ -2557,3 +2564,99 @@ def test_c1h_non_recorded_id_value_on_a_poisoned_instance_is_undurable(tmp_path:
     assert io.io_calls() == calls
     assert ledger.read_bytes() == before
     assert _lock_identity(lock) == held
+
+
+# ---------------------------------------------------------------- C7 (v1r29, Codex 68b10df8 R2)
+
+#: Expected values are computed in this exact context, never in the ambient one under test.
+_EXACT = decimal.Context(prec=200, traps=[decimal.Inexact, decimal.Rounded])
+
+#: (fixed, per-minute rate, ambient context, accepted) - the mathematical total is
+#: fixed + 5 x rate.
+CAP_CONTEXT_CASES = pytest.mark.parametrize(
+    ("fixed", "rate", "context", "accepted"),
+    [
+        ("50", "0", decimal.Context(), True),
+        ("50", "0", decimal.Context(prec=2), True),
+        ("49.80", "0.04", decimal.Context(prec=2), True),
+        ("50.01", "0", decimal.Context(), False),
+        ("50.000000000000000000000000001", "0", decimal.Context(), False),
+        ("49.9", "0.04", decimal.Context(prec=2), False),
+        ("49.99", "0.003", decimal.Context(prec=3, rounding=decimal.ROUND_FLOOR), False),
+        ("49.99", "0.003", decimal.Context(prec=3, traps=[decimal.Inexact]), False),
+    ],
+    ids=["exact-cap-default", "exact-cap-prec2", "exact-cap-sum-prec2", "cent-over-default",
+         "tiny-over-default-prec28", "total-50.10-prec2", "total-50.005-floor-prec3",
+         "total-50.005-inexact-trapped-prec3"],
+)
+
+
+@CAP_CONTEXT_CASES
+def test_c7_cap_decision_is_exact_whatever_the_ambient_decimal_context(
+    tmp_path: Path, fixed: str, rate: str, context: decimal.Context, accepted: bool
+) -> None:
+    """SCAFFOLDING at red: Budget / Rates.parse raise NotImplementedError. C6 refuses when the
+    MATHEMATICAL fixed + reservations + worst case exceeds the cap; the caller's Decimal context
+    (precision, rounding, traps) never changes the decision. Under the ambient context, each at
+    its own step: bound() and worst_case() are exact; an over-cap reservation is refused "cap"
+    with no ledger line, no recorded reservation and the lock released; exactly the cap is
+    accepted and recorded at the exact worst case."""
+    worst = _EXACT.multiply(Decimal(rate), 5)
+    assert (_EXACT.add(Decimal(fixed), worst) <= CAP) == accepted  # the case is what it claims
+    ledger, lock = _paths(tmp_path)
+    with decimal.localcontext(context):
+        rates = _rates({"platform": Decimal(rate)}, fixed)
+        b = _budget(tmp_path, rates)
+        assert b.bound() == Decimal(fixed)
+        assert b.worst_case() == worst
+        if accepted:
+            r = b.reserve("r0")
+            assert r.state == ReservationState.RESERVED
+            assert r.worst_case == worst
+            assert len(_ledger_lines(tmp_path)) == 1
+            assert lock.exists()
+        else:
+            with pytest.raises(BudgetRefused) as exc:
+                b.reserve("r0")
+            assert exc.value.reason == "cap"
+            assert not ledger.exists() or _ledger_lines(tmp_path) == []
+            assert not lock.exists(), "a refused reservation must not leave the lock held"
+            assert b.reservations() == []
+    assert decimal.getcontext().prec == 28, "the test must not leak its context"
+
+
+def test_c7_accumulated_reservations_and_reload_are_exact_at_low_precision(
+    tmp_path: Path,
+) -> None:
+    """SCAFFOLDING at red: Budget / Rates.parse raise NotImplementedError. Under an ambient
+    context of precision 3 (ROUND_HALF_EVEN): fixed 45.0 and worst case 5 x 0.201 = 1.005.
+    Each step asserts the exact running bound (45 + n x 1.005) and the exact recorded worst case
+    "1.005" in the ledger; after four completed reservations the bound is 49.020 and a fifth
+    (mathematically 50.025) is refused "cap" with no new line and the lock released. A reloaded
+    instance under the same context reports the same exact bound and refuses the same way."""
+    ledger, lock = _paths(tmp_path)
+    with decimal.localcontext(decimal.Context(prec=3)):
+        rates = _rates({"platform": Decimal("0.201")}, "45.0")
+        b = _budget(tmp_path, rates)
+        assert b.worst_case() == Decimal("1.005")
+        for i in range(4):
+            r = b.reserve(f"r{i}")
+            assert r.worst_case == Decimal("1.005")
+            running = _EXACT.add(Decimal("45.0"), _EXACT.multiply(i + 1, Decimal("1.005")))
+            assert b.bound() == running
+            b.complete(f"r{i}", Decimal("0"))
+            assert json.loads(_ledger_lines(tmp_path)[-1])["worst_case"] == "1.005"
+        assert b.bound() == Decimal("49.020")
+        lines_before = _ledger_lines(tmp_path)
+        with pytest.raises(BudgetRefused) as exc:
+            b.reserve("r4")
+        assert exc.value.reason == "cap"
+        assert _ledger_lines(tmp_path) == lines_before
+        assert not lock.exists()
+        reloaded = _budget(tmp_path, rates)
+        assert reloaded.bound() == Decimal("49.020")
+        with pytest.raises(BudgetRefused) as exc2:
+            reloaded.reserve("r4")
+        assert exc2.value.reason == "cap"
+        assert _ledger_lines(tmp_path) == lines_before
+        assert not lock.exists()
