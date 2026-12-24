@@ -31,6 +31,11 @@ C7  v1r29 (Codex 68b10df8 R2): the cap decision is exact whatever the caller's D
     with ROUND_FLOOR or a trapped Inexact), exactly the cap is accepted, and bound() and
     worst_case() are exact; accumulated reservations and a reload stay exact at precision 3.
     Red: SCAFFOLDING.
+C7b v1r30 (Codex c31db959 R2): the cap boundary is exact for operands wider than any fixed
+    internal precision (scales 1E-110, 1E-1000, 1E-3000): exactly 50 is accepted and
+    50 + 1E-k refused, by an independent Fraction oracle, under default and precision-2
+    ambient contexts; an exact-cap total reached through accumulation and reload is accepted
+    and the next is refused. Red: SCAFFOLDING.
 C6d Durability (review F1 on d9d47dc; the durability rule in vbc_budget's module docstring).
     The ledger `write` and `fsync` seams are injected (IORecorder); the lock file is observed on
     the filesystem at every write and fsync. reserve: lock created < write(full RESERVED line)
@@ -137,6 +142,7 @@ import stat
 import threading
 from collections.abc import Callable
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -2660,3 +2666,117 @@ def test_c7_accumulated_reservations_and_reload_are_exact_at_low_precision(
         assert exc2.value.reason == "cap"
         assert _ledger_lines(tmp_path) == lines_before
         assert not lock.exists()
+
+
+# ---------------------------------------------------------------- C7b (v1r30, Codex c31db959 R2)
+
+#: Operands are built in this wide exact context (both traps set, so construction never
+#: rounds), then used OUTSIDE it; the oracle below is an independent Fraction computation.
+_WIDE = decimal.Context(prec=5000, traps=[decimal.Inexact, decimal.Rounded])
+
+
+def _near(base: str, delta: str, sign: int) -> str:
+    """format(base + sign x delta, "f"), computed exactly in `_WIDE`."""
+    op = _WIDE.add if sign > 0 else _WIDE.subtract
+    return format(op(Decimal(base), Decimal(delta)), "f")
+
+
+#: (fixed, per-minute rate, ambient context, accepted). The mathematical total is
+#: fixed + 5 x rate. At scale 1E-110 the operands exceed cb0e135's 100-digit internal
+#: precision; at 1E-1000 and 1E-3000 they exceed any small fixed precision bump.
+HIGH_PRECISION_CASES = pytest.mark.parametrize(
+    ("fixed", "rate", "context", "accepted"),
+    [
+        (_near("49", "5E-110", 1), _near("0.2", "1E-110", -1), decimal.Context(), True),
+        (_near("49", "6E-110", 1), _near("0.2", "1E-110", -1), decimal.Context(), False),
+        (_near("49", "4E-110", 1), _near("0.2", "1E-110", -1), decimal.Context(), True),
+        (_near("49", "5E-110", 1), _near("0.2", "1E-110", -1), decimal.Context(prec=2), True),
+        (_near("49", "6E-110", 1), _near("0.2", "1E-110", -1), decimal.Context(prec=2), False),
+        (_near("49", "5E-1000", 1), _near("0.2", "1E-1000", -1), decimal.Context(), True),
+        (_near("49", "6E-1000", 1), _near("0.2", "1E-1000", -1), decimal.Context(), False),
+        (_near("49", "5E-3000", 1), _near("0.2", "1E-3000", -1), decimal.Context(), True),
+        (_near("49", "6E-3000", 1), _near("0.2", "1E-3000", -1), decimal.Context(), False),
+    ],
+    ids=["hp110-exact-cap", "hp110-over-by-1e-110", "hp110-under-by-1e-110",
+         "hp110-exact-cap-prec2", "hp110-over-prec2", "hp1000-exact-cap", "hp1000-over",
+         "hp3000-exact-cap", "hp3000-over"],
+)
+
+
+def _fraction_total(fixed: str, rate: str) -> Fraction:
+    return Fraction(Decimal(fixed)) + 5 * Fraction(Decimal(rate))
+
+
+@HIGH_PRECISION_CASES
+def test_c7b_high_precision_cap_boundary_is_exact(
+    tmp_path: Path, fixed: str, rate: str, context: decimal.Context, accepted: bool
+) -> None:
+    """SCAFFOLDING at red: Budget / Rates.parse raise NotImplementedError. C6 at operands wider
+    than any fixed internal precision: exactly 50 is accepted and the neighbouring 50 + 1E-k is
+    refused, whatever the ambient context. The independent Fraction oracle first pins each
+    case (== 50, > 50 or < 50). Then, under the ambient context, each at its own step: bound()
+    and worst_case() equal the oracle exactly; an exact-cap or under-cap reservation is
+    accepted, recorded at the exact worst case (ledger string = format(worst, "f")) and holds
+    the lock; an over-cap one is refused "cap" with no ledger line and the lock released."""
+    total = _fraction_total(fixed, rate)
+    assert (total <= Fraction(CAP)) == accepted
+    worst_fraction = 5 * Fraction(Decimal(rate))
+    ledger, lock = _paths(tmp_path)
+    with decimal.localcontext(context):
+        rates = _rates({"platform": Decimal(rate)}, fixed)
+        b = _budget(tmp_path, rates)
+        assert Fraction(b.bound()) == Fraction(Decimal(fixed))
+        assert Fraction(b.worst_case()) == worst_fraction
+        if accepted:
+            r = b.reserve("r0")
+            assert r.state == ReservationState.RESERVED
+            assert Fraction(r.worst_case) == worst_fraction
+            lines = _ledger_lines(tmp_path)
+            assert len(lines) == 1
+            assert Fraction(Decimal(json.loads(lines[0])["worst_case"])) == worst_fraction
+            assert Fraction(b.bound()) == total
+            assert lock.exists()
+        else:
+            with pytest.raises(BudgetRefused) as exc:
+                b.reserve("r0")
+            assert exc.value.reason == "cap"
+            assert not ledger.exists() or _ledger_lines(tmp_path) == []
+            assert not lock.exists(), "a refused reservation must not leave the lock held"
+            assert b.reservations() == []
+    assert decimal.getcontext().prec == 28, "the test must not leak its context"
+
+
+def test_c7b_high_precision_exact_cap_through_accumulation_and_reload(tmp_path: Path) -> None:
+    """SCAFFOLDING at red: Budget / Rates.parse raise NotImplementedError. Rate 0.2 - 1E-110
+    (worst case 1 - 5E-110) and fixed 48 + 1E-109: two reservations reach EXACTLY 50 (Fraction
+    oracle). Each step: r0 accepted; completed at 0, it counts at its exact worst case; a
+    reloaded instance reads the same exact bound from the ledger strings; r1 (total exactly 50)
+    is accepted on the reloaded instance and the bound is exactly 50; after completing r1, a
+    second reload reports exactly 50 and r2 is refused "cap" with the ledger unchanged and the
+    lock released."""
+    rate = _near("0.2", "1E-110", -1)
+    fixed = _near("48", "1E-109", 1)
+    worst = 5 * Fraction(Decimal(rate))
+    assert Fraction(Decimal(fixed)) + 2 * worst == Fraction(CAP)
+    _, lock = _paths(tmp_path)
+    rates = _rates({"platform": Decimal(rate)}, fixed)
+    b = _budget(tmp_path, rates)
+    b.reserve("r0")
+    b.complete("r0", Decimal("0"))
+    assert Fraction(b.bound()) == Fraction(Decimal(fixed)) + worst
+    reloaded = _budget(tmp_path, rates)
+    assert Fraction(reloaded.bound()) == Fraction(Decimal(fixed)) + worst
+    r1 = reloaded.reserve("r1")
+    assert Fraction(r1.worst_case) == worst
+    assert Fraction(reloaded.bound()) == Fraction(CAP)
+    reloaded.complete("r1", Decimal("0"))
+    again = _budget(tmp_path, rates)
+    assert Fraction(again.bound()) == Fraction(CAP)
+    for line in _ledger_lines(tmp_path):
+        assert Fraction(Decimal(json.loads(line)["worst_case"])) == worst
+    lines_before = _ledger_lines(tmp_path)
+    with pytest.raises(BudgetRefused) as exc:
+        again.reserve("r2")
+    assert exc.value.reason == "cap"
+    assert _ledger_lines(tmp_path) == lines_before
+    assert not lock.exists()
