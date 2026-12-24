@@ -288,11 +288,13 @@ from dataclasses import dataclass
 from decimal import (
     MAX_EMAX,
     MIN_EMIN,
-    ROUND_CEILING,
     Context,
     Decimal,
     DivisionByZero,
+    Inexact,
     InvalidOperation,
+    Overflow,
+    Rounded,
     localcontext,
 )
 from enum import StrEnum
@@ -328,17 +330,6 @@ REFUSE_NOT_RESERVED: Final = "not_reserved"
 #: complete() / mark() by an instance that does not own the reservation, or whose lock is
 #: gone or replaced (rule G).
 REFUSE_NOT_OWNER: Final = "not_owner"
-
-#: Review 68b10df8 R2: every bound and worst-case computation runs in this private context, never
-#: in the caller's ambient one (whose precision, rounding or traps could understate a sum or raise).
-#: All operands are non-negative and the operations are + and x, so with ROUND_CEILING each result
-#: is >= its exact value: a computed total can only OVERSTATE the mathematical one, and the cap
-#: comparison can never accept an over-cap total. At 100 digits, amounts of ordinary precision are
-#: exact (so exactly CAP is still accepted); an operand needing more digits can only round UP, which
-#: may refuse (fail closed) but never accept above the cap. Overflow is not trapped: it rounds to
-#: Infinity, which exceeds CAP.
-_UPPER_BOUND: Final = Context(prec=100, rounding=ROUND_CEILING, Emax=MAX_EMAX, Emin=MIN_EMIN,
-                              traps=[InvalidOperation, DivisionByZero])
 
 #: The record schema's amount grammar (lead decision 2026-12-18).
 _AMOUNT_RE: Final = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
@@ -441,6 +432,32 @@ def _amount(value: object) -> Decimal:
     return amount
 
 
+def _exact_sum(terms: list[Decimal]) -> Decimal:
+    """The EXACT sum of finite, non-negative Decimal amounts (reviews 68b10df8 R2, c31db959).
+
+    Never uses the caller's ambient context (its precision, rounding or traps could understate a
+    sum or raise) and never a fixed precision (any fixed precision rounds some accepted operand,
+    and then either an over-cap total is accepted or an exact-cap total refused). The precision
+    is derived from the operands: every term is a multiple of 10**low (the smallest exponent)
+    and below 10**(high + 1) (the largest adjusted exponent), so the sum of n terms is a
+    multiple of 10**low below n * 10**(high + 1), which fits in high - low + 1 + len(str(n))
+    digits. Inexact and Rounded are trapped, so a computation that is not exact raises instead
+    of returning a rounded value. The size of the arithmetic is set by the digit positions of
+    the configured rates, the fixed charge and the recorded ledger amounts themselves."""
+    nonzero = [t for t in terms if t]
+    if not nonzero:
+        return Decimal(0)
+    high = max(t.adjusted() for t in nonzero)
+    low = min(int(t.as_tuple().exponent) for t in nonzero)
+    exact = Context(prec=high - low + 1 + len(str(len(nonzero))), Emax=MAX_EMAX, Emin=MIN_EMIN,
+                    traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
+    with localcontext(exact):
+        total = nonzero[0]
+        for term in nonzero[1:]:
+            total += term
+        return total
+
+
 def _render(amount: Decimal) -> str:
     """Writers render amounts with format(d, "f") (the grammar form; str() may give "5E+1")."""
     return format(amount, "f")
@@ -538,31 +555,30 @@ class Budget:
     # ------------------------------------------------------------------ read side
 
     def worst_case(self) -> Decimal:
-        """`WORST_CASE_MINUTES` x the sum of per-minute rates (in `_UPPER_BOUND`)."""
-        with localcontext(_UPPER_BOUND):
-            total = Decimal(0)
-            for rate in self._rates.per_minute.values():
-                assert rate is not None  # validated by the constructor
-                total += rate
-            return WORST_CASE_MINUTES * total
+        """`WORST_CASE_MINUTES` x the sum of per-minute rates, exactly (`_exact_sum` over
+        `WORST_CASE_MINUTES` copies of each rate)."""
+        terms: list[Decimal] = []
+        for rate in self._rates.per_minute.values():
+            assert rate is not None  # validated by the constructor
+            terms.extend([rate] * int(WORST_CASE_MINUTES))
+        return _exact_sum(terms)
 
     def bound(self) -> Decimal:
-        """Fixed charges plus every recorded reservation, as in C6 (without a new one), in
-        `_UPPER_BOUND`; raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
+        """Fixed charges plus every recorded reservation, as in C6 (without a new one), exactly
+        (`_exact_sum`); raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
         self._check_torn()
-        with localcontext(_UPPER_BOUND):
-            total = self._rates.fixed
-            for r in self._rows.values():
-                if r.state == ReservationState.COMPLETED and r.final_cost is not None:
-                    total += max(r.worst_case, r.final_cost)
-                else:
-                    total += r.worst_case
-            return total
+        terms = [self._rates.fixed]
+        for r in self._rows.values():
+            if r.state == ReservationState.COMPLETED and r.final_cost is not None:
+                terms.append(max(r.worst_case, r.final_cost))
+            else:
+                terms.append(r.worst_case)
+        return _exact_sum(terms)
 
     def _over_cap(self) -> bool:
-        """C6: the bound plus the new reservation's worst case exceeds CAP (in `_UPPER_BOUND`)."""
-        with localcontext(_UPPER_BOUND):
-            return self.bound() + self.worst_case() > CAP
+        """C6: the bound plus the new reservation's worst case exceeds CAP, compared exactly
+        (Decimal comparison is exact in every context)."""
+        return _exact_sum([self.bound(), self.worst_case()]) > CAP
 
     def reservations(self) -> list[Reservation]:
         """Recorded reservations; on a torn ledger only those of the complete valid records
