@@ -879,6 +879,67 @@ VBC_INSTALLED_STATE_PROFILES: Final = MappingProxyType({
     mid: _profile(name, "volatile", _grantee(name)) for mid, name, _body in GATEWAYS})
 assert len(VBC_TENANT_MIGRATIONS) == VBC_TARGET - BASELINE_TARGET
 
-__all__ = ["CONTROLLED_GATEWAYS", "CONTROLLED_ROLE", "GATEWAYS", "GATEWAY_NAMES",
-           "SCHEMA_MIGRATION_ID", "SKELETON_MESSAGE", "T239_SQL",
-           "TABLES", "VBC_INSTALLED_STATE_PROFILES", "VBC_TARGET", "VBC_TENANT_MIGRATIONS"]
+# --- G-OPS CP-H (plan v1r3 section 3.2, Codex ALIGN 2dab45a3): forward units t253 / t254 ---------
+#
+# Composed only with `include_vbc_ops` (on top of `include_vbc`); t239..t252 are unchanged, so a
+# t252 install stays distinguishable and the M01 runner can move it forward to t254.
+# - t253 `m05_vbc_ending_since` (migrator SQL): `m05_vbc_calls.ending_since`, the time of the
+#   row's FIRST transition into ENDING (t242's `v_now`, written as `updated_at` at the
+#   transition), kept by the BEFORE INSERT OR UPDATE trigger `m05_vbc_calls_ending_since`:
+#   INSERT: `updated_at` when the row is inserted ENDING, else NULL (a supplied value is
+#   overwritten); UPDATE: an existing value is kept; BOUND -> ENDING sets `NEW.updated_at`;
+#   anything else keeps `OLD.ending_since` (so a pre-existing ENDING row keeps NULL: unknown).
+# - t254 `m05_vbc_health` (typed SECURITY DEFINER STABLE gateway, EXECUTE to the runtime only):
+#   keys exactly {provider, org_id, clinic_id, now}; returns {"ending_aged",
+#   "ending_since_unknown", "recovery_pending_aged", "threshold_s": 600, "as_of"} for the
+#   (provider, org, clinic): ENDING with ending_since <= now - 600 s; ENDING with ending_since
+#   NULL; RECOVERY_PENDING with created_at <= now - 600 s (whole-row age while pending).
+# RED SKELETON: the trigger function returns NEW unchanged and t254 raises the skeleton error.
+
+OPS_SCHEMA_MIGRATION_ID: Final = "t253_m05_vbc_ending_since"
+HEALTH_GATEWAY: Final = "m05_vbc_health"
+HEALTH_MIGRATION_ID: Final = "t254_m05_vbc_health"
+VBC_OPS_TARGET: Final = 254
+HEALTH_THRESHOLD_S: Final = 600
+HEALTH_KEYS: Final = ("ending_aged", "ending_since_unknown", "recovery_pending_aged",
+                      "threshold_s", "as_of")
+ENDING_SINCE_TRIGGER: Final = "m05_vbc_calls_ending_since"
+ENDING_SINCE_FUNCTION: Final = "vbc_ending_since"
+
+_ENDING_SINCE_BODY: Final = r"""
+BEGIN
+    RETURN NEW;
+END;
+"""
+
+T253_SQL: Final = r"""
+-- t253:step:column
+ALTER TABLE {schema}.m05_vbc_calls ADD COLUMN ending_since timestamptz;
+
+-- t253:step:trigger
+CREATE FUNCTION {schema}.vbc_ending_since() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER
+    SET search_path = pg_catalog, {schema}, pg_temp
+    AS $body$""" + _ENDING_SINCE_BODY + r"""$body$;
+REVOKE ALL ON FUNCTION {schema}.vbc_ending_since() FROM PUBLIC;
+CREATE TRIGGER m05_vbc_calls_ending_since
+    BEFORE INSERT OR UPDATE ON {schema}.m05_vbc_calls
+    FOR EACH ROW EXECUTE FUNCTION {schema}.vbc_ending_since();
+"""
+
+_HEALTH_BODY: Final = _SKELETON_BODY
+
+VBC_OPS_TENANT_MIGRATIONS: Final[UnitDefinitions] = MappingProxyType({
+    OPS_SCHEMA_MIGRATION_ID: T253_SQL,
+    HEALTH_MIGRATION_ID: _definition(HEALTH_GATEWAY, "stable", _HEALTH_BODY, RUNTIME_ROLE),
+})
+VBC_OPS_INSTALLED_STATE_PROFILES: Final = MappingProxyType({
+    HEALTH_MIGRATION_ID: _profile(HEALTH_GATEWAY, "stable", RUNTIME_ROLE)})
+assert len(VBC_OPS_TENANT_MIGRATIONS) == VBC_OPS_TARGET - VBC_TARGET
+
+__all__ = ["CONTROLLED_GATEWAYS", "CONTROLLED_ROLE", "ENDING_SINCE_FUNCTION",
+           "ENDING_SINCE_TRIGGER", "GATEWAYS", "GATEWAY_NAMES", "HEALTH_GATEWAY", "HEALTH_KEYS",
+           "HEALTH_MIGRATION_ID", "HEALTH_THRESHOLD_S", "OPS_SCHEMA_MIGRATION_ID",
+           "SCHEMA_MIGRATION_ID", "SKELETON_MESSAGE", "T239_SQL", "T253_SQL",
+           "TABLES", "VBC_INSTALLED_STATE_PROFILES", "VBC_OPS_INSTALLED_STATE_PROFILES",
+           "VBC_OPS_TARGET", "VBC_OPS_TENANT_MIGRATIONS", "VBC_TARGET", "VBC_TENANT_MIGRATIONS"]

@@ -174,6 +174,10 @@ from psycopg import sql
 from haloflow.m05.vbc_contract import PAUSE_POINTS, VBC_SKELETON
 
 VBC_TARGET: Final = 252
+#: G-OPS CP-H (plan v1r3 3.2): t253 ending_since + t254 health, composed with include_vbc_ops
+VBC_OPS_TARGET: Final = 254
+#: H7 (declared amendment): VBC_TEST_TARGET=254 runs every P1a vbc DB row on a t254 install
+TEST_TARGET_ENV: Final = "VBC_TEST_TARGET"
 SKELETON: Final = VBC_SKELETON
 
 
@@ -189,6 +193,21 @@ def vbc_catalog() -> Any:
 
     return build_synthetic_catalog(**z._flags(), include_d3c3=True,  # noqa: SLF001
                                    include_vb1=True, include_vbc=True)
+
+
+def vbc_ops_registry() -> Any:
+    from haloflow.synthetic.composition import build_synthetic_registry
+
+    return build_synthetic_registry(**z._flags(), include_d3c3=True,  # noqa: SLF001
+                                    include_hx1=True, include_vb1=True, include_vbc=True,
+                                    include_vbc_ops=True)
+
+
+def vbc_ops_catalog() -> Any:
+    from haloflow.synthetic.composition import build_synthetic_catalog
+
+    return build_synthetic_catalog(**z._flags(), include_d3c3=True,  # noqa: SLF001
+                                   include_vb1=True, include_vbc=True, include_vbc_ops=True)
 
 
 class VbcInstall(v.VB1Install):
@@ -218,10 +237,11 @@ class VbcInstall(v.VB1Install):
                 from haloflow.m05.av_extract_units import D3C2_TEST_PROFILE_SQL
                 from haloflow.m05.av_staff_units import D3C_TEST_PROFILE_SQL
 
-                registry = vbc_registry()
-                assert int(registry.target_version) == VBC_TARGET, registry.target_version
+                registry = self.runtime_registry()
+                target = self.runtime_target
+                assert int(registry.target_version) == target, registry.target_version
                 m02_support.provision_sync(self.ids, registry, self.tenant,
-                                           supported=frozenset({VBC_TARGET}),
+                                           supported=frozenset({target}),
                                            manifest=staff_manifest())
                 sa.admin(self, sa.SA_TEST_PROFILE_SQL.format(schema=self.schema))
                 sa.admin(self, si.si_test_profile_sql().format(schema=self.schema))
@@ -240,19 +260,61 @@ class VbcInstall(v.VB1Install):
                 + (f" ({code})" if code else "")) from self._error
 
 
+class VbcOpsInstall(VbcInstall):
+    """A synthetic tenant PROVISIONED at the G-OPS target (t254: t252 plus t253 / t254)."""
+
+    @property
+    def runtime_target(self) -> int:
+        return int(vbc_ops_registry().target_version)
+
+    def runtime_registry(self) -> Any:
+        return vbc_ops_registry()
+
+    def runtime_catalog(self) -> Any:
+        return vbc_ops_catalog()
+
+
 def t_vbc_install(request: Any, ids: m02_support.Identities,
                   reset: Callable[[tuple[str, str]], None], label: str = "",
-                  profile: str = "athena-sim") -> Iterator[VbcInstall]:
+                  profile: str = "athena-sim", *,
+                  ops: bool | None = None) -> Iterator[VbcInstall]:
+    """A fresh install per row. `ops=None` follows TEST_TARGET_ENV (H7: "254" -> t254), True
+    forces t254, False forces t252."""
+    import os
+
     tenant = m02_support.tenant_for(f"{request.module.__name__}:{label}:{request.node.name}")
     reset(tenant)
+    use_ops = (os.environ.get(TEST_TARGET_ENV) == str(VBC_OPS_TARGET)) if ops is None else ops
     try:
-        inst = VbcInstall(ids, tenant)
+        inst: VbcInstall = VbcOpsInstall(ids, tenant) if use_ops else VbcInstall(ids, tenant)
         inst.profile = profile
         inst.require()
-        assert h.recorded_version(inst) == VBC_TARGET, h.recorded_version(inst)
+        assert h.recorded_version(inst) == inst.runtime_target, h.recorded_version(inst)
         yield inst
     finally:
         reset(tenant)
+
+
+def upgrade_to_ops(inst: Any) -> None:
+    """The M01 runner + lifecycle upgrade t252 -> t254 of a VbcInstall (H4)."""
+    from staff_support import staff_manifest
+
+    from haloflow.m01.provisioning import TenantMigrationRunner
+    from haloflow.m01.provisioning.upgrader import TenantUpgrader, UpgradeRequest
+
+    registry = vbc_ops_registry()
+    migrator = m02_support._connection_factory(inst.ids.logins[sa.MIGRATOR])  # noqa: SLF001
+    runner = TenantMigrationRunner(migrator, registry, manifest=staff_manifest())
+    asyncio.run(runner.apply(tenant_id=inst.tenant_id, schema_key=inst.schema))
+    upgrader = TenantUpgrader(
+        m02_support._connection_factory(inst.ids.logins["haloflow_provisioner"]),  # noqa: SLF001
+        migrator, runner, supported_schema_versions=frozenset({VBC_OPS_TARGET}),
+        manifest=staff_manifest())
+    outcome = asyncio.run(upgrader.upgrade(UpgradeRequest(
+        tenant_id=inst.tenant_id, schema_key=inst.schema, actor_id="vbc-h4",
+        execution_id=uuid.uuid4())))
+    assert (outcome.from_version, outcome.to_version, outcome.published) == (
+        VBC_TARGET, VBC_OPS_TARGET, True), outcome
 
 
 def gw(inst: Any, name: str, command: dict[str, Any], *, rollback: bool = False) -> dict[str, Any]:
