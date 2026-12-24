@@ -285,7 +285,16 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_CEILING,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    localcontext,
+)
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, NoReturn
@@ -319,6 +328,17 @@ REFUSE_NOT_RESERVED: Final = "not_reserved"
 #: complete() / mark() by an instance that does not own the reservation, or whose lock is
 #: gone or replaced (rule G).
 REFUSE_NOT_OWNER: Final = "not_owner"
+
+#: Review 68b10df8 R2: every bound and worst-case computation runs in this private context, never
+#: in the caller's ambient one (whose precision, rounding or traps could understate a sum or raise).
+#: All operands are non-negative and the operations are + and x, so with ROUND_CEILING each result
+#: is >= its exact value: a computed total can only OVERSTATE the mathematical one, and the cap
+#: comparison can never accept an over-cap total. At 100 digits, amounts of ordinary precision are
+#: exact (so exactly CAP is still accepted); an operand needing more digits can only round UP, which
+#: may refuse (fail closed) but never accept above the cap. Overflow is not trapped: it rounds to
+#: Infinity, which exceeds CAP.
+_UPPER_BOUND: Final = Context(prec=100, rounding=ROUND_CEILING, Emax=MAX_EMAX, Emin=MIN_EMIN,
+                              traps=[InvalidOperation, DivisionByZero])
 
 #: The record schema's amount grammar (lead decision 2026-12-18).
 _AMOUNT_RE: Final = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
@@ -518,24 +538,31 @@ class Budget:
     # ------------------------------------------------------------------ read side
 
     def worst_case(self) -> Decimal:
-        """`WORST_CASE_MINUTES` x the sum of per-minute rates."""
-        total = Decimal(0)
-        for rate in self._rates.per_minute.values():
-            assert rate is not None  # validated by the constructor
-            total += rate
-        return WORST_CASE_MINUTES * total
+        """`WORST_CASE_MINUTES` x the sum of per-minute rates (in `_UPPER_BOUND`)."""
+        with localcontext(_UPPER_BOUND):
+            total = Decimal(0)
+            for rate in self._rates.per_minute.values():
+                assert rate is not None  # validated by the constructor
+                total += rate
+            return WORST_CASE_MINUTES * total
 
     def bound(self) -> Decimal:
-        """Fixed charges plus every recorded reservation, as in C6 (without a new one);
-        raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
+        """Fixed charges plus every recorded reservation, as in C6 (without a new one), in
+        `_UPPER_BOUND`; raises BudgetRefused(REFUSE_LEDGER_TORN) on a torn ledger (rule B)."""
         self._check_torn()
-        total = self._rates.fixed
-        for r in self._rows.values():
-            if r.state == ReservationState.COMPLETED and r.final_cost is not None:
-                total += max(r.worst_case, r.final_cost)
-            else:
-                total += r.worst_case
-        return total
+        with localcontext(_UPPER_BOUND):
+            total = self._rates.fixed
+            for r in self._rows.values():
+                if r.state == ReservationState.COMPLETED and r.final_cost is not None:
+                    total += max(r.worst_case, r.final_cost)
+                else:
+                    total += r.worst_case
+            return total
+
+    def _over_cap(self) -> bool:
+        """C6: the bound plus the new reservation's worst case exceeds CAP (in `_UPPER_BOUND`)."""
+        with localcontext(_UPPER_BOUND):
+            return self.bound() + self.worst_case() > CAP
 
     def reservations(self) -> list[Reservation]:
         """Recorded reservations; on a torn ledger only those of the complete valid records
@@ -586,7 +613,7 @@ class Budget:
                 raise BudgetRefused(REFUSE_DUPLICATE_ID)
             if len(self._rows) >= MAX_CALLS:
                 raise BudgetRefused(REFUSE_COUNT)
-            if self.bound() + self.worst_case() > CAP:
+            if self._over_cap():
                 raise BudgetRefused(REFUSE_CAP)
         except BaseException:
             os.unlink(self._lock)

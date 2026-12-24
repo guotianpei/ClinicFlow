@@ -509,8 +509,16 @@ class ProbeRunner:
 
     # ------------------------------------------------------------ reads
 
+    # Every request is sent with follow_redirects=False whatever the injected client's policy
+    # (review 68b10df8 R1): the target checks bind the ACTUAL requests, so a 3xx is never followed
+    # off the Preview host/practice. A redirected read raises on raise_for_status; a redirected
+    # booking or cancel PUT is an uncertain write (RESULT_UNKNOWN / CANCEL_UNKNOWN), never resent.
+
     def _get(self, url: str, params: Mapping[str, str] | None = None) -> httpx.Response:
-        return self._client.get(url, params=params)
+        return self._client.get(url, params=params, follow_redirects=False)
+
+    def _put(self, url: str, data: Mapping[str, str] | None = None) -> httpx.Response:
+        return self._client.put(url, data=data, follow_redirects=False)
 
     def read_patient(self, patient_id: str) -> object:
         """GET patients/{patient_id}; allowlisted, `ID_PATTERN` id only; records masked."""
@@ -683,7 +691,7 @@ class ProbeRunner:
                 "appointmenttypeid": probe.appointment_type_id}
         response: httpx.Response | None
         try:
-            response = self._client.put(url, data=form)
+            response = self._put(url, data=form)
         except httpx.HTTPError:
             response = None  # lost reply: an appointment may or may not exist
         body: object = None
@@ -748,7 +756,7 @@ class ProbeRunner:
         url = self._url(practice, "appointments", appointment_id, "cancel")
         response: httpx.Response | None
         try:
-            response = self._client.put(url)
+            response = self._put(url)
         except httpx.HTTPError:
             response = None
         body: object = None
