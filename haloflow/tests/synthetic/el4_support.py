@@ -201,11 +201,13 @@ CANARY: Final[dict[str, str]] = {
 RETRY_DELAY_S: Final = 120.0
 
 FIXTURES: Final = Path(__file__).parent / "fixtures"
-# Codex codex_e4-red-v1-review.md finding 1: the GENUINE pre-E4 writer (3a8b884 synthetic
-# package, frozen and blob-verified by the child), run in a fresh process.
-PRE_E4_ZIP: Final = FIXTURES / "el4_3a8b884_synthetic.zip"
-PRE_E4_ZIP_SHA256: Final = "5cfe225cfa5d29efc1f3e18e3a486b22fb7690d311d7118bce88ce9d19345e21"
-PRE_E4_CHILD: Final = Path(__file__).parent / "el4_legacy_child.py"
+# Codex codex_e4-red-v1-review.md finding 1: the GENUINE pre-E4 writer, run in a fresh process.
+# VBC P1a v1r25 (Codex codex_b2-legacy-fixture-ruling-2026-12-22.md): HERMETIC - the complete
+# 3a8b884 `haloflow/src/haloflow/` + `haloflow/alembic/` closure (b3a_support.HermeticFixture).
+PRE_E4: Final = b3.HermeticFixture(
+    "el4_3a8b884_hermetic", "3a8b884313fec1dbec1c3eb5f16908e7e0104664",
+    "3d855c06bd665b568355758a1d37681e1070ca818d1e6546db516674bfb6bed3",
+    "b4c2fd0b3b3f5ffcc8483926ebc64c6b7a1a69d453f20e071a1588eebbe414e8", "009", "EL4LEGACY")
 PRE_E4_STATE: Final = FIXTURES / "el4_pre_e4_state.json"
 REPO: Final = s.HALOFLOW.parent
 SCENARIO_DIR: Final = s.SRC / "haloflow" / "synthetic" / "scenarios"
@@ -231,22 +233,9 @@ def install(c: s.PgCluster, tmp_path: Path, profile: str | None) -> b3.Install:
 
 
 def pre_e4_run(env: dict[str, str], tmp: Path, action: str) -> dict[str, Any]:
-    """Run the frozen 3a8b884 installer (`init` | `status`) in a fresh isolated process."""
-    import hashlib
-    import os
-    import subprocess
-    import sys
-
-    assert hashlib.sha256(PRE_E4_ZIP.read_bytes()).hexdigest() == PRE_E4_ZIP_SHA256
-    payload = json.dumps({"zip": str(PRE_E4_ZIP), "extract_to": str(tmp / f"pre-e4-{action}"),
-                          "alembic": str(s.HALOFLOW / "alembic"), "environ": env,
-                          "action": action})
-    p = subprocess.run([sys.executable, "-I", str(PRE_E4_CHILD), payload], capture_output=True,
-                       text=True, timeout=900, env={"PATH": os.environ.get("PATH", "")},
-                       check=False)
-    lines = [ln for ln in p.stdout.splitlines() if ln.startswith("EL4LEGACY ")]
-    assert lines, p.stdout[-2000:] + p.stderr[-2000:]
-    return dict(json.loads(lines[-1][len("EL4LEGACY "):]))
+    """Run the frozen 3a8b884 installer (`init` | `status`) in a fresh isolated process
+    (hermetic fixture; origins asserted by b3a_support.hermetic_run)."""
+    return b3.hermetic_run(PRE_E4, env, tmp, action)
 
 
 def pre_e4_install(c: s.PgCluster, tmp_path: Path) -> b3.Install:

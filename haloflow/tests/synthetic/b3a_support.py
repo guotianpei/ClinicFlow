@@ -582,25 +582,75 @@ def sj_flow(inst: Install, *, resolve: bool = True) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------- legacy B2
 
-LEGACY_ZIP: Final = HERE / "fixtures" / "b2_e05bc51_synthetic.zip"
-LEGACY_ZIP_SHA256: Final = "88d509b20a0aaab4c60295b2570632a1345fe8807b7228926b175a5641bfa1ca"
-LEGACY_CHILD: Final = HERE / "b3a_legacy_child.py"
+@dataclass(frozen=True)
+class HermeticFixture:
+    """A HERMETIC historical installer (VBC P1a v1r25, Codex
+    codex_b2-legacy-fixture-ruling-2026-12-22.md): the complete `haloflow/src/haloflow/` and
+    `haloflow/alembic/` closure of `commit`, built by scripts/build_legacy_fixtures.py and run by
+    legacy_hermetic_child.py. Both files' sha256 are pinned here; the child verifies the file set
+    and every blob against the manifest."""
+
+    name: str
+    commit: str
+    zip_sha256: str
+    manifest_sha256: str
+    alembic_head: str
+    tag: str
+
+    @property
+    def zip(self) -> Path:
+        return HERE / "fixtures" / f"{self.name}.zip"
+
+    @property
+    def manifest(self) -> Path:
+        return HERE / "fixtures" / f"{self.name}.manifest.json"
+
+
+HERMETIC_CHILD: Final = HERE / "legacy_hermetic_child.py"
+E05BC51: Final = HermeticFixture(
+    "b2_e05bc51_hermetic", "e05bc51049ae53a67e5fb1cba8c7d20ac2e6f5e7",
+    "89cc953d464e1398e822848404b695e119017a1a2930b1efe1a602e6c598bbbe",
+    "07786ff3c6f06e31a148d923e38f333988273eb299ca772cd23ff78b23a3dd48", "009", "B3LEGACY")
+
+
+def hermetic_run(fx: HermeticFixture, env: dict[str, str], tmp: Path,
+                 action: str) -> dict[str, Any]:
+    """Run the historical installer `fx` (`init` | `status`) in a fresh `python -I` process.
+    Asserts the child's import origins: every loaded `haloflow` module from the extracted
+    historical tree, the historical Alembic head, the manifest's commit; prints the origin
+    record (kept in the row's captured output)."""
+    import hashlib
+
+    assert hashlib.sha256(fx.zip.read_bytes()).hexdigest() == fx.zip_sha256, fx.name
+    assert hashlib.sha256(fx.manifest.read_bytes()).hexdigest() == fx.manifest_sha256, fx.name
+    n = sum(1 for _ in tmp.glob(f"{fx.name}-{action}-*"))
+    dest = tmp / f"{fx.name}-{action}-{n}"
+    payload = json.dumps({"zip": str(fx.zip), "manifest": str(fx.manifest),
+                          "extract_to": str(dest), "environ": env, "action": action,
+                          "tag": fx.tag})
+    p = subprocess.run([sys.executable, "-I", str(HERMETIC_CHILD), payload],
+                       capture_output=True, text=True, timeout=900, check=False,
+                       env={"PATH": os.environ.get("PATH", "")})
+    origin_lines = [ln for ln in p.stdout.splitlines() if ln.startswith(f"{fx.tag}ORIGIN ")]
+    lines = [ln for ln in p.stdout.splitlines() if ln.startswith(f"{fx.tag} ")]
+    assert lines and origin_lines, p.stdout[-2000:] + p.stderr[-2000:]
+    origin = json.loads(origin_lines[-1][len(f"{fx.tag}ORIGIN "):])
+    out = dict(json.loads(lines[-1][len(f"{fx.tag} "):]))
+    print(f"{fx.tag} {action} origin {json.dumps(origin, sort_keys=True)}")
+    print(f"{fx.tag} {action} result {json.dumps(out, sort_keys=True)}")
+    root = dest.resolve()
+    assert origin.get("commit") == fx.commit, (origin, out)
+    assert origin["foreign_modules"] == [] and origin["haloflow_modules"] > 1, origin
+    assert Path(origin["haloflow"]).resolve().is_relative_to(root), origin
+    assert Path(origin["provision"]).resolve().is_relative_to(root), origin
+    assert origin["alembic_head"] == fx.alembic_head, origin
+    assert origin["flags_isolated"] is True, origin
+    return out
 
 
 def legacy_run(env: dict[str, str], tmp: Path, action: str) -> dict[str, Any]:
-    """Run the GENUINE e05bc51 installer (frozen fixture, blob-verified) in a fresh process."""
-    import hashlib
-
-    assert hashlib.sha256(LEGACY_ZIP.read_bytes()).hexdigest() == LEGACY_ZIP_SHA256
-    payload = json.dumps({"zip": str(LEGACY_ZIP), "extract_to": str(tmp / f"e05-{action}"),
-                          "alembic": str(s.HALOFLOW / "alembic"), "environ": env,
-                          "action": action})
-    p = subprocess.run([sys.executable, "-I", str(LEGACY_CHILD), payload], capture_output=True,
-                       text=True, timeout=900,
-                       env={"PATH": os.environ.get("PATH", "")})
-    lines = [ln for ln in p.stdout.splitlines() if ln.startswith("B3LEGACY ")]
-    assert lines, p.stdout[-2000:] + p.stderr[-2000:]
-    return dict(json.loads(lines[-1][len("B3LEGACY "):]))
+    """Run the GENUINE e05bc51 installer (hermetic fixture, blob-verified) in a fresh process."""
+    return hermetic_run(E05BC51, env, tmp, action)
 
 
 def legacy_install(c: s.PgCluster, tmp_path: Path) -> Install:

@@ -249,21 +249,58 @@ def owned_roles(state: Mapping[str, Any], group_roles: frozenset[str]) -> list[s
 
 def _substitutions(state: Mapping[str, Any],
                    verifiers: Mapping[str, str]) -> list[tuple[str, str]]:
+    """The view-wide substitutions: intent values that carry a fixed non-hex frame
+    (`tenant_<n16>`, `clinic-syn-<n8>`, `SYN-<n8>`, `syn-support-<n8>`, the login role names) or
+    are hash-derived from the nonce (uuid5 ids, decision ref, verifier digests). VBC P1a V26e:
+    the frameless values the install draws or reads directly - the nonce, the target database
+    name and the intent window - are NOT substituted view-wide; they are normalised only in
+    their measured intent contexts (`_norm_database`, `_CLOCK_COLUMNS`), because a
+    legal value can equal deterministic text (a nonce equal to a checksum window, an install
+    second equal to a seeded timestamp)."""
     nonce = str(state["nonce"])
     base = uuid.UUID(nonce)
-    subs: list[tuple[str, str]] = [(nonce, "<NONCE>"), (str(state["schema_key"]), "<SCHEMA>"),
+    subs: list[tuple[str, str]] = [(str(state["schema_key"]), "<SCHEMA>"),
                                    (str(state["tenant_id"]), "<TENANT>")]
     for name in ("staff", "activation", "staff-first-admin", "staff-access-read",
                  "staff-access-act", "staff-execution", "provision", "support-grant"):
         subs.append((str(uuid.uuid5(base, name)), f"<U:{name}>"))
     sup = state["support"]
-    subs += [(str(sup["decision_ref"]), "<DREF>"), (str(sup["starts_at"]), "<STARTS>"),
-             (str(sup["expires_at"]), "<EXPIRES>"), (str(state["ticket_reference"]), "<TICKET>"),
+    subs += [(str(sup["decision_ref"]), "<DREF>"), (str(state["ticket_reference"]), "<TICKET>"),
              (str(sup["actor_id"]), "<SUPPORT_ACTOR>")]
     subs += [(digest, f"<VERIFIER:{suffix}>") for suffix, digest in verifiers.items()]
-    subs.append((str(state["target"]), "<TARGETDB>"))
-    subs.append((nonce[:8], "<N8>"))
+    # VBC P1a V25a/V26a: n8 is normalised ONLY in the install's own login role names (its one
+    # remaining intent-derived form), never as a bare 8-hex string: n8 may equal deterministic
+    # text, inside a token (a ledger checksum, CI 51174207528) or as a whole token (the fixed
+    # workload ids 00000000-..., Codex 82c11d6c). Longest name first.
+    for suffix, login in sorted(state["logins"].items(), key=lambda kv: -len(kv[1]["role"])):
+        subs.append((str(login["role"]), f"haloflow_syn_<N8>_{suffix}"))
     return subs
+
+
+def _norm_database(row: list[str], state: Mapping[str, Any], subs: list[tuple[str, str]],
+                   boot: re.Pattern[str] | None = None) -> list[str]:
+    """The `database` component row (`_SHARED["database"]`: name, owner, ACL, allowconn,
+    connlimit, istemplate, comment) - the only measured context of the nonce and the target
+    database name (VBC P1a V26e/V26g). Field by field, by WHOLE value: the name is `<TARGETDB>`
+    iff it equals the target, the comment `haloflow-synthetic:<NONCE>` iff it equals the
+    installer's comment; no substring of either is rewritten, so an accepted target name that
+    contains the nonce, the schema key or a login role name still normalises as a whole. The
+    other fields take the view-wide substitutions."""
+    name, *middle, comment = row
+    return ["<TARGETDB>" if name == str(state["target"]) else name,
+            *(_norm(x, subs, boot) for x in middle),
+            "haloflow-synthetic:<NONCE>" if comment == f"haloflow-synthetic:{state['nonce']}"
+            else comment]
+
+
+# VBC P1a V26e: the intent window's only measured contexts - columns whose WHOLE value is the
+# install's starts_at / expires_at (a seeded `effective_from` literal elsewhere is preserved).
+_CLOCK_COLUMNS: Final = {
+    "shared.support_access_grants": {"starts_at": ("starts_at", "<STARTS>"),
+                                     "created_at": ("starts_at", "<STARTS>"),
+                                     "expires_at": ("expires_at", "<EXPIRES>")},
+    "shared.support_operator_logins": {"added_at": ("starts_at", "<STARTS>")},
+}
 
 
 def _norm(value: str, subs: list[tuple[str, str]], boot: re.Pattern[str] | None = None) -> str:
@@ -399,6 +436,9 @@ def capture(conn: psycopg.Connection[Any], state: Mapping[str, Any],
                     removed["__nested__"] = [_nested(record.get(c), key) for c in columns]
                     for c in columns:
                         record[c] = _strip_key(record.get(c), key)
+                for column, (key, placeholder) in _CLOCK_COLUMNS.get(table, {}).items():
+                    if record.get(column) == str(state["support"][key]):
+                        record[column] = placeholder
                 det = _norm(json.dumps(record, sort_keys=True), subs, boot)
                 det_rows.append(det)
                 if removed:
@@ -427,6 +467,7 @@ def capture(conn: psycopg.Connection[Any], state: Mapping[str, Any],
             " FROM shared.schema_migrations").fetchall()) if any(
             f"{n}.{r}" == LEDGER for n, r in tables) else []
     normalised = {k: (v if k.startswith("rows:") else sorted(
-        [_norm(x, subs, boot) for x in r] for r in v)) for k, v in view.items()}
+        _norm_database(r, state, subs, boot) if k == "database"
+        else [_norm(x, subs, boot) for x in r] for r in v)) for k, v in view.items()}
     digest = hashlib.sha256(json.dumps(normalised, sort_keys=True).encode()).hexdigest()
     return Capture(reservation, digest, nondet, identities, ledger, raw_rows, normalised)

@@ -11,7 +11,7 @@ Rows:
   support, a missing support edge and a support edge with different options; the
   exact shipped graph passes.
 - SUP-08: stage 1 reads the live attributes of every grant-only (USAGE-only,
-  never a unit's role) profile -- support -- AFTER the registry roles,
+  never a unit's role) profile -- support and haloflow_vbc_controlled -- AFTER the registry roles,
   with the existing reads; an unsafe or missing support refuses with
   EXECUTION_ROLE_UNAVAILABLE even for an empty registry; a registry role without a
   profile is still refused; the migrator check still runs (Codex 225500Z).
@@ -35,6 +35,7 @@ from typing import Any, Final
 import pytest
 
 SUPPORT: Final = "haloflow_support"
+VBC_CONTROLLED: Final = "haloflow_vbc_controlled"
 MIGRATOR: Final = "haloflow_migrator"
 SHIPPED_PROFILE_EDGES: Final = (
     "haloflow_m02_append_owner",
@@ -44,6 +45,7 @@ SHIPPED_PROFILE_EDGES: Final = (
     "haloflow_m05_owner",
     "haloflow_staff_owner",
     "haloflow_support",
+    "haloflow_vbc_controlled",
 )
 
 
@@ -195,10 +197,11 @@ def test_sup08_every_schema_privileged_profile_is_read_after_registry_roles() ->
     conn = _Connection()
     asyncio.run(assert_execution_roles_safe(conn, [_unit("haloflow_staff_owner"), _unit(None)]))
     attribute_reads = [p[0] for k, p in conn.log if k == "attributes"]
-    # The registry role first, then exactly the grant-only (USAGE-only) profiles:
-    # support. Unused execution profiles (USAGE+CREATE) are not read here; their
+    # The registry role first, then exactly the grant-only (USAGE-only) profiles, sorted:
+    # support and the vbc controlled-test role (VBC P1a v1r18; tenant-schema USAGE, no
+    # CREATE). Unused execution profiles (USAGE+CREATE) are not read here; their
     # pre-unit drift stays the in-SQL guards' case (Codex ruling on CI #226).
-    assert attribute_reads == ["haloflow_staff_owner", SUPPORT]
+    assert attribute_reads == ["haloflow_staff_owner", SUPPORT, VBC_CONTROLLED]
     assert conn.log[0][0] == "graph" and conn.log[-1] == ("migrator", (MIGRATOR,))
 
 

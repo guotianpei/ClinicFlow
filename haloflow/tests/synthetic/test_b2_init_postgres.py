@@ -409,7 +409,7 @@ def phase_effect(c: s.PgCluster, st: dict[str, Any], phase: str) -> bool:
                    " WHERE datname=%s", (s.TARGET_DB,)) == f"haloflow-synthetic:{n}"
     if phase == "migrated":
         return has("public.alembic_version") and one(
-            s.TARGET_DB, "SELECT version_num FROM public.alembic_version") == "009"
+            s.TARGET_DB, "SELECT version_num FROM public.alembic_version") == "010"
     if phase == "logins":
         return one("postgres", "SELECT count(*) FROM pg_roles WHERE rolname LIKE %s",
                    (f"haloflow_syn_{n[:8]}_%",)) == len(s.LOGIN_GROUPS)
