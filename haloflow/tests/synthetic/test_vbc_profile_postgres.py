@@ -19,7 +19,9 @@ Row -> plan item:
                                                    first start (reduced seal) and two before it
 - h6_voice_vbc_profile_pin_equals_measurement .... H6 / P6 (generated module equals a fresh
                                                    measurement)
-- h8_budget_refused_before_io .................... H8 / P2
+- h8_budget_refused_before_io .................... H8 / P2 (H-F3: in-process I/O recorder over
+                                                   lc.start(), zero events; positive control on
+                                                   the same recorder)
 - h8_concurrent_first_marker_starts .............. H8 / P3, P4, P5
 - h8_vbc_rows_mutable_after_first_start .......... H8 / P9 (row contents of all four tables)
 - h8_vbc_definition_change_refused[*] ............ H8 / P9 (definitions stay sealed)
@@ -28,6 +30,9 @@ Row -> plan item:
 - h9_health_count_exit_3[*] ...................... O5-lite exit 3 for each count
 - h9_health_scope_other_org_exit_0 ............... O5-lite scope
 - h9_activation_tamper_state_diverged_exit_2[*] .. H9
+- h9_health_config_refused_before_io[*] .......... O5-lite (H-F3: one variable removed from a
+                                                   reachable valid fixture; recorder zero; full
+                                                   environment positive control, same path)
 
 Integration dependency (ALIGN item 3, declared): these rows run `vbc_ops health` against a
 STOPPED install only. Health with the server running and with the server SIGSTOPped needs the
@@ -409,19 +414,83 @@ def test_vbc_h6_voice_vbc_profile_pin_equals_measurement() -> None:
 
 # =========================================================================== H8 P1-P11
 
-def test_vbc_h8_budget_refused_before_io(pg: s.PgCluster, tmp_path: Path) -> None:
-    """P2: the 56 s custom configuration (accepted for eligibility) is refused for a voice-vbc
-    start with BUDGET_TOTAL_EXCEEDED before any connection: no named backend, no credential row,
-    K_S and K_V free."""
+class IoRecorder:
+    """H-F3 (Codex a84466aa): records, in THIS process, every attempt to open a database
+    connection through the entry points the synthetic stack uses (`psycopg.connect` for the
+    synchronous installer / attestation / admin paths, `psycopg.Connection.connect`, and
+    `psycopg.AsyncConnection.connect`, which TenantPool / psycopg_pool and SyntheticRuntime use)
+    and every state-directory access (`StateDir.locked`, `LockedState.read`). Pass-through: the
+    real call still runs, so the same recorder witnesses a reachable positive control."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import psycopg
+
+        self.events: list[str] = []
+        rec = self
+        real_sync = psycopg.Connection.connect.__func__  # type: ignore[attr-defined]
+        real_async = psycopg.AsyncConnection.connect.__func__  # type: ignore[attr-defined]
+        real_module = psycopg.connect
+
+        def sync(cls: Any, *a: Any, **k: Any) -> Any:
+            rec.events.append("connect:sync")
+            return real_sync(cls, *a, **k)
+
+        async def async_(cls: Any, *a: Any, **k: Any) -> Any:
+            rec.events.append("connect:async")
+            return await real_async(cls, *a, **k)
+
+        def module(*a: Any, **k: Any) -> Any:
+            rec.events.append("connect:module")
+            return real_module(*a, **k)
+
+        monkeypatch.setattr(psycopg.Connection, "connect", classmethod(sync))
+        monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(async_))
+        monkeypatch.setattr(psycopg, "connect", module)
+        state = s.mod("state")
+        real_locked = state.StateDir.locked
+        real_read = state.LockedState.read
+
+        def locked(self_: Any, *a: Any, **k: Any) -> Any:
+            rec.events.append("state:locked")
+            return real_locked(self_, *a, **k)
+
+        def read(self_: Any, *a: Any, **k: Any) -> Any:
+            rec.events.append("state:read")
+            return real_read(self_, *a, **k)
+
+        monkeypatch.setattr(state.StateDir, "locked", locked)
+        monkeypatch.setattr(state.LockedState, "read", read)
+
+    def reset(self) -> None:
+        self.events.clear()
+
+    def kinds(self) -> set[str]:
+        return {e.split(":")[0] for e in self.events}
+
+
+def test_vbc_h8_budget_refused_before_io(pg: s.PgCluster, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2 (H-F3 corrected). The recorder is installed AFTER the install fixture, then brackets
+    only `lc.start()`. The 56 s custom configuration (accepted for eligibility) is refused for a
+    voice-vbc start with BUDGET_TOTAL_EXCEEDED and the recorder saw NO connection attempt and NO
+    state access; no named backend, no credential row, K_S and K_V free. Positive control on the
+    SAME recorder: a default-config voice-vbc start records state access and connection attempts
+    (then stops, drained). Kills (green): the budget check moved after the state read or after
+    any connect."""
     inst = vbc_install(pg, tmp_path)
     lcm = s.mod("lifecycle")
     cfg = lcm.LifecycleConfig(t_lease=23)
     assert cfg.t_total + 2 * cfg.eligibility_stop_timeout_s == 56
     lc = e4.lifecycle(inst, profile=VOICE_VBC, app_name=APP + "-budget", config=cfg)
+    rec = IoRecorder(monkeypatch)
     assert refused_detail(lambda: run(lc.start()))[0] == "BUDGET_TOTAL_EXCEEDED"
+    assert rec.events == [], rec.events
     assert named_backends(inst, APP + "-budget") == []
     assert e4.q(inst, "SELECT count(*) FROM {s}.m05_vb_integrations") == [(0,)]
     assert b3.ks_free(inst) and k_v_free(inst)
+    rec.reset()                                                   # positive control
+    assert run(start_stop(inst, APP + "-control")).disposition == "drained"
+    assert {"state", "connect"} <= rec.kinds(), rec.events
 
 
 def test_vbc_h8_concurrent_first_marker_starts(pg: s.PgCluster, tmp_path: Path,
@@ -615,6 +684,57 @@ def test_vbc_h9_health_scope_other_org_exit_0(pg: s.PgCluster, tmp_path: Path) -
     code2, lines2 = health_cli(inst, tmp_path, VBC_VAPI_ORG_ID=ORG_OTHER)
     value2 = health_value(code2, lines2)
     assert tuple(value2[k] for k in COUNTS) == (1, 1, 1) and code2 == 3, (code2, value2)
+
+
+HEALTH_VARS: Final = ("HALOFLOW_SYNTHETIC_ADMIN_DSN", "HALOFLOW_SYNTHETIC_STATE",
+                      "HALOFLOW_SYNTHETIC_DISPOSABLE", "VBC_VAPI_ORG_ID")
+
+
+def _health_in_process(env: dict[str, str]) -> tuple[int, list[str]]:
+    import io
+    from contextlib import redirect_stdout
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = _ops().main(["health"], environ=env)
+    return code, buf.getvalue().splitlines()
+
+
+def _ops() -> Any:
+    import importlib
+
+    return importlib.import_module("haloflow.m05.vbc_ops")
+
+
+@pytest.mark.parametrize("missing", HEALTH_VARS)
+def test_vbc_h9_health_config_refused_before_io(pg: s.PgCluster, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch,
+                                                missing: str) -> None:
+    """O5-lite (H-F3 corrected). From a REACHABLE, valid voice-vbc install (drained first start)
+    and the full valid health environment, exactly ONE required variable is removed. In-process
+    `vbc_ops.main(["health"], environ=...)` prints one JSON line {"error": "CONFIG_INVALID",
+    "detail": [...]} naming that variable and exits 2, and the recorder (installed after the
+    fixture, bracketing only the call) saw no connection attempt and no state access. Positive
+    control on the SAME recorder and path: the full environment exits 0 and the recorder saw a
+    connection attempt and state access. Kills (green): connect or state read before the config
+    check."""
+    inst = vbc_install(pg, tmp_path)
+    assert run(start_stop(inst)).disposition == "drained"
+    full = {**inst.env, "VBC_VAPI_ORG_ID": ORG}
+    assert set(HEALTH_VARS) <= set(full)
+    env = {k: v for k, v in full.items() if k != missing}
+    rec = IoRecorder(monkeypatch)
+    code, lines = _health_in_process(env)
+    value = health_value(code, lines)
+    assert value.get("error") == "CONFIG_INVALID" and missing in value.get("detail", []), value
+    assert set(value) == {"error", "detail"}, value
+    assert code == 2, (code, value)
+    assert rec.events == [], rec.events
+    rec.reset()                                                   # positive control
+    code, lines = _health_in_process(full)
+    value = health_value(code, lines)
+    assert code == 0 and tuple(value[k] for k in COUNTS) == (0, 0, 0), (code, value)
+    assert {"state", "connect"} <= rec.kinds(), rec.events
 
 
 _ACTIVATION_TAMPER: Final = {

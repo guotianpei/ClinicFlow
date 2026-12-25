@@ -14,16 +14,14 @@ vbc_ops.health raises NotImplementedError):
 - u_voice_pins_unchanged: CONTROL, passes at red and must keep passing (values measured at
   baseline 90edbf3 and at the red head; identical).
 - u_health_exit_*: SKELETON (NotImplementedError).
-- u_health_config_refused_before_connect: SKELETON (NotImplementedError instead of exit 2).
+- (the config-refused rows moved to the PostgreSQL file, H-F3).
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib
-import io
 import json
-from contextlib import redirect_stdout
 from types import ModuleType
 from typing import Any, Final
 
@@ -196,34 +194,6 @@ def test_vbc_u_health_exit_malformed_value_refused(bad: Any) -> None:
         _ops().health_exit(bad)
 
 
-@pytest.mark.parametrize("missing", ["HALOFLOW_SYNTHETIC_ADMIN_DSN", "HALOFLOW_SYNTHETIC_STATE",
-                                     "VBC_VAPI_ORG_ID"])
-def test_vbc_u_health_config_refused_before_connect(missing: str,
-                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """`vbc_ops health` with a missing variable prints ONE JSON line {"error": ...} and exits 2
-    before any connection attempt (psycopg connect recorded; zero calls). The positive control
-    for the recorder is the H9 PostgreSQL row, which reaches the database."""
-    import psycopg
-
-    calls: list[Any] = []
-
-    def record(*a: Any, **k: Any) -> Any:
-        calls.append((a, k))
-        raise AssertionError("connect attempted")
-
-    monkeypatch.setattr(psycopg, "connect", record)
-    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(record))
-    env = {"HALOFLOW_SYNTHETIC_ADMIN_DSN": "postgresql://postgres@127.0.0.1:1/postgres",
-           "HALOFLOW_SYNTHETIC_STATE": "/nonexistent-vbc-state",
-           "HALOFLOW_SYNTHETIC_DISPOSABLE": "1",
-           "VBC_VAPI_ORG_ID": "00000000-0000-4000-8000-00000000a001"}
-    env.pop(missing)
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        code = _ops().main(["health"], environ=env)
-    lines = buf.getvalue().splitlines()
-    assert code == 2, (code, lines)
-    assert len(lines) == 1, lines
-    out = json.loads(lines[0])
-    assert set(out) == {"error", "detail"} and out["error"] == "CONFIG_INVALID", out
-    assert calls == []
+# H-F3 (Codex a84466aa): the config-refused-before-connect rows moved to
+# test_vbc_profile_postgres.py (`h9_health_config_refused_before_io[*]`), which start from a
+# reachable valid install and carry a positive recorder control on the same in-process path.

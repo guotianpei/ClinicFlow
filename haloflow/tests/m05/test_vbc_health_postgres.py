@@ -12,6 +12,10 @@ t254 raises the skeleton error):
   (a BOUND insert without a value is NULL) is a control that passes at red; its forged-value step
   is the SEMANTIC failure.
 - H3 (every boundary row) and H3s (scope): SKELETON (t254 raises P0001 "VBC skeleton").
+- H3c / H3d (H-F1, divergent clocks): the fixture steps (real transition, real retries, real claim
+  sweep, the asserted clock differences) run first; H3c then fails SEMANTICALLY at the clock
+  assertion (the skeleton trigger leaves `ending_since` NULL), H3d at the health read (SKELETON).
+- H3s's clinic-B NULL-age row (H-F2) is verified before the first health read.
 - H4: SKELETON at the health step. The upgrade, the NULL kept by the migration and the retry
   step are asserted first and pass at red. They are the data-preservation controls.
 - H5a (grants and catalog shape): PASSES at red by design (the skeleton is installed with its
@@ -274,16 +278,100 @@ def test_vbc_h3_health_boundaries(install: w.VbcInstall, case: str,
     expect_health(install, NOW_H, ending=ending, unknown=unknown, pending=pending)
 
 
+def _null_age_ending(inst: Any, call_id: str, *, clinic: str = v.CLINIC_A,
+                     line: str = w.LINE_A1) -> None:
+    """FIXTURE (the declared historical-row technique, as H2d): an ENDING row with a NULL
+    `ending_since`, written with the trigger disabled for that insert as haloflow_migrator, then
+    re-enabled. The row's clinic, state and NULL age are verified before any health read."""
+    table = f'"{inst.schema}".m05_vbc_calls'
+    for stmt, params in (
+            (f"ALTER TABLE {table} DISABLE TRIGGER {ENDING_SINCE_TRIGGER}", ()),
+            (_INSERT, (w.ORG, call_id, w.ASSIST_A1, line, clinic, "ENDING", "disconnect",
+                       None, None, w.NOW, w.NOW, w.NOW)),
+            (f"ALTER TABLE {table} ENABLE TRIGGER {ENDING_SINCE_TRIGGER}", ())):
+        out = w.as_role(inst, "haloflow_migrator", stmt, params)
+        assert out["outcome"] == "success", (stmt, out)
+    rows = v.q(inst, "SELECT clinic_id, state, ending_since FROM {schema}.m05_vbc_calls"
+               " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (w.ORG, call_id))
+    assert rows == [(clinic, "ENDING", None)], rows
+
+
 def test_vbc_h3s_health_is_scoped_to_provider_org_and_clinic(install: w.VbcInstall) -> None:
     """H3s. Aged rows of clinic B and of another org are not counted for clinic A of ORG; each
-    scope then sees exactly its own rows."""
+    scope then sees exactly its own rows. H-F2 (Codex a84466aa): clinic B of the SAME org also
+    holds an ENDING row with a NULL `ending_since`, so a health body without the clinic predicate
+    on `ending_since_unknown` reports 1 for clinic A (killed at the first read), and clinic B's own
+    read is its positive control (unknown = 1)."""
     _owner_insert(install, w.new_call(), "ENDING", updated=at(0), forged=None,
                   clinic=v.CLINIC_B, line=LINE_B1)
     _tool(install, "RECOVERY_PENDING", at(0), clinic=v.CLINIC_B, line=LINE_B1)
+    _null_age_ending(install, w.new_call(), clinic=v.CLINIC_B, line=LINE_B1)
     _owner_insert(install, w.new_call(), "ENDING", updated=at(0), forged=None, org=ORG_OTHER)
     expect_health(install, NOW_H, ending=0, unknown=0, pending=0)
-    expect_health(install, NOW_H, ending=1, unknown=0, pending=1, clinic=v.CLINIC_B)
+    expect_health(install, NOW_H, ending=1, unknown=1, pending=1, clinic=v.CLINIC_B)
     expect_health(install, NOW_H, ending=1, unknown=0, pending=0, org=ORG_OTHER)
+
+
+# --- H3c / H3d (H-F1): the age clocks are ending_since and created_at, never updated_at --------
+
+def _clocks(inst: Any, call_id: str) -> tuple[datetime, datetime, datetime]:
+    (created, since, updated), = v.q(
+        inst, "SELECT created_at, ending_since, updated_at FROM {schema}.m05_vbc_calls"
+        " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (w.ORG, call_id))
+    return created, since, updated
+
+
+@pytest.mark.parametrize(("now_s", "expected"), [
+    (100 + HEALTH_THRESHOLD_S, 1), (100 + HEALTH_THRESHOLD_S - 0.000001, 0)],
+    ids=["600s_after_transition", "599_999999s_after_transition"])
+def test_vbc_h3c_ending_age_is_the_first_transition_not_created_or_updated(
+        install: w.VbcInstall, now_s: float, expected: int) -> None:
+    """H3c (H-F1). A real ENDING transition at T0+100 on a binding created at T0, then two real
+    retries (T0+300, T0+500) move `updated_at`. The three clocks differ (asserted). Health
+    counts the row exactly 600 s after the TRANSITION and not 1 us earlier. Kills: age from
+    `updated_at` (age 200 s at the first row -> 0, expected 1); age from `created_at` (age
+    699.999999 s at the second row -> 1, expected 0)."""
+    c = w.new_call()
+    w.seed_binding(install, c)
+    assert _begin(install, c, "status", at(100))["outcome"] in ("BEGUN", "TAKEN")
+    for t in (300, 500):
+        ok(w.gw(install, "end_attempt", {"provider": "vapi", "org_id": w.ORG,
+                                         "clinic_id": v.CLINIC_A, "now": at(t), "call_id": c}))
+    created, since, updated = _clocks(install, c)
+    assert (created, since, updated) == (T0, T0 + timedelta(seconds=100),
+                                         T0 + timedelta(seconds=500)), (created, since, updated)
+    expect_health(install, at(now_s), ending=expected, unknown=0, pending=0)
+
+
+_PENDING_LEASED: Final = (
+    "INSERT INTO {schema}.m05_vbc_tool_calls (provider, org_id, call_id, tool_call_id, clinic_id,"
+    " digest, tool_name, state, claim_token, lease_until, created_at, updated_at) VALUES ('vapi',"
+    " %s, %s, 'tc-1', %s, %s, 'lookup', 'RECOVERY_PENDING', gen_random_uuid(), %s, %s, %s)")
+
+
+@pytest.mark.parametrize(("now_s", "expected"), [
+    (HEALTH_THRESHOLD_S, 1), (HEALTH_THRESHOLD_S - 0.000001, 0)],
+    ids=["600s_after_created", "599_999999s_after_created"])
+def test_vbc_h3d_pending_age_is_created_at_after_a_real_recovery_retry(
+        install: w.VbcInstall, now_s: float, expected: int) -> None:
+    """H3d (H-F1). A RECOVERY_PENDING row created at T0 with an expired recovery lease (T0+30)
+    is retried by the REAL claim sweep at T0+500 (new token, new lease, `updated_at` = T0+500;
+    asserted). Health counts it exactly 600 s after `created_at` and not 1 us earlier. Kills: age
+    from `updated_at` (age 100 s at the first row -> 0, expected 1)."""
+    c = w.new_call()
+    _owner_insert(install, c, "BOUND", updated=w.NOW, forged=None)
+    out = w.as_role(install, w.OWNER, _PENDING_LEASED, (w.ORG, c, v.CLINIC_A, "0" * 64, at(30),
+                                                        at(0), at(0)))
+    assert out["outcome"] == "success", out
+    swept = ok(w.gw(install, "claim", {"provider": "vapi", "org_id": w.ORG,
+                                       "clinic_id": v.CLINIC_A, "now": at(500), "sweep": True}))
+    assert swept["outcome"] == "RECOVER" and swept["tool_call_id"] == "tc-1", swept
+    (state, created, updated), = v.q(
+        install, "SELECT state, created_at, updated_at FROM {schema}.m05_vbc_tool_calls"
+        " WHERE provider = 'vapi' AND org_id = %s AND call_id = %s", (w.ORG, c))
+    assert (state, created, updated) == ("RECOVERY_PENDING", T0, T0 + timedelta(seconds=500)), \
+        (state, created, updated)
+    expect_health(install, at(now_s), ending=0, unknown=0, pending=expected)
 
 
 # --- H4: forward upgrade t252 -> t254 keeps unknown history visible ----------------------------
