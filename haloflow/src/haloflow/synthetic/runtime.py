@@ -193,7 +193,7 @@ class SyntheticRuntime:
         from haloflow.synthetic.provision import check_state
 
         assert self._state_dir is not None
-        voice = self.profile == "voice"
+        voice = profiles.has_voice(self.profile)                  # VB1 CP7b F1 / vbc P5
         with StateDir(self._state_dir).locked(wait_s=1.0 if voice else 0.0) as st:
             current = st.read()
             if current is None:

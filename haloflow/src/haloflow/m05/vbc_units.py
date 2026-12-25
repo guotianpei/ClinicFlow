@@ -908,6 +908,15 @@ ENDING_SINCE_FUNCTION: Final = "vbc_ending_since"
 
 _ENDING_SINCE_BODY: Final = r"""
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.ending_since := CASE WHEN NEW.state = 'ENDING' THEN NEW.updated_at END;
+    ELSIF OLD.ending_since IS NOT NULL THEN
+        NEW.ending_since := OLD.ending_since;
+    ELSIF OLD.state = 'BOUND' AND NEW.state = 'ENDING' THEN
+        NEW.ending_since := NEW.updated_at;
+    ELSE
+        NEW.ending_since := OLD.ending_since;
+    END IF;
     RETURN NEW;
 END;
 """
@@ -927,7 +936,24 @@ CREATE TRIGGER m05_vbc_calls_ending_since
     FOR EACH ROW EXECUTE FUNCTION {schema}.vbc_ending_since();
 """
 
-_HEALTH_BODY: Final = _SKELETON_BODY
+_HEALTH_BODY: Final = "".join((_DECLARE, "BEGIN", _keys(
+    ("provider", "org_id", "clinic_id", "now")), r"""
+    RETURN pg_catalog.jsonb_build_object(
+        'ending_aged', (SELECT pg_catalog.count(*) FROM {schema}.m05_vbc_calls AS c
+                         WHERE c.provider = 'vapi' AND c.org_id = v_org
+                           AND c.clinic_id = v_clinic AND c.state = 'ENDING'
+                           AND c.ending_since <= v_now - interval '600 seconds'),
+        'ending_since_unknown', (SELECT pg_catalog.count(*) FROM {schema}.m05_vbc_calls AS c
+                                  WHERE c.provider = 'vapi' AND c.org_id = v_org
+                                    AND c.clinic_id = v_clinic AND c.state = 'ENDING'
+                                    AND c.ending_since IS NULL),
+        'recovery_pending_aged', (SELECT pg_catalog.count(*) FROM {schema}.m05_vbc_tool_calls AS t
+                                   WHERE t.provider = 'vapi' AND t.org_id = v_org
+                                     AND t.clinic_id = v_clinic AND t.state = 'RECOVERY_PENDING'
+                                     AND t.created_at <= v_now - interval '600 seconds'),
+        'threshold_s', 600, 'as_of', v_now);
+END;
+"""))
 
 VBC_OPS_TENANT_MIGRATIONS: Final[UnitDefinitions] = MappingProxyType({
     OPS_SCHEMA_MIGRATION_ID: T253_SQL,

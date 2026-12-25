@@ -530,14 +530,14 @@ class SyntheticLifecycle:
         from haloflow.synthetic.runtime import SyntheticRuntime
 
         env = self._environ
-        if self.profile == profiles.VOICE:          # VB1 CP7b: voice budgets, before any I/O
+        if profiles.has_voice(self.profile):        # VB1 CP7b / vbc P2: voice budgets, before I/O
             check_voice_budget(self.config)
         check_a0(env, attest_flag=True)                                    # A0: no I/O
         endpoint = parse_admin_dsn(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"], env)
         state_dir = env["HALOFLOW_SYNTHETIC_STATE"]
         # VB1 CP7b F1: voice starts may race (K_V decides); a bounded wait on the read lock only
         with StateDir(state_dir).locked(
-                wait_s=STATE_WAIT_S if self.profile == profiles.VOICE else 0.0) as st:
+                wait_s=STATE_WAIT_S if profiles.has_voice(self.profile) else 0.0) as st:  # P3
             state = st.read()
         if state is None:
             raise SyntheticRefused("STATE_MISSING")
@@ -554,7 +554,7 @@ class SyntheticLifecycle:
         self.note_keys_names = tuple(sorted(state["note_keys"]))
         fire("b3.start.a0", {})
         runtime_app = self.application_name
-        if installed == profiles.VOICE:       # VB1 CP7b 3.1: registered, holding nothing
+        if profiles.has_voice(installed):     # VB1 CP7b 3.1 / vbc P4: registered, holding nothing
             from haloflow.synthetic.vb_runtime import VbRuntime
 
             self.voice = VbRuntime(application_name=self.application_name)

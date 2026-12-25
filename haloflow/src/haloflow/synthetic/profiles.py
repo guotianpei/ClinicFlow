@@ -18,6 +18,10 @@ VB1 CP7b (design v1r4 D1) adds the `voice` profile: the eligibility profile plus
 D3a..D3c3 units, HX1 and VB1 (target 238; no FX unit), the voice runtime, one synthetic voice
 binding and line. It composes the eligibility package (`has_eligibility`) and runs the
 eligibility schedulers; the voice loops are its own lifecycle producer.
+
+vbc G-WIRE/G-OPS CP-H (plan v1r3 3.1) adds the `voice-vbc` profile: the voice profile plus the
+connected-booking units t239..t252 and the G-OPS units t253/t254 (target 254). It runs the voice
+runtime (`has_voice`) and composes the eligibility package.
 """
 
 from __future__ import annotations
@@ -31,19 +35,21 @@ DEFAULT: Final = "default"
 ELIGIBILITY: Final = "eligibility"
 FAX: Final = "fax"
 VOICE: Final = "voice"
-# vbc G-WIRE/G-OPS (plan v1r3 3.1 P1): the voice profile plus vbc t239..t254. CP-H SKELETON: the
-# name exists; it is not yet a profile (not in PROFILES / TARGETS).
+# vbc G-WIRE/G-OPS (plan v1r3 3.1 P1): the voice profile plus vbc t239..t252 and the G-OPS units
+# t253 (`ending_since`) and t254 (`m05_vbc_health`), target 254.
 VOICE_VBC: Final = "voice-vbc"
-PROFILES: Final = (DEFAULT, ELIGIBILITY, FAX, VOICE)
+PROFILES: Final = (DEFAULT, ELIGIBILITY, FAX, VOICE, VOICE_VBC)
 STATE_FIELD: Final = "install_profile"
 # OD-EL12 (Rachel 2026-11-22): the eligibility profile adds the t127 contact-history read;
 # E5 (EL-12) adds t128..t134, the simulated chart documentation units.
 TARGETS: Final = {DEFAULT: 97, ELIGIBILITY: 135, FAX: 153,    # E5: t128..t135; FX5: ..t153
-                  VOICE: 238}                                  # VB1 CP7b: EL + D3 + HX1 + VB1
+                  VOICE: 238,                                  # VB1 CP7b: EL + D3 + HX1 + VB1
+                  VOICE_VBC: 254}                              # vbc: VB1 + t239..t254
 B5_SCHEDULERS: Final = ("due", "reminder", "writeback")
 _SCHEDULERS: Final = {DEFAULT: B5_SCHEDULERS, ELIGIBILITY: (*B5_SCHEDULERS, "eligibility"),
                       FAX: (*B5_SCHEDULERS, "eligibility"),
-                      VOICE: (*B5_SCHEDULERS, "eligibility")}
+                      VOICE: (*B5_SCHEDULERS, "eligibility"),
+                      VOICE_VBC: (*B5_SCHEDULERS, "eligibility")}
 _EL_FLAGS: Final = {"include_el1": True, "include_el2": True, "include_el3a": True,
                     "include_el3b": True, "include_el4": True, "include_el5": True}
 _D3_FLAGS: Final = {"include_d3a": True, "include_d3b": True, "include_d3c": True,
@@ -95,14 +101,14 @@ def check_request(installed: str, requested: str) -> None:
 
 
 def has_eligibility(profile: str) -> bool:
-    """True for the profiles that compose the eligibility package (eligibility, fax, voice).
-    Never raises (an unknown value is simply not one of them)."""
-    return type(profile) is str and profile in (ELIGIBILITY, FAX, VOICE)
+    """True for the profiles that compose the eligibility package (eligibility, fax, voice,
+    voice-vbc). Never raises (an unknown value is simply not one of them)."""
+    return type(profile) is str and profile in (ELIGIBILITY, FAX, VOICE, VOICE_VBC)
 
 
 def has_voice(profile: object) -> bool:
-    """True for the profiles that run the voice runtime. CP-H SKELETON: voice only."""
-    return type(profile) is str and profile == VOICE
+    """True for the profiles that run the voice runtime (voice, voice-vbc). Never raises."""
+    return type(profile) is str and profile in (VOICE, VOICE_VBC)
 
 
 def _vbc_on(profile: str, include_vbc: bool) -> bool:
@@ -128,6 +134,10 @@ def registry(profile: str, *, include_vbc: bool = False) -> Any:
     if profile == VOICE:
         return build_synthetic_registry(**_EL_FLAGS, **_D3_FLAGS, include_hx1=True,
                                         include_vb1=True)
+    if profile == VOICE_VBC:                 # VB1 + t239..t252 + t253/t254 (target 254)
+        return build_synthetic_registry(**_EL_FLAGS, **_D3_FLAGS, include_hx1=True,
+                                        include_vb1=True, include_vbc=True,
+                                        include_vbc_ops=True)
     return build_synthetic_registry(**_EL_FLAGS)
 
 
@@ -144,6 +154,9 @@ def catalog(profile: str, *, include_vbc: bool = False) -> Any:
                                        include_fx3=True, include_fx4=True, include_fx5=True)
     if profile == VOICE:
         return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True)
+    if profile == VOICE_VBC:                 # adds the health key (CP-R adds the runtime keys)
+        return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True,
+                                       include_vbc=True, include_vbc_ops=True)
     return build_synthetic_catalog(**_EL_FLAGS)
 
 
