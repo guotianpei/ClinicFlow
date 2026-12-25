@@ -31,6 +31,9 @@ DEFAULT: Final = "default"
 ELIGIBILITY: Final = "eligibility"
 FAX: Final = "fax"
 VOICE: Final = "voice"
+# vbc G-WIRE/G-OPS (plan v1r3 3.1 P1): the voice profile plus vbc t239..t254. CP-H SKELETON: the
+# name exists; it is not yet a profile (not in PROFILES / TARGETS).
+VOICE_VBC: Final = "voice-vbc"
 PROFILES: Final = (DEFAULT, ELIGIBILITY, FAX, VOICE)
 STATE_FIELD: Final = "install_profile"
 # OD-EL12 (Rachel 2026-11-22): the eligibility profile adds the t127 contact-history read;
@@ -95,6 +98,11 @@ def has_eligibility(profile: str) -> bool:
     """True for the profiles that compose the eligibility package (eligibility, fax, voice).
     Never raises (an unknown value is simply not one of them)."""
     return type(profile) is str and profile in (ELIGIBILITY, FAX, VOICE)
+
+
+def has_voice(profile: object) -> bool:
+    """True for the profiles that run the voice runtime. CP-H SKELETON: voice only."""
+    return type(profile) is str and profile == VOICE
 
 
 def _vbc_on(profile: str, include_vbc: bool) -> bool:
