@@ -220,6 +220,12 @@ class VbcInstall(v.VB1Install):
     def runtime_registry(self) -> Any:
         return vbc_registry()
 
+    def gateway_names(self) -> tuple[str, ...]:
+        """H7 (declared amendment): the m05_vbc_* functions this install must have, exactly."""
+        from haloflow.m05.vbc_units import GATEWAY_NAMES
+
+        return tuple(GATEWAY_NAMES)
+
     def runtime_catalog(self) -> Any:
         return vbc_catalog()
 
@@ -269,6 +275,12 @@ class VbcOpsInstall(VbcInstall):
 
     def runtime_registry(self) -> Any:
         return vbc_ops_registry()
+
+    def gateway_names(self) -> tuple[str, ...]:
+        """H7: t252's gateways plus the t254 health gateway, exactly."""
+        from haloflow.m05.vbc_units import GATEWAY_NAMES, HEALTH_GATEWAY
+
+        return (*GATEWAY_NAMES, HEALTH_GATEWAY)
 
     def runtime_catalog(self) -> Any:
         return vbc_ops_catalog()
