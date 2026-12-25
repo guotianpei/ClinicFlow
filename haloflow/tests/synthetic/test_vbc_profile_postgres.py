@@ -119,8 +119,48 @@ def _hooks_reset() -> Iterator[None]:
         s.mod("vb_admin").BODY_HOLD = None
 
 
+RUN_BOUND_S: Final = 300.0     # a row's coroutine; the slowest row needs well under 60 s
+RUN_CLEANUP_S: Final = 60.0    # asyncio.run's task cancellation after the coroutine returned
+
+
 def run(coro: Any) -> Any:
-    return asyncio.run(coro)
+    """asyncio.run(coro), bounded, in a daemon thread (declared amendment after 6cba8ec). The
+    lifecycle drain is shielded by design (a cancellation stops the waiting, never the drain), so
+    a defect that leaves a drain unable to finish made asyncio.run's task cancellation wait
+    forever and hid the row's own failure. The row now fails at its own step: the coroutine's
+    exception is re-raised as soon as it is known, and a coroutine or cleanup that does not end
+    within its bound is a failure, never a hang."""
+    box: dict[str, Any] = {}
+    finished = threading.Event()
+
+    async def watched() -> Any:
+        try:
+            return await coro
+        except BaseException as e:
+            box["error"] = e
+            raise
+        finally:
+            finished.set()
+
+    def target() -> None:
+        try:
+            box["value"] = asyncio.run(watched())
+        except BaseException as e:  # noqa: BLE001 - recorded, re-raised on the test thread
+            box.setdefault("error", e)
+        finally:
+            finished.set()
+
+    t = threading.Thread(target=target, name="vbc-row-loop", daemon=True)
+    t.start()
+    if not finished.wait(RUN_BOUND_S):
+        raise AssertionError(f"row coroutine did not finish within {RUN_BOUND_S:.0f} s")
+    t.join(RUN_CLEANUP_S)
+    if "error" in box:
+        raise box["error"]
+    if t.is_alive():
+        raise AssertionError("asyncio.run cleanup (task cancellation) did not finish within"
+                             f" {RUN_CLEANUP_S:.0f} s after the coroutine returned")
+    return box["value"]
 
 
 def refused_detail(fn: Callable[[], Any]) -> tuple[str, tuple[str, ...]]:
