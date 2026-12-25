@@ -10,10 +10,17 @@ own location (b2_support.SRC for PYTHONPATH children, alembic/ from src/.., scri
 mutant tree. Rows run in a per-mutant venv whose site-packages put the scratch src first (so
 `python -I` children import it too). Both origins are recorded and must lie in the scratch copy,
 else the verdict is INVALID_ORIGIN. Each run is its own process group bounded by
-MUTANT_TIMEOUT_S; a hang is TIMEOUT, never KILLED. A mutant is KILLED when pytest exits
-non-zero and at least one target row is reported FAILED or ERROR. A control run (no change,
-same scratch mechanism) must pass first. Output: <out>/results.json and <out>/RESULTS.md
-(mutant, family, change, rows, verdict, the failing rows with their first message line).
+MUTANT_TIMEOUT_S; a hang is TIMEOUT, never KILLED.
+
+Outcomes come from pytest's JUnit record (complete node ids, phase, message, test-file frames).
+A mutant is KILLED only when its declared WITNESS matches: a target row FAILS IN ITS CALL
+PHASE at the reviewed asserting step (frame) or with the reviewed message. Otherwise it is
+SETUP_ERROR (setup/teardown/collection error), OFF_TARGET (failed elsewhere), SURVIVED, or
+PRESTEP_FAILED (a re-measure or effect probe failed). Mutants whose fault changes an install
+pin re-measure the profile in the scratch tree first, so the pin cannot stand in for the
+oracle; catalogue mutants run an effect probe on the real capture row shape. A control run
+over EVERY target row (no change, same scratch mechanism) must pass first. Output:
+<out>/results.json and <out>/RESULTS.md.
 
 Requires HALOFLOW_SYNTHETIC_PG_BIN (PostgreSQL 17 binaries) in the environment or --pg-bin.
 """
@@ -22,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -33,7 +41,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
+from xml.etree import ElementTree as ET
 
 MUTANT_TIMEOUT_S: Final = 900      # per mutant run (the slowest control row is ~75 s)
 ROW_FAULTHANDLER_S: Final = 600    # pytest dumps every thread's stack if a row runs this long
@@ -59,11 +68,21 @@ class Mutant:
     edits: tuple[tuple[str, str], ...]
     rows: tuple[str, ...]
     append: str = ""
+    # (row id prefix, needle): credit only when a target row whose id starts with the prefix
+    # FAILS IN ITS CALL PHASE and one of its test-file frames ("<file>.py:<line>") or its
+    # message contains the needle. Empty: discovery only, never KILLED.
+    witness: tuple[tuple[str, str], ...] = ()
+    remeasure: str = ""      # profile re-measured in the scratch tree after the edit (pins)
+    probe: str = ""          # python run in the mutant venv; exit 0 = the edit's effect shown
+    also: tuple[tuple[str, str, str], ...] = ()   # (path, old, new) edits in other files
 
 
 def _m(mid: str, family: str, change: str, path: str, edits: list[tuple[str, str]],
-       rows: list[str], append: str = "") -> Mutant:
-    return Mutant(mid, family, change, path, tuple(edits), tuple(rows), append)
+       rows: list[str], append: str = "", *, witness: list[tuple[str, str]] | None = None,
+       remeasure: str = "", probe: str = "",
+       also: list[tuple[str, str, str]] | None = None) -> Mutant:
+    return Mutant(mid, family, change, path, tuple(edits), tuple(rows), append,
+                  tuple(witness or ()), remeasure, probe, tuple(also or ()))
 
 
 _BUDGET = ("        if profiles.has_voice(self.profile):        # VB1 CP7b / vbc P2: voice budgets,"
@@ -100,7 +119,52 @@ def _mutant_invoker() -> object:
 
 VBC_OPS_TENANT_MIGRATIONS = MappingProxyType(  # type: ignore[misc]
     {**VBC_OPS_TENANT_MIGRATIONS, HEALTH_MIGRATION_ID: _mutant_invoker()})
+
+
+def _mutant_invoker_profile() -> object:
+    import dataclasses
+    return dataclasses.replace(VBC_OPS_INSTALLED_STATE_PROFILES[HEALTH_MIGRATION_ID],
+                               security_definer=False)
+
+
+# the installed-state profile agrees with the template and policy (H-G1): composition accepts
+# the invoker gateway, so H5 reads the installed function instead of refusing in setup
+VBC_OPS_INSTALLED_STATE_PROFILES = MappingProxyType(  # type: ignore[misc]
+    {**VBC_OPS_INSTALLED_STATE_PROFILES, HEALTH_MIGRATION_ID: _mutant_invoker_profile()})
 '''
+# H-G2: sealed_view filters INSIDE the nested catalogue lists (rows are lists of normalised
+# strings; index 1 is the relation name for triggers and the function name for functions)
+_SV_OLD = ("    return {k: v for k, v in normalised.items()\n"
+           "            if not (k.startswith(\"rows:\") and is_runtime_mutable(k[len(\"rows:\"):]))}")  # noqa: E501 - exact source text
+_SV_TRIGGERS = (
+    "    return {k: ([r for r in v if not str(r[1]).startswith(\"m05_vbc\")]  # MUTANT\n"
+    "                if k == \"triggers\" else v) for k, v in normalised.items()\n"
+    "            if not (k.startswith(\"rows:\") and is_runtime_mutable(k[len(\"rows:\"):]))}")
+_SV_FUNCTIONS = (
+    "    return {k: ([r for r in v if not (str(r[1]).startswith(\"m05_vbc\")  # MUTANT\n"
+    "                                      or str(r[1]) == \"vbc_ending_since\")]\n"
+    "                if k == \"functions\" else v) for k, v in normalised.items()\n"
+    "            if not (k.startswith(\"rows:\") and is_runtime_mutable(k[len(\"rows:\"):]))}")
+# effect probes on the real capture row shape (view._CATALOG column order)
+_PROBE_HEAD = (
+    "from haloflow.synthetic.seal_scope import sealed_view\n"
+    "trg = ['<SCHEMA>', 'm05_vbc_calls', 'vbc_calls_ending_since', 'O', 'CREATE TRIGGER ...']\n"
+    "trg_other = ['<SCHEMA>', 'm05_outbound', 'other_tr', 'O', 'CREATE TRIGGER ...']\n"
+    "fn = ['<SCHEMA>', 'm05_vbc_health', 'p_command jsonb', 'jsonb', 'f', 'plpgsql', 'x',"
+    " 'true', 's', 'false', 'false', '', '', 'haloflow_m05_owner']\n"
+    "fn_trg = ['<SCHEMA>', 'vbc_ending_since', '', 'trigger', 'f', 'plpgsql', 'x', 'false',"
+    " 'v', 'false', 'false', '', '', 'haloflow_m05_owner']\n"
+    "fn_other = ['<SCHEMA>', 'm05_reminder_decision', 'p_command jsonb', 'jsonb', 'f',"
+    " 'plpgsql', 'x', 'true', 's', 'false', 'false', '', '', 'haloflow_m05_owner']\n"
+    "v = sealed_view({'triggers': [trg, trg_other], 'functions': [fn, fn_trg, fn_other],"
+    " 'relations': [['<SCHEMA>', 'm05_vbc_calls']]})\n"
+    "print(v)\n")
+_PROBE_TRIGGERS = _PROBE_HEAD + (
+    "assert v['triggers'] == [trg_other], 'vbc trigger entry still sealed'\n"
+    "assert v['functions'] == [fn, fn_trg, fn_other]\n")
+_PROBE_FUNCTIONS = _PROBE_HEAD + (
+    "assert v['functions'] == [fn_other], 'vbc function entries still sealed'\n"
+    "assert v['triggers'] == [trg, trg_other]\n")
 _STATE_FIRST = ("    try:\n        org = check_config(environ)\n",
                 "    try:\n        from haloflow.synthetic.state import StateDir   # MUTANT\n"
                 "        if environ.get(\"HALOFLOW_SYNTHETIC_STATE\"):\n"
@@ -115,7 +179,7 @@ _CONNECT_FIRST = ("    try:\n        org = check_config(environ)\n",
                   "        except Exception:\n            pass\n"
                   "        org = check_config(environ)\n")
 
-MUTANTS: Final[tuple[Mutant, ...]] = (
+_DECLARED: Final[tuple[Mutant, ...]] = (
     # P2..P11: the voice-vbc profile wiring
     _m("P2-budget-voice-only", "profile", "budget check for the voice profile only", LC,
        [("if profiles.has_voice(self.profile):        # VB1 CP7b / vbc P2",
@@ -152,21 +216,34 @@ MUTANTS: Final[tuple[Mutant, ...]] = (
     _m("P8-seed-voice-only", "profile", "binding and line seeded for the voice profile only", PV,
        [("if profiles.has_voice(_ACTIVE.get()):", "if _ACTIVE.get() == profiles.VOICE:")],
        [f"{PP}::test_vbc_h6_install_voice_vbc_target_254_and_starts",
-        f"{PP}::test_vbc_h9_health_clean_exit_0"]),
+        f"{PP}::test_vbc_h9_health_clean_exit_0"],
+       # the profile is re-measured under the mutant, so the install pin accepts the unseeded
+       # install and the seed assertion itself is the witness (H-G1, P8)
+       remeasure="voice-vbc"),
     *(_m(f"P9-drop-{t}", "profile", f"{t} rows not runtime-mutable", SS,
          [(f'"{{tenant}}.{t}"', '"{tenant}.m05_vbc_mutant_none"')],
          [f"{PU}::test_vbc_u_seal_scope_vbc_rows_mutable_definitions_sealed",
           f"{PP}::test_vbc_h8_vbc_rows_mutable_after_first_start"])
       for t in ("m05_vbc_calls", "m05_vbc_tool_calls", "m05_vbc_offer_choices",
                 "m05_vbc_reconciliations")),
-    _m("P9-sealed-view-drops-vbc-catalog", "profile",
-       "sealed_view also drops the vbc catalogue entries (triggers, functions)", SS,
-       [('if not (k.startswith("rows:") and is_runtime_mutable(k[len("rows:"):]))}',
-         'if not ((k.startswith("rows:") and is_runtime_mutable(k[len("rows:"):]))'
-         ' or "vbc" in k)}')],
-       [f"{PU}::test_vbc_u_seal_scope_vbc_rows_mutable_definitions_sealed",
-        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_disabled]",
-        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[health_altered]"]),
+    # H-G2: effective catalogue omissions, re-measured so the ready pin (SEALED_READY_DIGEST)
+    # is the mutant's own and the first start succeeds; the tamper refusal is the oracle. The
+    # other category's tamper rows are carried as controls (they must still be refused).
+    _m("P9-sealed-view-drops-vbc-triggers", "profile",
+       "sealed_view drops the vbc trigger entries", SS, [(_SV_OLD, _SV_TRIGGERS)],
+       [f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_disabled]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_dropped]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_rebound]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[health_altered]"],
+       remeasure="voice-vbc", probe=_PROBE_TRIGGERS),
+    _m("P9-sealed-view-drops-vbc-functions", "profile",
+       "sealed_view drops the vbc function entries (t239-t254 gateways, t253 trigger function)",
+       SS, [(_SV_OLD, _SV_FUNCTIONS)],
+       [f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[health_altered]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[health_dropped]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_function_altered]",
+        f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused[trigger_disabled]"],
+       remeasure="voice-vbc", probe=_PROBE_FUNCTIONS),
     _m("P10-no-cli-choice", "profile", "init --profile has no voice-vbc choice", MN,
        [('"voice", "voice-vbc"),', '"voice"),')],
        [f"{PP}::test_vbc_h6_cli_init_profile_voice_vbc"]),
@@ -243,12 +320,23 @@ MUTANTS: Final[tuple[Mutant, ...]] = (
        [("AND c.ending_since IS NULL),", "AND false),")],
        [f"{HP}::test_vbc_h3s_health_is_scoped_to_provider_org_and_clinic",
         f"{HP}::test_vbc_h4_upgrade_keeps_pre_existing_ending_rows_unknown"]),
-    _m("t254-invoker", "t254", "health gateway SECURITY INVOKER", UN, [],
+    # H-G1: the platform install policy itself refuses a non-definer typed function
+    # (function_policy: security_definer required), so that guard is relaxed in the scratch
+    # copy too; the invoker gateway is then INSTALLED and H5 must catch it at its own step.
+    _m("t254-invoker", "t254",
+       "health gateway SECURITY INVOKER (template, policy, verification and installed-state"
+       " profile consistent; platform definer guard relaxed)", UN, [],
        [f"{HP}::test_vbc_h5a_health_grants_and_shape",
-        f"{HP}::test_vbc_h5b_health_runs_inside_a_read_only_transaction"], append=_INVOKER),
+        f"{HP}::test_vbc_h5b_health_runs_inside_a_read_only_transaction"], append=_INVOKER,
+       also=[("haloflow/m01/provisioning/function_policy.py",
+              "        _require(f['security_definer'] and f['volatility'] in",
+              "        _require(f['volatility'] in")]),
+    # H-G1: the direct health boundary row asserts threshold_s == HEALTH_THRESHOLD_S (600) at
+    # its own read; the synthetic H9 row is not used (its install pin rejects the changed body)
     _m("t254-threshold-value", "t254", "threshold_s reported as 300", UN,
        [("'threshold_s', 600", "'threshold_s', 300")],
-       [f"{HP}::test_vbc_h5a_health_grants_and_shape", f"{PP}::test_vbc_h9_health_clean_exit_0"]),
+       [f"{HP}::test_vbc_h3_health_boundaries[ending_at_600-expected0]",
+        f"{HP}::test_vbc_h3_health_boundaries[bound_old-expected4]"]),
     # the health CLI
     _m("cli-attest-skipped", "cli", "health skips the A1 attestation", OP,
        [("            await asyncio.to_thread(rt.attest)           # A1: the seal, before any pool\n",  # noqa: E501 - exact source text
@@ -271,6 +359,76 @@ MUTANTS: Final[tuple[Mutant, ...]] = (
     _m("MH-F3c-connect", "cli", "health attempts a connection before the config check", OP,
        [_CONNECT_FIRST], [f"{PP}::test_vbc_h9_health_config_refused_before_io"]),
 )
+_P = "test_vbc_profile_postgres.py:"
+_H = "test_vbc_health_postgres.py:"
+_U = "test_vbc_profile_units.py:"
+_H6I = f"{PP}::test_vbc_h6_install_voice_vbc_target_254_and_starts"
+_H8M = f"{PP}::test_vbc_h8_concurrent_first_marker_starts"
+_H8B = f"{PP}::test_vbc_h8_budget_refused_before_io"
+_TAMPER = f"{PP}::test_vbc_h6_seal_tamper_after_first_start_refused"
+_H3C = f"{HP}::test_vbc_h3c_ending_age_is_the_first_transition_not_created_or_updated"
+_H3S = f"{HP}::test_vbc_h3s_health_is_scoped_to_provider_org_and_clinic"
+_CFG = f"{PP}::test_vbc_h9_health_config_refused_before_io"
+_MALF = f"{PU}::test_vbc_u_health_exit_malformed_value_refused"
+# The intended witness of each mutant (reviewed against the discovery run at the exact source):
+# (row id prefix, test-file frame of the asserting step, or message text). Line numbers are the
+# frozen modules' at 0db11fb plus amendment 2 (6c92ab9).
+WITNESSES: Final[dict[str, list[tuple[str, str]]]] = {
+    "P2-budget-voice-only": [(_H8B, _P + "526")],            # start not refused
+    "MH-F3a": [(_H8B, _P + "527")],                          # recorder saw state access
+    "MH-F3b": [(_H8B, _P + "527")],                          # recorder saw a connection
+    "P3-wait-voice-only": [(_H8M, _P + "598")],              # states != [refused, running]
+    "P4-vbruntime-voice-only": [(_H6I, _P + "301"), (_H8M, _P + "598")],
+    "P5-marker-voice-only": [(_H8M, _P + "598")],
+    "P6-profile-module": [(f"{PU}::test_vbc_u_installed_profile_module", _U + "141")],
+    "P7-inventory-missing-table": [(f"{PU}::test_vbc_u_inventory_voice_vbc", _U + "117")],
+    "P8-seed-voice-only": [(_H6I, _P + "298")],              # no seeded clinic binding
+    **{f"P9-drop-{t}": [(f"{PU}::test_vbc_u_seal_scope_vbc_rows_mutable_definitions_sealed",
+                         _U + "124")]
+       for t in ("m05_vbc_calls", "m05_vbc_tool_calls", "m05_vbc_offer_choices",
+                 "m05_vbc_reconciliations")},
+    "P9-sealed-view-drops-vbc-triggers": [(f"{_TAMPER}[trigger_disabled]", _P + "420")],
+    "P9-sealed-view-drops-vbc-functions": [(f"{_TAMPER}[health_altered]", _P + "420"),
+                                           (f"{_TAMPER}[trigger_function_altered]", _P + "420")],
+    "P10-no-cli-choice": [(f"{PP}::test_vbc_h6_cli_init_profile_voice_vbc", _P + "318")],
+    "P11-serve-accepts-voice-vbc": [(f"{PU}::test_vbc_u_check_request_mismatch", _U + "158"),
+                                    (f"{PP}::test_vbc_h8_serve_refused_on_voice_vbc",
+                                     "serve lifespan started on a voice-vbc install")],
+    "t253-insert-null": [(f"{HP}::test_vbc_h2a_insert", _H + "176")],
+    "t253-insert-keeps-supplied": [(f"{HP}::test_vbc_h2a_insert", _H + "176"),
+                                   (f"{HP}::test_vbc_h2b_insert", _H + "187")],
+    "t253-existing-overwritable": [(f"{HP}::test_vbc_h2c_update", _H + "197")],
+    "t253-transition-null": [(f"{HP}::test_vbc_h1_first_transition", _H + "132"),
+                             (_H3C, _H + "341")],
+    "t253-transition-clock": [(f"{HP}::test_vbc_h1_first_transition", _H + "132"),
+                              (_H3C, _H + "341")],
+    "t253-transition-any-state": [(f"{HP}::test_vbc_h2d_ending_row", _H + "217")],
+    "t253-else-takes-new": [(f"{HP}::test_vbc_h2d_ending_row", _H + "217")],
+    "t254-ending-lt": [(f"{HP}::test_vbc_h3_health_boundaries[ending_at_600", _H + "278")],
+    "t254-pending-lt": [(f"{HP}::test_vbc_h3_health_boundaries[pending_at_600", _H + "278")],
+    "MH-F1a": [(_H3C, _H + "343")],
+    "MH-F1b": [(_H3C, _H + "343")],
+    "MH-F1c": [(f"{HP}::test_vbc_h3d_pending_age", _H + "374")],
+    "t254-ending-org-dropped": [(_H3S, _H + "310")],
+    "t254-ending-clinic-dropped": [(_H3S, _H + "310")],
+    "MH-F2": [(_H3S, _H + "310")],
+    "t254-pending-clinic-dropped": [(_H3S, _H + "310")],
+    "t254-unknown-ignored": [(_H3S, _H + "311"),
+                             (f"{HP}::test_vbc_h4_upgrade", _H + "390")],
+    "t254-invoker": [(f"{HP}::test_vbc_h5a_health_grants_and_shape", _H + "401"),
+                     (f"{HP}::test_vbc_h5b_health_runs", _H + "424")],
+    "t254-threshold-value": [(f"{HP}::test_vbc_h3_health_boundaries", "'threshold_s': 300")],
+    "cli-attest-skipped": [(f"{PP}::test_vbc_h9_activation_tamper", _P + "806")],
+    "cli-unknown-not-advised": [(f"{PU}::test_vbc_u_health_exit_each_count_is_3", _U + "180"),
+                                (f"{PP}::test_vbc_h9_health_count_exit_3", _P + "709")],
+    "cli-malformed-shape-clean": [(_MALF, _U + "193")],
+    "cli-malformed-count-clean": [(_MALF, _U + "193")],
+    "MH-F3c-state": [(_CFG, _P + "772")],
+    "MH-F3c-connect": [(_CFG, _P + "772")],
+}
+assert set(WITNESSES) == {m.mid for m in _DECLARED}, set(WITNESSES) ^ {m.mid for m in _DECLARED}
+MUTANTS: Final = tuple(dataclasses.replace(m, witness=tuple(WITNESSES[m.mid])) for m in _DECLARED)
+
 CONTROL_ROWS: Final = (PU, f"{HP}::test_vbc_h3_health_boundaries[ending_at_600-expected0]",
                        f"{PP}::test_vbc_h9_health_clean_exit_0")
 
@@ -289,11 +447,48 @@ def apply(src: Path, m: Mutant) -> list[dict[str, str]]:
     if hashlib.sha256(text.encode()).hexdigest() == before:
         raise SystemExit(f"{m.mid}: no change")
     target.write_text(text)
-    return [{"path": m.path, "before_sha256": before,
-             "after_sha256": hashlib.sha256(text.encode()).hexdigest()}]
+    record = [{"path": m.path, "before_sha256": before,
+               "after_sha256": hashlib.sha256(text.encode()).hexdigest()}]
+    for path, old, new in m.also:
+        other = src / path
+        body = other.read_text()
+        was = hashlib.sha256(body.encode()).hexdigest()
+        if body.count(old) != 1:
+            raise SystemExit(f"{m.mid}: also-edit text occurs {body.count(old)} times in {path}")
+        body = body.replace(old, new)
+        other.write_text(body)
+        record.append({"path": path, "before_sha256": was,
+                       "after_sha256": hashlib.sha256(body.encode()).hexdigest()})
+    return record
 
 
-_ROW: Final = re.compile(r"^(PASSED|FAILED|ERROR) (\S+)(?: - (.*))?$")
+_FRAME: Final = re.compile(r"^(tests/\S+\.py):(\d+): ", re.M)
+
+
+def junit_outcomes(path: Path) -> list[dict[str, Any]]:
+    """Structured per-row outcomes from pytest's own JUnit record (complete node ids, including
+    parameters with spaces). outcome: PASSED, FAILED (call phase), ERROR (setup/teardown or
+    collection) or SKIPPED; for a non-pass the message, the test-file frames
+    ("<file>.py:<line>", outermost first) and the crash frame (innermost)."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for tc in ET.parse(path).getroot().iter("testcase"):
+        file = tc.get("file") or (tc.get("classname", "").replace(".", "/") + ".py")
+        row = f"{file}::{tc.get('name', '')}"
+        outcome, message, text = "PASSED", "", ""
+        for child in tc:
+            if child.tag in ("failure", "error", "skipped"):
+                outcome = {"failure": "FAILED", "error": "ERROR", "skipped": "SKIPPED"}[child.tag]
+                message = child.get("message", "") or ""
+                text = child.text or ""
+                break
+        if outcome == "ERROR" and "failed on teardown" in message:
+            outcome = "ERROR_TEARDOWN"
+        frames = [f"{m.group(1)}:{m.group(2)}" for m in _FRAME.finditer(text)]
+        rows.append({"outcome": outcome, "row": row, "message": message[:500],
+                     "frames": frames, "crash": frames[-1] if frames else ""})
+    return rows
 
 
 def venv_for(src: Path, out: Path, base_python: str) -> Path:
@@ -340,7 +535,7 @@ def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python:
     base.parent.mkdir(exist_ok=True)
     cmd = [py, "-B", "-P", "-m", "pytest", *rows, "-n", "1", "--dist", "loadfile",
            "--max-worker-restart=0", "-q", "-rA", "-p", "no:randomly", "-p", "no:cacheprovider",
-           f"--basetemp={base}",
+           f"--basetemp={base}", f"--junitxml={out / 'junit.xml'}", "-o", "junit_family=xunit1",
            "-o", f"faulthandler_timeout={ROW_FAULTHANDLER_S}"]
     t0 = time.time()
     # Own process group, bounded: a mutant that makes a row hang (an unbounded wait in a frozen
@@ -363,17 +558,67 @@ def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python:
     log.write_text(f"command {' '.join(cmd)}\ncwd {hf}\nimport origin {origin}\n"
                    f"exit {rc}\ntimed_out {timed_out} after {MUTANT_TIMEOUT_S}s\n"
                    f"{stdout}\n{stderr}")
-    outcomes: list[dict[str, str]] = []
-    for line in stdout.splitlines():
-        mo = _ROW.match(line.strip())
-        if mo:
-            outcomes.append({"outcome": mo.group(1), "row": mo.group(2),
-                             "message": (mo.group(3) or "")[:300]})
+    outcomes = junit_outcomes(out / "junit.xml")
     shutil.rmtree(base, ignore_errors=True)
     return {"exit": rc, "timed_out": timed_out, "origin": origin, "child_src": child_src,
             "seconds": round(time.time() - t0, 1), "outcomes": outcomes,
             "tail": (stdout.strip().splitlines() or [""])[-1],
             "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}
+
+
+def verdict_for(m: Mutant, r: dict[str, Any], origin_ok: bool) -> tuple[str, list[str]]:
+    """KILLED only with the declared witness: a target row FAILED in its call phase at the
+    expected frame/message. Setup/teardown/collection errors and failures elsewhere never earn
+    credit (H-G1). Returns (verdict, the witnesses that matched)."""
+    if not origin_ok:
+        return "INVALID_ORIGIN", []
+    if r["timed_out"]:
+        return "TIMEOUT", []
+    outcomes: list[dict[str, Any]] = r["outcomes"]
+    hits = [f"{o['row'].split('::')[-1]} @ {needle}" for prefix, needle in m.witness
+            for o in outcomes
+            if o["outcome"] == "FAILED" and o["row"].startswith(prefix)
+            and (any(needle in f for f in o["frames"]) or needle in o["message"])]
+    if hits:
+        return "KILLED", hits
+    if any(o["outcome"].startswith("ERROR") for o in outcomes):
+        return "SETUP_ERROR", []
+    if any(o["outcome"] == "FAILED" for o in outcomes):
+        return ("OFF_TARGET" if m.witness else "UNWITNESSED"), []
+    return "SURVIVED", []
+
+
+def remeasure(src: Path, out: Path, profile: str, pg_bin: str) -> dict[str, Any]:
+    """Re-measure `profile` in the scratch tree with the mutant interpreter, so the install
+    pins (POINTS, SEALED_READY_DIGEST) are the mutant's own and an install mismatch cannot
+    stand in for the row's oracle. Records the pins before and after."""
+    hf = src.parent
+    target = src / "haloflow" / "synthetic" / f"installed_profile_{profile.replace('-', '_')}.py"
+
+    def pins() -> dict[str, str]:
+        text = target.read_text()
+        return {k: (re.search(rf'^{k}: Final = "([0-9a-f]+)"', text, re.M) or ["", ""])[1]
+                for k in ("PROFILE_ID", "SEALED_READY_DIGEST")} | {
+            "sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+    before = pins()
+    env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(src), "HALOFLOW_SYNTHETIC_PG_BIN": pg_bin,
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    py = out / "venv" / "bin" / "python"
+    t0 = time.time()
+    p = subprocess.run([str(py), "-B", str(hf / "scripts" / "b2_measure_profile.py"),
+                        "--profile", profile], cwd=hf / "scripts", env=env, capture_output=True,
+                       text=True, timeout=MUTANT_TIMEOUT_S)
+    (out / "remeasure.log").write_text(f"exit {p.returncode}\n{p.stdout}\n{p.stderr}")
+    return {"profile": profile, "exit": p.returncode, "seconds": round(time.time() - t0, 1),
+            "before": before, "after": pins(), "tail": (p.stdout.strip().splitlines() or [""])[-1]}
+
+
+def run_probe(out: Path, code: str) -> dict[str, Any]:
+    py = out / "venv" / "bin" / "python"
+    p = subprocess.run([str(py), "-I", "-c", code], cwd="/", capture_output=True, text=True)
+    (out / "probe.log").write_text(f"exit {p.returncode}\n{p.stdout}\n{p.stderr}")
+    return {"exit": p.returncode, "stdout": p.stdout[-2000:], "stderr": p.stderr[-2000:]}
 
 
 def scratch(wt: Path, out: Path) -> Path:
@@ -433,10 +678,12 @@ def main(argv: list[str] | None = None) -> int:
     if col.returncode != 0:
         print("COLLECTION FAILED", col.stdout[-2000:], col.stderr[-2000:], flush=True)
         return 2
-    ctl = run_rows(wt, ctl_src, CONTROL_ROWS, ctl_out, a.python, a.pg_bin)
+    # the control runs EVERY target row unmutated (each witness row must pass without the fault)
+    ctl = run_rows(wt, ctl_src, tuple(rows), ctl_out, a.python, a.pg_bin)
     res["control"] = ctl
     print("control exit", ctl["exit"], ctl["tail"], flush=True)
-    if ctl["exit"] != 0 or not str(ctl["origin"]).startswith(str(ctl_src)):
+    ctl_bad = [o["row"] for o in ctl["outcomes"] if o["outcome"] != "PASSED"]  # type: ignore[attr-defined]
+    if ctl["exit"] != 0 or ctl_bad or not str(ctl["origin"]).startswith(str(ctl_src)):
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
         print("CONTROL FAILED", flush=True)
         return 2
@@ -446,36 +693,41 @@ def main(argv: list[str] | None = None) -> int:
         mout = a.out / m.mid
         src = scratch(wt, mout)
         edits = apply(src, m)
-        r = run_rows(wt, src, m.rows, mout, a.python, a.pg_bin)
-        outcomes = r["outcomes"]
-        assert isinstance(outcomes, list)
-        bad = [o for o in outcomes if o["outcome"] in ("FAILED", "ERROR")]
-        origin_ok = str(r["origin"]).startswith(str(src))
-        if not origin_ok:
-            verdict = "INVALID_ORIGIN"
-        elif r["timed_out"]:
-            verdict = "TIMEOUT"
-        elif r["exit"] != 0 and bad:
-            verdict = "KILLED"
+        extra: dict[str, Any] = {}
+        if m.remeasure or m.probe:
+            venv_for(src, mout, a.python)
+        if m.probe:
+            extra["probe"] = run_probe(mout, m.probe)
+        if m.remeasure:
+            extra["remeasure"] = remeasure(src, mout, m.remeasure, a.pg_bin)
+        hits: list[str] = []
+        r: dict[str, Any]
+        if (m.probe and extra["probe"]["exit"] != 0) or (
+                m.remeasure and extra["remeasure"]["exit"] != 0):
+            verdict, r = "PRESTEP_FAILED", {"outcomes": [], "tail": "prestep failed"}
         else:
-            verdict = "SURVIVED"
+            r = run_rows(wt, src, m.rows, mout, a.python, a.pg_bin)
+            verdict, hits = verdict_for(m, r, str(r["origin"]).startswith(str(src)))
         rec = {"mutant": m.mid, "family": m.family, "change": m.change, "path": m.path,
                "edits": [{"old": o, "new": n} for o, n in m.edits], "append": m.append,
-               "applied": edits, "rows": list(m.rows), "verdict": verdict, **r}
+               "applied": edits, "rows": list(m.rows),
+               "witness": [list(w) for w in m.witness], "verdict": verdict,
+               "witness_hits": hits, **extra, **r}
         mutants.append(rec)
-        print(m.mid, verdict, r["tail"], flush=True)
+        print(m.mid, verdict, hits[:2], r["tail"], flush=True)
         shutil.rmtree(src.parent)
         res["mutants"] = mutants
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
-    lines = ["| Mutant | Family | Change | Verdict | Failing rows (first message) |",
-             "|---|---|---|---|---|"]
+    lines = ["| Mutant | Family | Change | Verdict | Witness hit | Non-passing rows"
+             " (phase, crash frame, message) |", "|---|---|---|---|---|---|"]
     for rec in mutants:
         oc = rec["outcomes"]
         assert isinstance(oc, list)
-        fails = "; ".join(f"{o['outcome']} {o['row'].split('::')[-1]} - {o['message'][:120]}"
-                          for o in oc if o["outcome"] != "PASSED")
+        fails = "; ".join(f"{o['outcome']} {o['row'].split('::')[-1]} @ {o['crash']} -"
+                          f" {o['message'][:100]}" for o in oc if o["outcome"] != "PASSED")
+        hit = "; ".join(rec["witness_hits"])  # type: ignore[arg-type]
         lines.append(f"| {rec['mutant']} | {rec['family']} | {rec['change']} | {rec['verdict']}"
-                     f" | {fails.replace('|', '/')} |")
+                     f" | {hit} | {fails.replace('|', '/')} |")
     killed = sum(1 for rec in mutants if rec["verdict"] == "KILLED")
     lines.append(f"\n{killed}/{len(mutants)} killed; control exit {ctl['exit']} at head {head}")
     (a.out / "RESULTS.md").write_text("\n".join(lines) + "\n")
