@@ -66,9 +66,9 @@ W11 = row("test_vbc_w11_controlled_ops_run_as_controlled_role")
 W11P = row("test_vbc_w11p_controlled_role_is_read_live")
 
 _GW_EXCEPT = ("        except psycopg.Error as error:\n"
-              "            raise GatewayError(error.sqlstate, error.diag.message_primary) from None\n"
+              "            raise GatewayError(error.sqlstate, error.diag.message_primary) from None\n"  # noqa: E501 - exact source text
               "        return value if isinstance(value, dict) else {\"value\": value}\n\n\n"
-              "# --------------------------------------------------------------------------- extension")
+              "# --------------------------------------------------------------------------- extension")  # noqa: E501 - exact source text
 _KEY_LINE = ("        key = RUNTIME_KEYS[gateway[len(GATEWAY_PREFIX):]]"
              "    # KeyError before any I/O\n")
 _BODY = "        async def body(handle: Any) -> Any:\n            row = await handle.fetch_one(key"
@@ -147,7 +147,7 @@ MUTANTS: Final = (
                         "                    await conn.execute(\"RESET ROLE\")\n"
                         # discovery (7ea4f55): a discriminator value violates its CHECK
                         # (23514); the timestamp change is a valid write of the obligation
-                        "                    await conn.execute(sql.SQL(\"UPDATE {}.m05_vb_items SET"
+                        "                    await conn.execute(sql.SQL(\"UPDATE {}.m05_vb_items SET"  # noqa: E501 - exact mutant text
                         " created_at = created_at + interval '1 second'"
                         " WHERE item_id = %s\").format(\n"
                         "                        sql.Identifier(self._schema)),"
