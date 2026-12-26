@@ -64,6 +64,27 @@ W9_PORT = row("test_vbc_w9_rollback_port_occupied")
 W10 = row("test_vbc_w10_normal_mode_has_no_controlled_path")
 W11 = row("test_vbc_w11_controlled_ops_run_as_controlled_role")
 W11P = row("test_vbc_w11p_controlled_role_is_read_live")
+_W9C = "test_vbc_w9c_failure_after_start_stops_before_unlock"
+W9C_FTR = row(f"{_W9C}[ftruncate]")
+W9C_PWE = row(f"{_W9C}[pwrite-error]")
+W9C_PWS = row(f"{_W9C}[pwrite-short]")
+W9C_FSY = row(f"{_W9C}[fsync]")
+W9C_SUP = row(f"{_W9C}[supervisor]")
+W9C_CTL = row(f"{_W9C}[control]")
+_RG1_TRY = ("            supervisor: asyncio.Task[None] | None = None\n"
+            "            serving = False\n"
+            "            try:\n")
+_RG1_WRITE = ("                lock.write({\"lifespan\": lc.voice.lifespan, \"pid\": os.getpid(),\n"
+              "                            \"mode\": plan.mode})\n")
+_RG1_SUP = ("                supervisor = asyncio.get_running_loop().create_task("
+            "_supervise(app, lc))\n")
+_RG1_SHORT = ("        if written != len(data):\n"
+              "            raise OSError(f\"run-dir lock metadata short write ({written} of"
+              " {len(data)} bytes)\")\n")
+_RG1_CLEAR = ("            if self._content is None and self._publishing:\n"
+              "                os.ftruncate(fd, 0)\n"
+              "                os.fsync(fd)\n"
+              "            elif self._content is not None:\n")
 
 _GW_EXCEPT = ("        except psycopg.Error as error:\n"
               "            raise GatewayError(error.sqlstate, error.diag.message_primary) from None\n"  # noqa: E501 - exact source text
@@ -255,6 +276,27 @@ MUTANTS: Final = (
        [("            or stat.S_IMODE(st.st_mode) != 0o700:",
          "            or stat.S_IMODE(st.st_mode) & 0o007:")],
        [W1_MODE], witness=[(W1_MODE, F + "875"), (W1_MODE, F + "876")]),
+    # --- Codex 945bef9e R-G1 (accepted c4e65d20): each fault reverts one part of the fix
+    _m("RG1-write-before-try", "rg1", "lock metadata published outside the stop-owning try",
+       RTM, [(_RG1_TRY + _RG1_WRITE,
+              _RG1_WRITE.replace("                ", "            ", 1)
+              .replace("\n                            ", "\n                        ")
+              + _RG1_TRY)],
+       # the lifecycle stays RUNNING past the failed start: the process ends on the terminal
+       # path (worker crash under xdist); credited only by the direct run's fatal line
+       [W9C_FTR, W9C_PWE, W9C_FSY], witness=[]),
+    _m("RG1-supervisor-before-try", "rg1", "supervisor created outside the stop-owning try",
+       RTM, [(_RG1_TRY + _RG1_WRITE, _RG1_SUP.replace("                ", "            ", 1)
+              + _RG1_TRY + _RG1_WRITE),
+             ("                    lc.request_stop(SIGNAL_REASON)\n" + _RG1_SUP,
+              "                    lc.request_stop(SIGNAL_REASON)\n")],
+       [W9C_SUP], witness=[]),
+    _m("RG1-short-write-unchecked", "rg1", "a short metadata write is not a failure", RTM,
+       [(_RG1_SHORT, "")],
+       [W9C_PWS], witness=[(W9C_PWS, F + "1842")]),
+    _m("RG1-partial-not-cleared", "rg1", "a partial publication is left in the lock on release",
+       RTM, [(_RG1_CLEAR, "            if self._content is not None:\n")],
+       [W9C_PWS, W9C_FSY], witness=[(W9C_PWS, F + "1852"), (W9C_FSY, F + "1852")]),
 )
 
 CONTROL_ROWS: Final = (W5_CAT,)
@@ -265,7 +307,10 @@ CONTROL_ROWS: Final = (W5_CAT,)
 #: kept) and credited KILLED_TERMINAL when stderr carries exactly this fatal line. Reported as
 #: its own verdict, never as KILLED. S7-ctl-pooled: the kept `/ctl` connection is an owned
 #: backend, so D6 quiescence refuses the stop (W10 pins `/ctl` among the owned names).
-TERMINAL_WITNESS: Final = {"S7-ctl-pooled": "fatal: POOL_NOT_QUIESCENT quiesce"}
+TERMINAL_WITNESS: Final = {"S7-ctl-pooled": "fatal: POOL_NOT_QUIESCENT quiesce",
+                           # R-G1 reverts: the fatal line is pinned from the discovery run
+                           "RG1-write-before-try": "DISCOVERY",
+                           "RG1-supervisor-before-try": "DISCOVERY"}
 
 
 def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
