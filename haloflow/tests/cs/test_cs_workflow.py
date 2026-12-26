@@ -640,7 +640,7 @@ def test_cs_wf15_advisory_job_gates(tmp_path: Path) -> None:
 # The worker count reaches pytest (gate) and gate-reachability.sh C12 (reach) only through
 # HALOFLOW_TEST_WORKERS. It must be "4" exactly on the verify-m01 gate step and on the two
 # --rows test-ci reach entries, and ABSENT (not empty) everywhere else: the serial Make and
-# mutation paths, and the other four reach entries (C12 refuses an empty value there).
+# mutation paths, and the other six reach entries (C12 refuses an empty value there).
 
 WORKERS_VAR = "HALOFLOW_TEST_WORKERS"
 REACH = "verify-m01-reach"
@@ -648,8 +648,11 @@ REACH_MATRIX = [
     {"rows": "lint-type", "part": "full"},
     {"rows": "test-ci", "part": "a", "workers": D7_WORKERS},
     {"rows": "test-ci", "part": "b", "workers": D7_WORKERS},
-    {"rows": "test-make", "part": "a"},
-    {"rows": "test-make", "part": "b"},
+    # amendment P2 (2026-12-26): four single-run Make parts replace test-make a/b
+    {"rows": "test-make", "part": "a1"},
+    {"rows": "test-make", "part": "a2"},
+    {"rows": "test-make", "part": "b1"},
+    {"rows": "test-make", "part": "b2"},
     {"rows": "test-unit", "part": "full"},
 ]
 
@@ -704,9 +707,10 @@ def test_cs_wf16_gate_step_workers_agree_with_the_line() -> None:
 
 
 def test_cs_wf17_reach_matrix_and_harness_step_selection() -> None:
-    """Exact six-entry matrix, `workers` only on test-ci a/b; two harness steps with identical run
-    text and complementary matrix.rows guards; for every actual entry exactly one step runs, and
-    its effective env has HALOFLOW_TEST_WORKERS == "4" for test-ci and no such key otherwise."""
+    """Exact eight-entry matrix (amendment P2), `workers` only on test-ci a/b; two harness steps
+    with identical run text and complementary matrix.rows guards; for every actual entry exactly
+    one step runs, and its effective env has HALOFLOW_TEST_WORKERS == "4" for test-ci and no such
+    key otherwise."""
     include = jobs()[REACH]["strategy"]["matrix"]["include"]
     assert include == REACH_MATRIX
     assert WORKERS_VAR not in (workflow().get("env") or {})

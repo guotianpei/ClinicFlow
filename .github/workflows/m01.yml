@@ -259,6 +259,10 @@ jobs:
   # Amended 2026-12-06 (P1): the test-ci and test-make C09 rows ran four full gate test
   # runs each and passed the 6h limit (run 47611158934). Each is split into --part a
   # (baseline + m02 specimen) and --part b (m01 specimen + post-run), two runs per job.
+  # Amended 2026-12-26 (P2, Codex REVISE e0e1e902): test-make b passed the 6h limit again
+  # (run 51930131314; serial make test ~2.5-3.1h per run). test-make runs as four single-run
+  # parts: a1 baseline, a2 m02 specimen + bounded recovery, b1 m01 specimen + bounded
+  # recovery, b2 independent clean control (not a post-run). test-ci a/b are unchanged.
   verify-m01-reach:
     needs: resolve
     if: ${{ needs.resolve.outputs.mode == 'FULL' }}
@@ -272,8 +276,10 @@ jobs:
           - {rows: lint-type, part: full}
           - {rows: test-ci, part: a, workers: "4"}
           - {rows: test-ci, part: b, workers: "4"}
-          - {rows: test-make, part: a}
-          - {rows: test-make, part: b}
+          - {rows: test-make, part: a1}
+          - {rows: test-make, part: a2}
+          - {rows: test-make, part: b1}
+          - {rows: test-make, part: b2}
           - {rows: test-unit, part: full}
     runs-on: ubuntu-24.04
     services:

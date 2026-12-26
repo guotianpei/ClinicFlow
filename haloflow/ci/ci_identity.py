@@ -5,7 +5,8 @@ revision and records it:
   1. ``git rev-parse HEAD`` equals ``--tested``;
   2. the parents read from the checked-out commit object's own header (``git cat-file commit
      HEAD``; shallow-safe, the reader ``ci_resolve`` uses) equal ``--expect-parents`` in order;
-  3. ``(kind, job, rows, part)`` is one of the ten valid execution identities.
+  3. ``(kind, job, rows, part)`` is one of the twelve valid execution identities
+     (eleven FULL plus the advisory scoped job; amendment P2, 2026-12-26).
 Then it writes the closed-schema record to ``--out``. Any failure: exit 1, ``ci_identity:
 REFUSED: ...``, no file.
 
@@ -41,8 +42,11 @@ FULL_INVENTORY: tuple[tuple[str, str | None, str | None], ...] = (
     ("verify-m01-reach", "lint-type", "full"),
     ("verify-m01-reach", "test-ci", "a"),
     ("verify-m01-reach", "test-ci", "b"),
-    ("verify-m01-reach", "test-make", "a"),
-    ("verify-m01-reach", "test-make", "b"),
+    # amendment P2 (2026-12-26): four single-run Make parts replace test-make a/b
+    ("verify-m01-reach", "test-make", "a1"),
+    ("verify-m01-reach", "test-make", "a2"),
+    ("verify-m01-reach", "test-make", "b1"),
+    ("verify-m01-reach", "test-make", "b2"),
     ("verify-m01-reach", "test-unit", "full"),
     ("verify-m01-mutation", None, None),
     ("verify-m01-b2-mutation", None, None),

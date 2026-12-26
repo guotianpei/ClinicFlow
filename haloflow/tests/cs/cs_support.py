@@ -32,7 +32,7 @@ Contract pinned by these tests (Codex ALIGN c91c8de4 on CS CP0 v1r2,
       [--inputs-pr X --inputs-head Y] --output FILE`` using ``gh`` and ``git`` from PATH.
 
 ``ci_identity``
-  ``FULL_INVENTORY`` (nine (job, rows, part) tuples), ``ADVISORY`` ((job, None, None)).
+  ``FULL_INVENTORY`` (eleven (job, rows, part) tuples, P2), ``ADVISORY`` ((job, None, None)).
   ``artifact_name(kind, job, rows, part, run_id, attempt) -> str``.
   CLI ``stage`` and ``check`` (arguments in the CP0 v1r2 section 4).
 """
