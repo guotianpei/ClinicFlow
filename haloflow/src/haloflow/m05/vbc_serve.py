@@ -27,16 +27,15 @@ its own port"; key handling R1) and C4s (`build_controlled_test_service` is call
 `sys.argv[1:]`, `environ` to `os.environ`. `plan = plan_launch(argv, environ)`; on
 `LaunchRefused` it writes one line `vbc_serve: refused: <message>` to stderr and returns
 `EXIT_REFUSED` (2) without calling `build` or `serve`. Otherwise `app = build(plan)` (default
-`construct_app`), `serve(app, host=plan.host, port=plan.port)` (default `uvicorn.run`, looked up
-at call time), and returns 0.
+`construct_app(plan, environ=environ)`), then `serve(app, host=plan.host, port=plan.port)`
+(default: `uvicorn.Server(uvicorn.Config(...))` with the vbc signal bridge, looked up at call
+time). A `LaunchRefused` from the build is a refusal as above. The exit code and the final line
+follow the `vbc_runtime` module docstring (0, 1, 2; 3 is the inherited terminal path); a build
+that records no vbc state (a test build) returns 0 after `serve` returns.
 
-`construct_app(plan)` is the real wiring (service over production gateways and adapter, then
-`vbc_listener.build_app(settings_of(plan), service.handle, ...)`). Its gateway/adapter wiring is
-NOT pinned by `test_vbc_serve.py` (no database, no network there).
-
-Green-prep: the production gateway and adapter classes the service needs do not exist in the
-package yet (the binding/ledger tests use test-local gateways), so `construct_app` refuses with
-NotImplementedError naming that later gate; planning, selection, gating and serving are complete.
+`construct_app(plan, environ=...)` is the real wiring (vbc G-WIRE CP-R): `vbc_runtime.build_app`
+composes the synthetic voice lifecycle, the vbc extension and the listener. Its wiring is pinned
+by `tests/synthetic/test_vbc_wire_postgres.py`, not by `test_vbc_serve.py` (no database there).
 """
 
 from __future__ import annotations
@@ -135,21 +134,68 @@ def settings_of(plan: LaunchPlan) -> VbcSettings:
 
 
 def construct_app(plan: LaunchPlan, *, environ: Mapping[str, str] | None = None) -> Any:
-    """The real application construction (module docstring; not pinned by the unit tests).
-    vbc G-WIRE CP-R red skeleton: the contract is `vbc_runtime`'s module docstring."""
-    raise NotImplementedError("VBC CP-R skeleton")
+    """The real application construction: `vbc_runtime.build_app` (the contract is
+    `vbc_runtime`'s module docstring). Raises `vbc_runtime.VbcConfigRefused` (a
+    `LaunchRefused`) for a refused configuration, before any I/O."""
+    from haloflow.m05 import vbc_runtime
+
+    return vbc_runtime.build_app(plan, os.environ if environ is None else environ)
 
 
 def _serve_uvicorn(app: Any, *, host: str, port: int) -> None:
+    """`uvicorn.Server(Config(...))` with the signal bridge on the Server instance
+    (`vbc_runtime` docstring "Signals")."""
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port)
+    from haloflow.m05 import vbc_runtime
+
+    config = uvicorn.Config(app, host=host, port=port, lifespan="on",
+                            timeout_graceful_shutdown=vbc_runtime.GRACEFUL_SHUTDOWN_S)
+    server = uvicorn.Server(config)
+    state = getattr(app, "state", None)
+    if state is not None:
+        state.vbc_server = server
+
+    def handle_exit(sig: int, frame: Any) -> None:
+        vbc_runtime.signal_stop(app, server)
+
+    server.handle_exit = handle_exit  # type: ignore[method-assign]
+    server.run()
+
+
+def _finish(app: Any, error: BaseException | None) -> int:
+    """`main`'s exit code and final line from what the lifespan recorded (module docstring)."""
+    from haloflow.m05 import vbc_runtime
+
+    state = getattr(app, "state", None)
+    outcome = getattr(state, "vbc_outcome", None)
+    if outcome is None and error is not None and not isinstance(error, SystemExit):
+        outcome = vbc_runtime.outcome_of(error)
+    if outcome is not None:
+        kind, code = outcome
+        if kind == "refused":
+            print(f"vbc_serve: refused: {code}", file=sys.stderr)
+            return EXIT_REFUSED
+        print("vbc_serve: failed: start", file=sys.stderr)
+        return vbc_runtime.EXIT_START_FAILED
+    if error is not None:           # e.g. the listener bind failed after a drained lifespan
+        print("vbc_serve: failed: start", file=sys.stderr)
+        return vbc_runtime.EXIT_START_FAILED
+    result = getattr(state, "vbc_result", None)
+    if state is None or result is None:     # no vbc lifespan ran (a test build)
+        return 0
+    stop_code = state.lifecycle.stop_code
+    print(f"vbc_serve: stopped: {result.disposition} {stop_code} {result.reason}",
+          file=sys.stderr)
+    if result.disposition == "drained" and stop_code == "RUNTIME_STOPPED":
+        return 0
+    return vbc_runtime.EXIT_RUNTIME_STOPPED
 
 
 def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None = None,
          serve: Callable[..., Any] | None = None,
          build: Callable[[LaunchPlan], Any] | None = None) -> int:
-    """Plan, build, serve (module docstring). Returns 0, or `EXIT_REFUSED` on a refusal."""
+    """Plan, build, serve (module docstring and `vbc_runtime` exit codes)."""
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
     try:
@@ -157,9 +203,17 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     except LaunchRefused as error:
         print(f"vbc_serve: refused: {error}", file=sys.stderr)
         return EXIT_REFUSED
-    app = (construct_app if build is None else build)(plan)
-    (_serve_uvicorn if serve is None else serve)(app, host=plan.host, port=plan.port)
-    return 0
+    try:
+        app = construct_app(plan, environ=env) if build is None else build(plan)
+    except LaunchRefused as refused:
+        print(f"vbc_serve: refused: {refused}", file=sys.stderr)
+        return EXIT_REFUSED
+    failure: BaseException | None = None
+    try:
+        (_serve_uvicorn if serve is None else serve)(app, host=plan.host, port=plan.port)
+    except (Exception, SystemExit) as caught:  # noqa: BLE001 - mapped to a closed exit code
+        failure = caught
+    return _finish(app, failure)
 
 
 __all__ = ["BIND_HOST", "CONTROLLED_ENV", "CONTROLLED_FLAG", "DEFAULT_PORT", "EXIT_REFUSED",

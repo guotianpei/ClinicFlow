@@ -1442,10 +1442,13 @@ def w7_seed(inst: b3.Install, loop: str, t0: datetime) -> Callable[[], bool]:
         admin_tx(inst, [(_VBC_CALL, (ORG, cid, ASSISTANT, PHONE, line_of(inst), CLINIC, "BOUND",
                                      None, t0 - timedelta(minutes=50),
                                      t0 - timedelta(minutes=40), t0 - timedelta(minutes=40)))])
+        # green amendment G-A3: the idle step begins the end (ENDING, disconnect, ending_since
+        # set by the t253 trigger) and, the call attaching to VB1, completes it in the same step
+        # (ENDED keeps end_kind and ending_since); both are that loop's effect
         return lambda: [r[:2] for r in e4.q(
             inst, "SELECT state, end_kind, ending_since FROM {s}.m05_vbc_calls"
                   " WHERE call_id = %s AND ending_since IS NOT NULL", (cid,))] \
-            == [("ENDING", "disconnect")]
+            in ([("ENDING", "disconnect")], [("ENDED", "disconnect")])
     if loop == "vbc_end":
         seeded = t0 - timedelta(minutes=2)
         admin_tx(inst, [(_VBC_CALL, (ORG, cid, ASSISTANT, PHONE, line_of(inst), CLINIC,
@@ -1479,6 +1482,7 @@ def test_vbc_w7_each_loop_has_its_database_effect(pg: s.PgCluster, tmp_path: Pat
     `voice.tasks`, and that loop's first step (run at once by `run_loop`) produces its database
     effect. A mutation removing the loop is killed by its row (CP-R green campaign)."""
     inst = vbc_install(pg, tmp_path)
+    e4.first_start(inst, VOICE_VBC)   # green amendment G-A1: seed after the runtime marker
     t0 = datetime.now(UTC)
     effect = w7_seed(inst, loop, t0)
     assert not effect(), f"{loop}: the seed already shows the effect"
@@ -1503,7 +1507,9 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
     so the run-1 leases are expired):
     (a) VB1 refuses Auth(old token hash, line) and accepts the new route's Auth;
     (b) a new signed call binds with the new route and its offers exclude run 1's tainted slot;
-    (c) the recovery sweep takes B's non-book row to RECOVERED;
+    (c) (green amendment G-A2) B's non-book row is still CLAIMED (the recovery sweep takes only
+        RECOVERY_PENDING rows, P1a rule 5); the provider's retry of B's toolCallId takes it to
+        RECOVERED (rule 1) and answers the stored ledger reply;
     (d) VB1 recovery resolves the old op UNRESOLVED (no false confirmation); the provider's
         retry of A's toolCallId then re-executes the stored book payload and the caller hears
         the unresolved text (never a booking sentence), equal to the stored ledger reply; a
@@ -1583,8 +1589,14 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
                   " ON c.session_id = o.session_id WHERE c.provider_call_id = %s",
             (f"vapi:{ORG}:{call_c}",))}
         assert slots and tainted_slot not in slots, (tainted_slot, slots)
-        until(lambda: tool_rows(inst, call_b)["tc-b"] == ("lookup", "RECOVERED"), 60,
-              "B recovered")                                                    # (c)
+        # (c) green amendment G-A2 (P1a rules 1 and 5): the sweep never takes a CLAIMED row;
+        # the provider's retry of B's toolCallId after the lease moves it to RECOVERY_PENDING,
+        # calls VB1 handoff once and answers the recovered (callback) reply from the ledger
+        assert tool_rows(inst, call_b)["tc-b"] == ("lookup", "CLAIMED")
+        code, b_reply = post(client, tool_calls(call_b, ("tc-b", "lookup", {})))
+        assert code == 200, (code, b_reply)
+        assert tool_rows(inst, call_b)["tc-b"] == ("lookup", "RECOVERED")
+        assert result_text(b_reply, "tc-b") == ledger_reply(inst, call_b, "tc-b"), b_reply
         until(lambda: ops(inst)[0][1] == "UNRESOLVED", 60, "old op resolved")  # (d)
         [(op_after, state_after, _, _)] = ops(inst)
         assert (op_after, state_after) == (op_id, "UNRESOLVED")
@@ -1797,6 +1809,7 @@ def test_vbc_w11_controlled_ops_run_as_controlled_role(pg: s.PgCluster, tmp_path
     succeeds. (Green obligation, R-R2: a mutant recording a constant instead of the live
     `current_user` is killed.)"""
     inst = vbc_install(pg, tmp_path)
+    e4.first_start(inst, VOICE_VBC)   # green amendment G-A1: seed after the runtime marker
     t0 = datetime.now(UTC)
     sid, stmt = vb1_session(inst, t0, "PENDING_STAFF", terminal=True)
     op, op_stmts = vb1_op(sid, t0, "UNRESOLVED", lease_until=None)

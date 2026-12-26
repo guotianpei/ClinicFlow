@@ -335,12 +335,19 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         from haloflow.m05.vb_statements import VB1_STATEMENTS
 
         extra = (*extra, VB1_STATEMENTS)
+    protected = _protected()
     if include_vbc_ops:                   # G-OPS CP-H: the vbc health read (READ, unprotected)
-        from haloflow.m05.vbc_statements import VBC_HEALTH_STATEMENTS
+        from haloflow.m05.vbc_statements import (
+            VBC_HEALTH_STATEMENTS,
+            VBC_RUNTIME_PROTECTED,
+            VBC_RUNTIME_STATEMENTS,
+        )
 
-        extra = (*extra, VBC_HEALTH_STATEMENTS)
+        # G-WIRE CP-R (plan v1r3 4): the 11 runtime keys, WRITE, activation-protected
+        extra = (*extra, VBC_RUNTIME_STATEMENTS, VBC_HEALTH_STATEMENTS)
+        protected = protected | VBC_RUNTIME_PROTECTED
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
-                                   activation_protected=_protected())
+                                   activation_protected=protected)
 
 
 def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = False,

@@ -154,7 +154,7 @@ def catalog(profile: str, *, include_vbc: bool = False) -> Any:
                                        include_fx3=True, include_fx4=True, include_fx5=True)
     if profile == VOICE:
         return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True)
-    if profile == VOICE_VBC:                 # adds the health key (CP-R adds the runtime keys)
+    if profile == VOICE_VBC:                 # adds the 11 runtime keys and the health key
         return build_synthetic_catalog(**_EL_FLAGS, **_D3_FLAGS, include_vb1=True,
                                        include_vbc=True, include_vbc_ops=True)
     return build_synthetic_catalog(**_EL_FLAGS)

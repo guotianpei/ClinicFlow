@@ -402,9 +402,9 @@ class SyntheticLifecycle:
                  clearinghouse_factory: Callable[[], Any] | None = None,
                  voice_clock: Callable[[], Any] | None = None,
                  voice_extension: Any = None) -> None:
-        if voice_extension is not None:     # vbc G-WIRE CP-R red skeleton (plan v1r3 5)
-            raise NotImplementedError("VBC CP-R skeleton")
         self._environ = dict(environ)
+        # vbc G-WIRE CP-R (plan v1r3 5): passed only by vbc_serve; handed to VbRuntime.start
+        self._voice_extension = voice_extension
         # VB1 CP7b (voice profile): the voice runtime, registered before any acquisition
         # (design v1r4 3.1); `voice_clock` is the EffectiveClock base (tests freeze it).
         self.voice: Any = None
@@ -616,7 +616,8 @@ class SyntheticLifecycle:
             await self.voice.start(
                 endpoint=endpoint, expected=str(runtime.expected), schema=state["schema_key"],
                 target_oid=int(state["target_oid"]), tenant_id=state["tenant_id"], rt=rt,
-                base=self._voice_clock, request_stop=self.request_stop, fire=fire)
+                base=self._voice_clock, request_stop=self.request_stop, fire=fire,
+                extension=self._voice_extension)
         self.services = wiring.build_services(
             rt, self.note_keys, state, profile=installed,
             fax=None if self.fax is None else self.fax.service)
