@@ -1493,6 +1493,8 @@ def test_vbc_w9_rollback_port_occupied(pg: s.PgCluster, tmp_path: Path) -> None:
         sv = serve(env, tmp_path, "a", port=port)
         rc = sv.wait(180)
         assert rc != 0, sv.out()[-2000:]
+        assert "address already in use" in sv.out().lower(), sv.out()[-2000:]
+        assert "Traceback" not in sv.out(), sv.out()[-2000:]
         assert "b3.start.watcher" in sv.trace(), sv.trace()
         assert lock_content(sv.rd) is None and lock_free(sv.rd)
         assert named_backends(inst) == []
@@ -1588,3 +1590,7 @@ def test_vbc_w11_controlled_ops_run_as_controlled_role(pg: s.PgCluster, tmp_path
         ok = str(uuid.uuid4())
         assert client.portal.call(ext.gateways.call, "m05_vbc_bind",
                                   bind_command(inst, ok))["state"] == "BOUND"
+
+
+if __name__ == "__main__":
+    _child_main()
