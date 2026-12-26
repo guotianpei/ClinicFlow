@@ -98,7 +98,11 @@ MUTANTS: Final = (
     # --- Codex b20e298f: the declared CP-R faults
     _m("CR-bridge-missing", "signals", "no signal bridge: uvicorn's own handle_exit", SRV,
        [("    server.handle_exit = handle_exit  # type: ignore[method-assign]\n", "")],
-       [W8B], witness=[(W8B, F + "1634"), (W8B, F + "1636"), (W8B, F + "1645")]),
+       # discovery (7ea4f55): uvicorn re-raises the signal, the process is gone (-15) while D3
+       # should still be draining: the row's own liveness step 1637
+       # (which post-signal step fails first is timing-dependent: 1637 process gone, 1641 the
+       # held request answered 500 by the cancelled app); every witness is a post-signal step
+       [W8B], witness=[(W8B, F + n) for n in ("1636", "1637", "1641", "1645", "1646", "1647")]),
     _m("CR-supervisor-no-exit", "signals", "the supervisor never sets should_exit", RTM,
        [("    if server is not None:\n        server.should_exit = True\n",
          "    if server is not None:\n        pass                                  # MUTANT\n")],
@@ -110,8 +114,22 @@ MUTANTS: Final = (
            "        except Exception as error:                    # MUTANT\n"
            "            raise GatewayError(getattr(error, \"sqlstate\", \"XX000\"), str(error))"
            " from None\n"))],
-       [f"{W5_REF}[wrong-tenant]", f"{W5_REF}[missing-capability]"],
-       witness=[(W5_REF, F + "1148")]),
+       # discovery (7ea4f55): the W5 refusal rows do not reach the port's transaction (the
+       # resolver refuses first; the capability cases use the platform boundary directly), so
+       # the in-transaction M01 refusal is the activation one (W5 off, reason_code at 1270)
+       [W5_OFF], witness=[(W5_OFF, F + "1270")]),
+    _m("CR-m01-resolve-wrapped", "gateways", "the resolver's M01 refusal is re-raised as"
+       " GatewayError", RTM,
+       [("        context = await self.rt.resolver.resolve(\n",
+         "        try:                                              # MUTANT\n"
+         "            context = await self.rt.resolver.resolve(\n"),
+        ("            correlation_source=CorrelationSource.TRUSTED_INFRASTRUCTURE)\n\n"
+         "        async def body(",
+         "            correlation_source=CorrelationSource.TRUSTED_INFRASTRUCTURE)\n"
+         "        except Exception as error:                        # MUTANT\n"
+         "            raise GatewayError(\"XX000\", str(error)) from None\n\n"
+         "        async def body(")],
+       [f"{W5_REF}[wrong-tenant]"], witness=[(W5_REF, F + "1148")]),
     _m("CR-keyerror-after-resolve", "gateways", "the runtime-key lookup moved after resolve",
        RTM, [(_KEY_LINE, ""), (_BODY, "        key = RUNTIME_KEYS[gateway[len(GATEWAY_PREFIX):]]"
                                       "  # MUTANT\n\n" + _BODY)],
@@ -127,8 +145,11 @@ MUTANTS: Final = (
        CTL, [(_CTL_OUT, "                out = await cur.fetchone()\n"
                         "                if gateway == \"m05_vbc_reconcile\":   # MUTANT\n"
                         "                    await conn.execute(\"RESET ROLE\")\n"
+                        # discovery (7ea4f55): a discriminator value violates its CHECK
+                        # (23514); the timestamp change is a valid write of the obligation
                         "                    await conn.execute(sql.SQL(\"UPDATE {}.m05_vb_items SET"
-                        " discriminator = 'w11-mutant' WHERE item_id = %s\").format(\n"
+                        " created_at = created_at + interval '1 second'"
+                        " WHERE item_id = %s\").format(\n"
                         "                        sql.Identifier(self._schema)),"
                         " (command[\"item_id\"],))\n"
                         "                await conn.commit()\n")],
@@ -199,9 +220,28 @@ MUTANTS: Final = (
        [("        finally:\n            lock.release()\n",
          "        finally:\n            pass                                # MUTANT\n")],
        [W9_A0, W9_PORT], witness=[(W9_A0, F + "1721"), (W9_PORT, F + "1747")]),
-    _m("S7-ctl-not-closed", "controlled", "the controlled connection is kept (pooled)", CTL,
-       [("            finally:\n                await conn.close()\n",
-         "            finally:\n                pass                            # MUTANT\n")],
+    # discovery (7ea4f55): an unreferenced unclosed connection is closed by its finalizer, so
+    # "not closed" alone survived; the pooled fault keeps ONE controlled connection for reuse
+    _m("S7-ctl-pooled", "controlled", "one controlled connection kept and reused (pooled)",
+       CTL, [("            conn = await admin_op_connect(self._endpoint, self._budget,"
+              " read_only=False,\n"
+              "                                          application_name=self._voice.name("
+              "CTL_SUFFIX))\n",
+              "            conn = getattr(self, \"_pooled\", None)          # MUTANT\n"
+              "            if conn is None or conn.closed:\n"
+              "                conn = await admin_op_connect(self._endpoint, self._budget,"
+              " read_only=False,\n"
+              "                                              application_name=self._voice.name("
+              "CTL_SUFFIX))\n"
+              "                self._pooled = conn\n"
+              "            else:\n"
+              "                await conn.rollback()\n"),
+             # returned to the pool as a pool would: rolled back (so the server's
+             # idle_in_transaction timeout does not end it), kept open
+             ("            finally:\n                await conn.close()\n",
+              "            except BaseException:\n"
+              "                await conn.rollback()           # MUTANT: back to the pool\n"
+              "                raise\n")],
        [W11], witness=[(W11, "no /ctl backend")]),
     _m("S7-role-not-set", "controlled", "no SET LOCAL ROLE in the controlled transaction", CTL,
        [("                await conn.execute(sql.SQL(\"SET LOCAL ROLE {}\").format(\n"
@@ -218,6 +258,33 @@ MUTANTS: Final = (
 )
 
 CONTROL_ROWS: Final = (W5_CAT,)
+
+#: Mutants whose fault ends the PROCESS through the inherited terminal path before pytest can
+#: record the row's own failing step (the in-process app's stop runs `os._exit`): the xdist
+#: worker crashes. For these only, a crashed run is re-run directly (no xdist, `-s`, stderr
+#: kept) and credited KILLED_TERMINAL when stderr carries exactly this fatal line. Reported as
+#: its own verdict, never as KILLED. S7-ctl-pooled: the kept `/ctl` connection is an owned
+#: backend, so D6 quiescence refuses the stop (W10 pins `/ctl` among the owned names).
+TERMINAL_WITNESS: Final = {"S7-ctl-pooled": "fatal: POOL_NOT_QUIESCENT quiesce"}
+
+
+def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("PYTEST_", "CI_PYTEST_", "HALOFLOW_"))}
+    env.update(PYTHONPATH=str(src), HALOFLOW_SYNTHETIC_PG_BIN=pg_bin,
+               HALOFLOW_TEST_DISPOSABLE_CLUSTER="1", PYTHONDONTWRITEBYTECODE="1")
+    base = Path("/tmp/vbct") / ("gd" + cph.hashlib.sha256(str(out).encode()).hexdigest()[:8])
+    py = str(out / "venv" / "bin" / "python")
+    cmd = [py, "-B", "-P", "-m", "pytest", *m.rows, "-p", "no:xdist", "-s", "-q", "-rA",
+           "-p", "no:randomly", "-p", "no:cacheprovider", f"--basetemp={base}"]
+    p = subprocess.run(cmd, cwd=src.parent, env=env, capture_output=True, text=True,
+                       timeout=cph.MUTANT_TIMEOUT_S)
+    log = out / "direct.log"
+    log.write_text(f"command {' '.join(cmd)}\nexit {p.returncode}\n--- stdout\n{p.stdout}\n"
+                   f"--- stderr\n{p.stderr}")
+    shutil.rmtree(base, ignore_errors=True)
+    return {"exit": p.returncode, "stderr_tail": p.stderr[-1000:],
+            "log_sha256": cph.hashlib.sha256(log.read_bytes()).hexdigest()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -271,7 +338,15 @@ def main(argv: list[str] | None = None) -> int:
         edits = cph.apply(src, m)
         r = cph.run_rows(wt, src, m.rows, mout, a.python, a.pg_bin)
         verdict, hits = cph.verdict_for(m, r, str(r["origin"]).startswith(str(src)))
+        direct: dict[str, Any] = {}
+        if verdict == "SETUP_ERROR" and m.mid in TERMINAL_WITNESS and any(
+                "crashed" in o["message"] for o in r["outcomes"]):
+            direct = run_direct(src, m, mout, a.pg_bin)
+            line = TERMINAL_WITNESS[m.mid]
+            if direct["exit"] == 3 and line in direct["stderr_tail"].splitlines():
+                verdict, hits = "KILLED_TERMINAL", [f"direct run exit 3: {line}"]
         res["mutants"].append({
+            "direct": direct,
             "mutant": m.mid, "family": m.family, "change": m.change, "path": m.path,
             "edits": [{"old": o, "new": n} for o, n in m.edits], "append": m.append,
             "applied": edits, "rows": list(m.rows), "witness": [list(w) for w in m.witness],
@@ -287,9 +362,10 @@ def main(argv: list[str] | None = None) -> int:
                           if o["outcome"] != "PASSED")
         lines.append(f"| {rec['mutant']} | {rec['family']} | {rec['change']} | {rec['verdict']}"
                      f" | {'; '.join(rec['witness_hits'])} | {fails.replace('|', '/')} |")
-    killed = sum(1 for rec in res["mutants"] if rec["verdict"] == "KILLED")
-    lines.append(f"\n{killed}/{len(res['mutants'])} killed; control exit {ctl['exit']}"
-                 f" at head {head}")
+    killed = sum(1 for rec in res["mutants"] if rec["verdict"] in ("KILLED", "KILLED_TERMINAL"))
+    terminal = sum(1 for rec in res["mutants"] if rec["verdict"] == "KILLED_TERMINAL")
+    lines.append(f"\n{killed}/{len(res['mutants'])} killed ({terminal} KILLED_TERMINAL);"
+                 f" control exit {ctl['exit']} at head {head}")
     (a.out / "RESULTS.md").write_text("\n".join(lines) + "\n")
     print(f"{killed}/{len(res['mutants'])} killed", flush=True)
     return 0 if killed == len(res["mutants"]) else 1
