@@ -389,6 +389,9 @@ class RunDirLock:
         self.path = run_dir / LOCK_NAME
         self._fd: int | None = None
         self._content: dict[str, Any] | None = None
+        #: R-G1: set once `write` has begun changing the file under our flock; a failed or
+        #: short write leaves our own partial bytes there, which `release` then clears
+        self._publishing = False
 
     def acquire(self) -> None:
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -400,20 +403,28 @@ class RunDirLock:
         self._fd = fd
 
     def write(self, content: dict[str, Any]) -> None:
+        """Publish `content` completely or raise (R-G1): a short write is an OSError."""
         assert self._fd is not None
         data = json.dumps(content, sort_keys=True).encode()
+        self._publishing = True
         os.ftruncate(self._fd, 0)
-        os.pwrite(self._fd, data, 0)
+        written = os.pwrite(self._fd, data, 0)
+        if written != len(data):
+            raise OSError(f"run-dir lock metadata short write ({written} of {len(data)} bytes)")
         os.fsync(self._fd)
         self._content = content
 
     def release(self) -> None:
-        """Clear our own content (never another lifespan's), then unlock."""
+        """Clear our own content (never another lifespan's), then unlock. Content we only
+        partly published (a failed `write`) is ours too: we held the flock throughout."""
         fd, self._fd = self._fd, None
         if fd is None:
             return
         try:
-            if self._content is not None:
+            if self._content is None and self._publishing:
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            elif self._content is not None:
                 raw = os.pread(fd, 65536, 0)
                 with contextlib.suppress(ValueError):
                     if json.loads(raw.decode() or "null") == self._content:
@@ -521,14 +532,28 @@ def build_app(plan: Any, environ: Mapping[str, str]) -> Any:
             except BaseException as error:
                 app.state.vbc_outcome = outcome_of(error)
                 raise
-            lock.write({"lifespan": lc.voice.lifespan, "pid": os.getpid(), "mode": plan.mode})
-            if app.state.vbc_signalled:            # a signal that came before RUNNING
-                lc.request_stop(SIGNAL_REASON)
-            supervisor = asyncio.get_running_loop().create_task(_supervise(app, lc))
+            # R-G1 (Codex REVISE 945bef9e): from here the lifecycle is RUNNING, so every exit,
+            # including a failure while publishing the lock metadata or creating the
+            # supervisor (which may then never exist), requests the stop and awaits it (the
+            # inherited terminal policy applies if the drain cannot finish) before the outer
+            # `finally` releases the lock. A failure before serving keeps its start outcome.
+            supervisor: asyncio.Task[None] | None = None
+            serving = False
             try:
+                lock.write({"lifespan": lc.voice.lifespan, "pid": os.getpid(),
+                            "mode": plan.mode})
+                if app.state.vbc_signalled:            # a signal that came before RUNNING
+                    lc.request_stop(SIGNAL_REASON)
+                supervisor = asyncio.get_running_loop().create_task(_supervise(app, lc))
+                serving = True
                 yield
+            except BaseException as error:
+                if not serving:
+                    app.state.vbc_outcome = outcome_of(error)
+                raise
             finally:
-                supervisor.cancel()
+                if supervisor is not None:
+                    supervisor.cancel()
                 lc.request_stop(LIFESPAN_REASON)
                 app.state.vbc_result = await lc.wait_stopped()
         except VbcConfigRefused as error:
