@@ -1749,6 +1749,113 @@ def test_vbc_w9_rollback_port_occupied(pg: s.PgCluster, tmp_path: Path) -> None:
         assert k_v_free(inst)
 
 
+class _LockOsFault:
+    """W9c fault (Codex REVISE 945bef9e, R-G1): stands in for `vbc_runtime.os` and forwards
+    everything, except that the FIRST call of the targeted function (which is the one inside
+    `RunDirLock.write`, after `lc.start()` has succeeded) fails: `ftruncate`, `pwrite-error` and
+    `fsync` raise OSError(EIO); `pwrite-short` writes only the first half of the metadata and
+    returns the short count (a partial publication that raises nothing)."""
+
+    def __init__(self, real: Any, point: str) -> None:
+        self._real = real
+        self._point = point
+        self.fired = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def _arm(self, name: str) -> bool:
+        if self._point == name and not self.fired:
+            self.fired = True
+            return True
+        return False
+
+    def ftruncate(self, fd: int, length: int) -> None:
+        if self._arm("ftruncate"):
+            raise OSError(5, "W9c injected ftruncate failure")
+        self._real.ftruncate(fd, length)
+
+    def pwrite(self, fd: int, data: bytes, offset: int) -> int:
+        if self._arm("pwrite-error"):
+            raise OSError(5, "W9c injected pwrite failure")
+        if self._arm("pwrite-short"):
+            return int(self._real.pwrite(fd, data[: len(data) // 2], offset))
+        return int(self._real.pwrite(fd, data, offset))
+
+    def fsync(self, fd: int) -> None:
+        if self._arm("fsync"):
+            raise OSError(5, "W9c injected fsync failure")
+        self._real.fsync(fd)
+
+
+W9C_POINTS: Final = ("ftruncate", "pwrite-error", "pwrite-short", "fsync", "supervisor",
+                     "control")
+
+
+@pytest.mark.parametrize("point", W9C_POINTS)
+def test_vbc_w9c_failure_after_start_stops_before_unlock(pg: s.PgCluster, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch,
+                                                         capsys: pytest.CaptureFixture[str],
+                                                         point: str) -> None:
+    """W9c (Codex REVISE 945bef9e, R-G1; additive). `lc.start()` succeeds (the real lifecycle
+    holds its pool, K_V/K_S leases and workers), then the start fails in the window before
+    serving: while publishing the run-dir lock metadata (truncate, write error, a SHORT write =
+    partial publication, fsync) or creating the supervisor. Required: `vbc_serve: failed: start`,
+    exit 1; the lifespan requested the stop and awaited it, so at the moment the run-dir lock
+    is released the lifecycle is already STOPPED (drained, reason LIFESPAN) and release is the
+    last step; afterwards the lock content is cleared (including a partial publication) and the
+    lock is free, no named backend, K_V and K_S free, every voice task done. `control`: no
+    fault, the same in-process lifespan exits 0 with the same stop-before-unlock order."""
+    vbc_serve = _m("haloflow.m05.vbc_serve")
+    vbc_runtime = _m("haloflow.m05.vbc_runtime")
+    inst = vbc_install(pg, tmp_path)
+    env = vbc_env(inst, tmp_path)
+    rd = Path(env[_R])
+    box: dict[str, Any] = {}
+    order: list[tuple[str, str]] = []
+    fault: _LockOsFault | None = None
+    if point in ("ftruncate", "pwrite-error", "pwrite-short", "fsync"):
+        fault = _LockOsFault(vbc_runtime.os, point)
+        monkeypatch.setattr(vbc_runtime, "os", fault)
+    elif point == "supervisor":
+        def no_supervisor(app: Any, lc: Any) -> Any:
+            order.append(("supervisor", lc.state))
+            raise RuntimeError("W9c injected supervisor failure")
+        monkeypatch.setattr(vbc_runtime, "_supervise", no_supervisor)
+    real_release = vbc_runtime.RunDirLock.release
+
+    def release(self: Any) -> None:
+        order.append(("release", box["app"].state.lifecycle.state))
+        real_release(self)
+
+    monkeypatch.setattr(vbc_runtime.RunDirLock, "release", release)
+    capsys.readouterr()
+    rc = vbc_serve.main(["--port", str(free_port())], environ=env, serve=lifespan_serve(box))
+    err = capsys.readouterr().err
+    monkeypatch.undo()
+    lc = box["app"].state.lifecycle
+    if fault is not None:
+        assert fault.fired, point
+    if point == "control":
+        assert rc == 0, (rc, err[-1000:])
+    else:
+        assert rc == 1, (rc, err[-1000:])
+        assert err.splitlines()[-1:] == ["vbc_serve: failed: start"], err[-1000:]
+    if point == "supervisor":
+        assert order[0] == ("supervisor", "RUNNING"), order
+    assert order[-1] == ("release", "STOPPED"), order       # stopped before unlock; last step
+    assert [o for o in order if o[0] == "release"] == [("release", "STOPPED")], order
+    result = box["app"].state.vbc_result
+    assert result is not None and (result.disposition, result.reason) == ("drained",
+                                                                          "LIFESPAN"), result
+    assert lc.state == "STOPPED", lc.state
+    assert lock_content(rd) is None and lock_free(rd)
+    assert named_backends(inst) == []
+    assert k_v_free(inst) and b3.ks_free(inst)
+    assert lc.voice is not None and all(t.done() for t in lc.voice.tasks.values()), \
+        lc.voice.tasks
+
+
 # --------------------------------------------------------------------------------------- W10
 
 def test_vbc_w10_normal_mode_has_no_controlled_path(pg: s.PgCluster, tmp_path: Path) -> None:
