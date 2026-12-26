@@ -313,14 +313,43 @@ TERMINAL_WITNESS: Final = {"S7-ctl-pooled": "fatal: POOL_NOT_QUIESCENT quiesce",
                            "RG1-supervisor-before-try": "DISCOVERY"}
 
 
+#: Loaded only into the direct run. A row that uses `capsys` captures the terminal path's
+#: `fatal:` line even under `-s`, and `os._exit` drops the capture buffer with the process.
+#: Just before `os._exit`, this copies the captured stderr (only when sys.stderr is a capture
+#: buffer, so nothing is ever printed twice) verbatim to the real stderr. Behaviour unchanged.
+FATAL_REPLAY: Final = '''import os
+import sys
+
+_real_exit = os._exit
+
+
+def _exit(rc):
+    try:
+        value = getattr(sys.stderr, "getvalue", None)
+        if callable(value):
+            sys.__stderr__.write("--- captured stderr replayed before os._exit\\n")
+            sys.__stderr__.write(value()[-8000:])
+            sys.__stderr__.flush()
+    finally:
+        _real_exit(rc)
+
+
+os._exit = _exit
+'''
+
+
 def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
+    plug = out / "cf_direct_plugins"
+    plug.mkdir(exist_ok=True)
+    (plug / "cf_fatal_replay.py").write_text(FATAL_REPLAY)
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PYTEST_", "CI_PYTEST_", "HALOFLOW_"))}
-    env.update(PYTHONPATH=str(src), HALOFLOW_SYNTHETIC_PG_BIN=pg_bin,
+    env.update(PYTHONPATH=f"{src}{os.pathsep}{plug}", HALOFLOW_SYNTHETIC_PG_BIN=pg_bin,
                HALOFLOW_TEST_DISPOSABLE_CLUSTER="1", PYTHONDONTWRITEBYTECODE="1")
     base = Path("/tmp/vbct") / ("gd" + cph.hashlib.sha256(str(out).encode()).hexdigest()[:8])
     py = str(out / "venv" / "bin" / "python")
-    cmd = [py, "-B", "-P", "-m", "pytest", *m.rows, "-p", "no:xdist", "-s", "-q", "-rA",
+    cmd = [py, "-B", "-P", "-m", "pytest", *m.rows, "-p", "cf_fatal_replay", "-p", "no:xdist",
+           "-s", "-q", "-rA",
            "-p", "no:randomly", "-p", "no:cacheprovider", f"--basetemp={base}"]
     # the terminal path (`os._exit`) skips the row's cluster teardown: bounded_run stops what
     # it left on every exit path (normal, crash, timeout) before deleting base
