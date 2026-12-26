@@ -23,15 +23,20 @@ import pytest
 
 CI = Path(__file__).resolve().parents[2] / "ci"
 CHILD = '''import os
+import sys
 import time
 
 
-def test_child(tmp_path_factory):
+def test_child(tmp_path_factory, capsys):
     d = tmp_path_factory.getbasetemp() / "pg" / "data"
     d.mkdir(parents=True, exist_ok=True)
     (d / "postmaster.pid").write_text("0\\n")
     mode = os.environ["CF_CHILD_MODE"]
     if mode == "crash":
+        os._exit(3)
+    if mode == "fatal":           # the terminal path under a capsys row: line, then os._exit
+        sys.stderr.write("fatal: CF_PROBE quiesce\\n")
+        sys.stderr.flush()
         os._exit(3)
     if mode == "hang":
         time.sleep(120)
@@ -146,3 +151,18 @@ def test_rc03_no_leftover_child_process_after_timeout(cpr: ModuleType, scratch: 
     pgid = r["pgid"]
     with pytest.raises(ProcessLookupError):
         os.killpg(pgid, 0)
+
+
+def test_rc04_run_direct_keeps_a_captured_fatal_line(cpr: ModuleType, scratch: SimpleNamespace,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row that uses capsys captures the terminal path's `fatal:` line; os._exit would drop it
+    with the capture buffer. The direct run must still report it on stderr (the witness)."""
+    cph = cpr.cph
+    monkeypatch.setenv("CF_CHILD_MODE", "fatal")
+    monkeypatch.setattr(cph, "MUTANT_TIMEOUT_S", 15)
+    scratch.out.mkdir()
+    cph.venv_for(scratch.src, scratch.out, _base_python())
+    r = cpr.run_direct(scratch.src, SimpleNamespace(rows=("tests/test_child.py",)), scratch.out,
+                       scratch.pg_bin)
+    assert r["exit"] == 3, r
+    assert "fatal: CF_PROBE quiesce" in r["stderr_tail"].splitlines(), r
