@@ -1054,7 +1054,8 @@ jobs:
             ${{ runner.temp }}/pt-generated-lock
 
   # CS aggregate (C2; CS CP0 v1r2 section 4): runs on every mode and succeeds only for a FULL
-  # run whose every execution job succeeded and whose nine identity records match resolve.
+  # run whose every execution job succeeded and whose eleven identity records (amendment P2;
+  # was nine) match resolve.
   verify-m01-all:
     if: ${{ always() }}
     needs: [resolve, verify-m01, verify-m01-reach, verify-m01-mutation, verify-m01-b2-mutation]

@@ -36,8 +36,8 @@
 #   b1    the m01 specimen run, then the bounded same-environment recovery (P2-R)
 #   b2    an independent clean control (NOT a post-run: it does not follow b1)
 # P2-R runs the real Make target over RECOVERY_PATHS only; it replaces the same-job full
-# post-run of part b with a bounded observation (see RECOVERY_PATHS). a, b and full are
-# unchanged.
+# post-run of part b with a bounded observation (see RECOVERY_PATHS) whose pass predicate is
+# ci/ci_recovery_check.py (v1r2, P2-R3). a, b and full are unchanged; test-ci keeps a/b/full.
 #
 # Command resolution fails closed (2A-C10). Each gate `run:` line in the
 # workflow must be preceded by exactly one marker comment:
@@ -486,9 +486,10 @@ status=$(git status --porcelain)
 # run_capture <label> <command...>; sets OUT and RC, never swallows the status.
 run_capture() {
     local label="$1"; shift
+    local t0=$SECONDS
     OUT=$("$@" 2>&1)
     RC=$?
-    printf '%s\n' "--- $label (exit $RC) ---" "$OUT" >> "$LOG"
+    printf '%s\n' "--- $label (exit $RC, $((SECONDS - t0))s) ---" "$OUT" >> "$LOG"
 }
 
 write_specimen() {
@@ -531,25 +532,43 @@ expect_test_failure() {
     log "$label: '$node' failed on its assertion (exit $RC)"
 }
 
-# P2-R (amendment P2, parts a2/b1): after the specimen run and its removal, the real Make
-# target runs in the SAME job over the bounded path set below (only the path list is narrowed,
-# through Make's command-line override); it must exit 0 with at least one passing test. It is
-# NOT the full-suite post-run: a leftover only a test outside this set would see is not caught.
+# P2-R (amendment P2, parts a2/b1): after the specimen run and its removal, the same Make
+# recipe runs in the SAME job, on the same service, over the bounded path set below (only the
+# path list is narrowed, through Make's command-line override). It is NOT the full-suite
+# post-run: a leftover only a test outside this set would see is not caught, and the M01/M02
+# fixtures reset the schemas/tenants they own before testing, so state they reset is not
+# observed either. Pass predicate (v1r2, Codex REVISE ec276723 P2-R3): the recovery
+# invocation's own reporting, through PYTEST_ADDOPTS only (the specimen gate command is
+# unchanged), is checked by ci/ci_recovery_check.py: collected == executed node set, zero
+# skipped/failed/errored, passing nodes in the M01 gateway harness and in tests/m02, and the
+# database binding set (reported without credentials). The node record stays in the evidence.
 RECOVERY_PATHS="tests/m01/test_gateway_postgres.py tests/m02"
+RECOVERY_REQUIRE=(--require tests/m01/test_gateway_postgres.py --require tests/m02/)
 
 expect_recovery() {
-    local label="$1" spec="$2"; shift 2
+    local label="$1" spec="$2" target="$3" paths="$4" rdir msg t0
     [ ! -e "$spec" ] || die "$label: specimen $spec still present before recovery"
-    run_capture "$label" "$@"
+    rdir="$EVIDENCE/recovery-${spec//\//_}"
+    mkdir -p "$rdir" || die "$label: cannot create $rdir"
+    t0=$SECONDS
+    run_capture "$label collect" env PYTEST_ADDOPTS="--collect-only" \
+        make VENV="$VENV" "$target" TEST_PATHS="$paths"
+    printf '%s\n' "$OUT" > "$rdir/collected.txt"
+    [ "$RC" = "0" ] || die "$label: recovery collection exited $RC"
+    run_capture "$label" env PYTEST_ADDOPTS="--junitxml=$rdir/junit.xml" \
+        make VENV="$VENV" "$target" TEST_PATHS="$paths"
     [ "$RC" = "0" ] || die "$label: recovery run exited $RC"
-    printf '%s' "$OUT" | grep -qE '(^|[^0-9])[1-9][0-9]* passed' \
-        || die "$label: recovery run reported no passing test"
-    log "$label: recovery clean (exit 0, $(printf '%s' "$OUT" | grep -oE '[0-9]+ passed' | tail -n 1))"
+    msg=$(python3 -I ci/ci_recovery_check.py --junit "$rdir/junit.xml" \
+        --collected "$rdir/collected.txt" "${RECOVERY_REQUIRE[@]}" \
+        --binding-env HALOFLOW_TEST_DATABASE_URL --out "$rdir/record.json" 2>&1)
+    local rc=$?
+    printf '%s\n' "--- $label check (exit $rc) ---" "$msg" >> "$LOG"
+    [ "$rc" = "0" ] || die "$label: recovery check refused: $(printf '%s' "$msg" | tr '\n' ' ')"
+    log "$label: recovery clean ($msg; $((SECONDS - t0))s)"
 }
 
 ci() { bash -c "$1"; }
 mk() { make VENV="$VENV" "$1"; }
-mk_paths() { make VENV="$VENV" "$1" TEST_PATHS="$2"; }
 
 LINT_SPECIMEN=$'import os\n'
 TYPE_SPECIMEN=$'x: int = "s"\n'
@@ -607,7 +626,7 @@ for path in ci:"$TEST_CMD" mk:test mu:test-unit; do
         expect_test_failure "$row $spec" "$spec::test_specimen" "${runner[@]}"
         remove_specimen "$spec"
         case "$PART" in
-            a2|b1) expect_recovery "$row $spec recovery" "$spec" mk_paths test "$RECOVERY_PATHS" ;;
+            a2|b1) expect_recovery "$row $spec recovery" "$spec" "$target" "$RECOVERY_PATHS" ;;
         esac
     done
     case "$PART" in
