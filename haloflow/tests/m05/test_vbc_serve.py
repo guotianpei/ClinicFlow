@@ -321,10 +321,13 @@ def test_v8_main_defaults_read_argv_environ_and_use_uvicorn(
     uvicorn.Config and uvicorn.Server are replaced by spies: nothing listens. argv and environ
     default to sys.argv[1:] and os.environ; build(plan) runs first, then exactly
     Config(app, host="127.0.0.1", port=8803, lifespan="on", timeout_graceful_shutdown=55),
-    Server(config) and one Server.run(); uvicorn.run is never called."""
+    Server(config) and one Server.run(), with `handle_exit` replaced on that Server instance
+    before run() (the signal bridge, Codex REVISE 9e0fdc8a R-R1; its behaviour is pinned by the
+    real-signal rows W3/W6/W8/W8b/W10); uvicorn.run is never called."""
     import uvicorn
 
     events: list[tuple[str, Any]] = []
+    bridged: list[bool] = []
 
     class ConfigSpy:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -336,6 +339,8 @@ def test_v8_main_defaults_read_argv_environ_and_use_uvicorn(
 
         def run(self, *args: Any, **kwargs: Any) -> None:
             events.append(("run", (args, kwargs)))
+            # R-R1 signal bridge: uvicorn's handler replaced ON THE INSTANCE before run()
+            bridged.append(callable(vars(self).get("handle_exit")))
 
     run = Spy()
     monkeypatch.setattr(uvicorn, "Config", ConfigSpy)
@@ -363,6 +368,7 @@ def test_v8_main_defaults_read_argv_environ_and_use_uvicorn(
     assert len(server_args) == 1 and isinstance(server_args[0], ConfigSpy), server_args
     assert server_kwargs == {}, server_kwargs
     assert events[3][1] == ((), {}), events[3]
+    assert bridged == [True], bridged
     assert run.calls == [], run.calls
 
 

@@ -13,9 +13,14 @@ which live in `tests/synthetic` (as the CP-H profile rows do), so the file is he
 focused command is therefore
 `pytest tests/synthetic/test_vbc_wire_postgres.py tests/m05/test_vbc_serve.py`.
 
-Stops in this file are the lifecycle's own stop, reached through uvicorn's SIGTERM handling (the
-app lifespan calls `lc.request_stop("LIFESPAN")`), labelled as such. None of them is the CLI stop
-(CP-O).
+Stops in this file are the lifecycle's own stop. A real child is stopped by SIGTERM through the
+vbc_serve SIGNAL BRIDGE (Codex REVISE 9e0fdc8a R-R1; `vbc_runtime` docstring "Signals"): the
+default serve replaces uvicorn's handler on the Server instance, so SIGTERM only calls
+`lc.request_stop("SIGNAL")` (nothing is captured for re-raise, the exit code stays vbc_serve's);
+uvicorn's `should_exit` is set by the supervisor once the lifecycle has left RUNNING, so the
+lifecycle's D3 (`b3.stop.http`, budget T_HTTP = 10 s) decides about held requests BEFORE uvicorn's
+graceful window (55 s) could cancel them. In process (TestClient), the lifespan exit calls
+`lc.request_stop("LIFESPAN")`. None of them is the CLI stop (CP-O).
 
 Harness. This module is ALSO the child script: `python -I <this file> <json>` runs
 `vbc_serve.main(argv, environ=<the row's environment>)` with the REAL `construct_app` and the REAL
@@ -34,8 +39,15 @@ Contract pinned here (CP-R red; module docstring of `vbc_runtime`):
 - `app.state.lifecycle` and `app.state.vbc` (the extension: `.settings`, `.service`, `.mode`);
 - the run-dir lock content `{"lifespan", "pid", "mode"}` while running, cleared after the stop;
 - a lifecycle start refusal is `vbc_serve: refused: <CODE>`, exit 2; the final line of a served
-  run is `vbc_serve: stopped: <disposition> <code>`; exit 0 after an outside stop that drained,
-  `EXIT_RUNTIME_STOPPED` (1) when the lifecycle stopped itself (lease loss), 3 when terminal.
+  run is `vbc_serve: stopped: <disposition> <lc.stop_code> <result.reason>` (SIGNAL, LIFESPAN or
+  RUNTIME_LEASE_LOST); exit 0 iff the disposition is `drained` and the stop code
+  RUNTIME_STOPPED, `EXIT_RUNTIME_STOPPED` (1) when the lifecycle stopped itself (lease loss),
+  3 when terminal (`fatal: <CODE> <step>`, inherited); never -15 (no re-raised signal).
+
+Child trace lines carry the child's wall clock (`<point>\\t<time.time()>`); `Serve.stamps()`
+gives the first stamp per point, so D0 (`b3.stop.watcher`) and D3 (`b3.stop.http`) are measured
+against the parent's SIGTERM and exit times. A barrier whose waiter is cancelled traces
+`<tag> cancelled` (uvicorn cancellation would show; the inherited terminal exit must not).
 
 Rows -> plan item:
 - w1_config_refused_before_any_connect[*] ......... W1 (each malformed vbc variable or file)
@@ -51,7 +63,11 @@ Rows -> plan item:
 - w5_activation_off_runtime_refused_health_answers[*]  W5 (off, unreadable)
 - w6_normal_mode_end_to_end_over_http ............. W6
 - w7_each_loop_has_its_database_effect[*] ......... W7 (7 loops, first step on the frozen clock)
-- w8_restart_after_terminal_stop .................. W8 (a)-(d)
+- w8_restart_after_terminal_stop .................. W8 (a)-(d), D0/D3 stamps, terminal exit
+                                                     inside the D3 window, held requests
+                                                     never answered nor cancelled
+- w8b_signal_drains_request_released_in_window .... W8 control (R-R1): a held request released
+                                                     inside the D3 window is answered, exit 0
 - w9_rollback_run_dir_lock_held ................... W9 (run-dir lock)
 - w9_rollback_after_start_hook[*] ................. W9 (lifecycle hook points)
 - w9_rollback_port_occupied ....................... W9 (listener bind failure)
@@ -70,6 +86,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import hmac
@@ -148,7 +165,7 @@ def _child_main() -> None:
 
     def note(line: str) -> None:
         with lock:
-            trace.write(line + "\n")
+            trace.write(f"{line}\t{time.time():.6f}\n")
 
     def fault(point: str, info: Any) -> None:
         note(point)
@@ -165,8 +182,12 @@ def _child_main() -> None:
             note(tag)
             (bar / f"{tag}.reached").touch()
             if name in armed or f"{name}#{n}" in armed:
-                while not (bar / f"{tag}.go").exists():
-                    await asyncio.sleep(0.02)
+                try:
+                    while not (bar / f"{tag}.go").exists():
+                        await asyncio.sleep(0.02)
+                except asyncio.CancelledError:
+                    note(f"{tag} cancelled")
+                    raise
                 (bar / f"{tag}.released").touch()
         return hold
 
@@ -444,6 +465,19 @@ def tool_rows(inst: b3.Install, call_id: str) -> dict[str, tuple[str, str]]:
               " WHERE call_id = %s", (call_id,))}
 
 
+def ledger_reply(inst: b3.Install, call_id: str, tc: str) -> str | None:
+    """The stored reply of one ledger row (m05_vbc_tool_calls.reply_text)."""
+    rows = e4.q(inst, "SELECT reply_text FROM {s}.m05_vbc_tool_calls WHERE call_id = %s"
+                      " AND tool_call_id = %s", (call_id, tc))
+    return None if not rows else rows[0][0]
+
+
+#: vb_text.BOOKED_SENTENCE with the display map's names (written independently)
+BOOKED_PREFIX: Final = "You're booked with Dr. Synthetic Voice at Synthetic Voice Clinic, "
+#: vb_text.UNRESOLVED_TEXT (written independently)
+UNRESOLVED_TEXT: Final = "I couldn't confirm whether that time was booked."
+
+
 def ops(inst: b3.Install) -> list[tuple[Any, ...]]:
     return e4.q(inst, "SELECT op_id, state, appointment_ref, origin_worker"
                       " FROM {s}.m05_vb_operations ORDER BY created_at")
@@ -480,9 +514,27 @@ class Serve:
         f = self.bar / "out.txt"
         return f.read_text(errors="replace") if f.exists() else ""
 
-    def trace(self) -> list[str]:
+    def _stamped(self) -> list[tuple[str, float]]:
         f = self.bar / "trace.txt"
-        return f.read_text().splitlines() if f.exists() else []
+        out: list[tuple[str, float]] = []
+        for ln in (f.read_text().splitlines() if f.exists() else []):
+            point, tab, stamp = ln.rpartition("\t")
+            if tab and stamp.count(".") == 1 and stamp.replace(".", "").isdigit():
+                out.append((point, float(stamp)))      # a line still being written is skipped
+        return out
+
+    def trace(self) -> list[str]:
+        return [p for p, _ in self._stamped()]
+
+    def stamps(self) -> dict[str, float]:
+        """The child's wall clock at the FIRST arrival of each point."""
+        first: dict[str, float] = {}
+        for p, t in self._stamped():
+            first.setdefault(p, t)
+        return first
+
+    def cancelled(self) -> list[str]:
+        return [p for p in self.trace() if p.endswith(" cancelled")]
 
     def running(self, timeout: float = 180) -> str:
         """Lock content present and the port accepting; returns the lifespan."""
@@ -501,12 +553,19 @@ class Serve:
               timeout, tag)
         assert (self.bar / f"{tag}.reached").exists(), (tag, self.out()[-2000:])
 
+    def reached_point(self, point: str, timeout: float = 60) -> None:
+        until(lambda: point in self.trace() or self.proc.poll() is not None, timeout, point)
+        assert point in self.trace(), (point, self.out()[-2000:])
+
     def go(self, tag: str) -> None:
         (self.bar / f"{tag}.go").touch()
 
-    def sigterm(self) -> None:
+    def sigterm(self) -> float:
+        """SIGTERM (the signal bridge); returns the parent's wall clock just before sending."""
+        sent = time.time()
         if self.proc.poll() is None:
             self.proc.terminate()
+        return sent
 
     def wait(self, timeout: float = 120) -> int:
         try:
@@ -560,6 +619,47 @@ def serve(env: dict[str, str], tmp_path: Path, name: str, *, port: int | None = 
     sv = Serve(proc, bar, port, Path(env["VBC_RUN_DIR"]))
     SERVES.append(sv)
     return sv
+
+
+SIGNAL_LINE: Final = "vbc_serve: stopped: drained RUNTIME_STOPPED SIGNAL"
+
+
+def signal_stop(sv: Serve) -> None:
+    """SIGTERM through the bridge on an idle server: exit 0 (never -15), the SIGNAL line, the
+    lifecycle's stop hooks traced, nothing cancelled."""
+    sv.sigterm()
+    rc = sv.wait()
+    assert rc == 0, (rc, sv.out()[-2000:])
+    assert sv.last_line() == SIGNAL_LINE, sv.out()[-2000:]
+    assert {"b3.stop.watcher", "b3.stop.http", "b3.stop.lease"} <= set(sv.trace()), sv.trace()
+    assert sv.cancelled() == [], sv.cancelled()
+
+
+def attempt_post(port: int, msg: dict[str, Any]) -> tuple[Any, ...]:
+    """One signed POST with a 5 s budget: ("reply", code, body) or ("error", class name)."""
+    import httpx
+
+    raw, headers = signed({"message": msg})
+    try:
+        r = httpx.post(f"http://127.0.0.1:{port}/vbc/v1/vapi", content=raw, headers=headers,
+                       timeout=5)
+    except httpx.HTTPError as error:
+        return ("error", type(error).__name__)
+    return ("reply", r.status_code, r.text)
+
+
+def bg_post(box: dict[str, Any], key: str, port: int, msg: dict[str, Any]) -> threading.Thread:
+    """POST in a thread; `box[key]` is ("reply", code, body) or ("error", exception class name)
+    (a connection the child dropped without an HTTP response)."""
+    def run() -> None:
+        try:
+            code, body = post(port, msg)
+            box[key] = ("reply", code, body)
+        except Exception as error:  # noqa: BLE001 - recorded, asserted by the row
+            box[key] = ("error", type(error).__name__)
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    return th
 
 
 def stopped_cleanly(inst: b3.Install, sv: Serve) -> None:
@@ -802,7 +902,8 @@ def test_vbc_w1_control_valid_config_connects(
     assert rc == 0, (rc, err[-1000:])
     assert box["lifecycle_state"] == "RUNNING", box
     assert {"psycopg.connect", "psycopg.AsyncConnection.connect"} & set(events), events
-    assert err.splitlines()[-1:] == ["vbc_serve: stopped: drained RUNTIME_STOPPED"], err[-1000:]
+    assert err.splitlines()[-1:] == ["vbc_serve: stopped: drained RUNTIME_STOPPED LIFESPAN"], \
+        err[-1000:]
     assert lock_content(rd) is None and lock_free(rd)
     assert k_v_free(inst)
     assert named_backends(inst) == []
@@ -871,24 +972,25 @@ def test_vbc_w3_kv_holder_refuses_second_server(pg: s.PgCluster, tmp_path: Path)
     assert not port_open(b.port)
     assert k_v_holders(inst) == [(f"{APP}/v{la}/kv", True)]
     assert [n for n in named_backends(inst) if not n.startswith(f"{APP}/v{la}")] == []
-    a.sigterm()
-    assert a.wait() == 0, a.out()[-2000:]
+    signal_stop(a)
     stopped_cleanly(inst, a)
     b2 = serve(env_b, tmp_path, "b2")
     lb = b2.running()
     assert "b3.start.voice.kv" in b2.trace()
     assert k_v_holders(inst) == [(f"{APP}/v{lb}/kv", True)]
-    b2.sigterm()
-    assert b2.wait() == 0, b2.out()[-2000:]
-    assert b2.last_line() == "vbc_serve: stopped: drained RUNTIME_STOPPED"
+    signal_stop(b2)
     stopped_cleanly(inst, b2)
 
 
 # --------------------------------------------------------------------------------------- W4
 
+LEASE_LOST_LINE: Final = "vbc_serve: stopped: drained RUNTIME_LEASE_LOST RUNTIME_LEASE_LOST"
+
+
 def test_vbc_w4_lease_loss_idle_server_exits(pg: s.PgCluster, tmp_path: Path) -> None:
     """W4. The kv backend of a running vbc_serve is terminated: the watcher's lease check fails,
-    the lifecycle stops itself (lease_lost_drained, RUNTIME_LEASE_LOST), the supervisor ends
+    the lifecycle stops itself (disposition `drained`: the K_S lease was not lost, so its cleanup
+    is not `gone`/`terminated`; stop code and reason RUNTIME_LEASE_LOST), the supervisor ends
     uvicorn, the process exits EXIT_RUNTIME_STOPPED within lease_check_s + FENCE_S + T_drain,
     and nothing is left."""
     inst = vbc_install(pg, tmp_path)
@@ -899,7 +1001,7 @@ def test_vbc_w4_lease_loss_idle_server_exits(pg: s.PgCluster, tmp_path: Path) ->
     rc = sv.wait(90)
     elapsed = time.monotonic() - t0
     assert rc == RUNTIME_STOPPED_EXIT, (rc, sv.out()[-2000:])
-    assert sv.last_line() == "vbc_serve: stopped: lease_lost_drained RUNTIME_LEASE_LOST"
+    assert sv.last_line() == LEASE_LOST_LINE, sv.out()[-2000:]
     assert elapsed < 5 + 1 + 54, elapsed
     stopped_cleanly(inst, sv)
 
@@ -930,7 +1032,7 @@ def test_vbc_w4_lease_loss_after_b1_no_simulator_write(pg: s.PgCluster, tmp_path
     assert "sim.book" not in sv.trace()
     rc = sv.wait(90)
     assert rc == RUNTIME_STOPPED_EXIT, (rc, sv.out()[-2000:])
-    assert sv.last_line() == "vbc_serve: stopped: lease_lost_drained RUNTIME_LEASE_LOST"
+    assert sv.last_line() == LEASE_LOST_LINE, sv.out()[-2000:]
     [(op_after, state_after, ref_after, _)] = ops(inst)
     assert op_after == op_id
     assert state_after not in ("WRITTEN", "VERIFIED") and ref_after is None, state_after
@@ -1010,6 +1112,12 @@ def test_vbc_w5_catalog_runtime_keys_protected() -> None:
 
 W5_CAPS: Final = {"missing-capability": frozenset({"m05.voice.booking"}),
                   "health-only-principal": frozenset({HEALTH_KEY})}
+#: the M01 refusal each case must reach UNCHANGED (vbc_runtime docstring: M01 refusals are not
+#: GatewayError): the resolver for an unregistered tenant, the statement boundary otherwise
+W5_REFUSAL: Final = {"wrong-tenant": ("TenantDenied", "TENANT_NOT_AUTHORIZED"),
+                     "missing-capability": ("CapabilityDenied", "STATEMENT_CAPABILITY_DENIED"),
+                     "health-only-principal": ("CapabilityDenied",
+                                               "STATEMENT_CAPABILITY_DENIED")}
 
 
 @pytest.mark.parametrize("case", ["wrong-tenant", "missing-capability",
@@ -1036,7 +1144,10 @@ def test_vbc_w5_gateway_refusals_no_row_change(pg: s.PgCluster, tmp_path: Path,
 
         with pytest.raises(Exception) as caught:
             client.portal.call(attempt)
-        assert not isinstance(caught.value, NotImplementedError), caught.value
+        want_type, want_code = W5_REFUSAL[case]                 # R-R2: the intended refusal
+        assert (type(caught.value).__name__, getattr(caught.value, "reason_code", None)) \
+            == (want_type, want_code), repr(caught.value)
+        assert type(caught.value).__module__ == "haloflow.m01.errors", type(caught.value)
         assert calls(inst, refused) == []
         if case == "health-only-principal":
             value = client.portal.call(lambda: fetch_as(rt, tenant, W5_CAPS[case], HEALTH_KEY,
@@ -1048,23 +1159,82 @@ def test_vbc_w5_gateway_refusals_no_row_change(pg: s.PgCluster, tmp_path: Path,
         assert len(calls(inst, ok)) == 1
 
 
-def test_vbc_w5_no_raw_path(pg: s.PgCluster, tmp_path: Path) -> None:
+W5_PROBE: contextvars.ContextVar[str | None] = contextvars.ContextVar("w5_probe", default=None)
+
+
+def instrument_m01(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """Class-level wrappers on the three M01 I/O boundaries a vbc call must cross: the
+    resolver (`TenantResolver.resolve`), the tenant transaction
+    (`TenantTransactionGateway.with_tenant_transaction`) and the statement boundary
+    (`TenantRepositoryHandle._resolve_statement`). Only calls made inside a `probed` call are
+    recorded (a context variable; the server's own loops are not counted):
+    (boundary, probed name, statement key or "")."""
+    from haloflow.m01.gateway import TenantRepositoryHandle, TenantTransactionGateway
+    from haloflow.m01.resolver import TenantResolver
+
+    hits: list[tuple[str, str, str]] = []
+    resolve = TenantResolver.resolve
+    transact = TenantTransactionGateway.with_tenant_transaction
+    statement = TenantRepositoryHandle._resolve_statement
+
+    async def resolve_(self: Any, *a: Any, **k: Any) -> Any:
+        if (tag := W5_PROBE.get()) is not None:
+            hits.append(("resolve", tag, ""))
+        return await resolve(self, *a, **k)
+
+    async def transact_(self: Any, *a: Any, **k: Any) -> Any:
+        if (tag := W5_PROBE.get()) is not None:
+            hits.append(("transaction", tag, ""))
+        return await transact(self, *a, **k)
+
+    def statement_(self: Any, key: str) -> Any:
+        if (tag := W5_PROBE.get()) is not None:
+            hits.append(("statement", tag, key))
+        return statement(self, key)
+
+    monkeypatch.setattr(TenantResolver, "resolve", resolve_)
+    monkeypatch.setattr(TenantTransactionGateway, "with_tenant_transaction", transact_)
+    monkeypatch.setattr(TenantRepositoryHandle, "_resolve_statement", statement_)
+    return hits
+
+
+def test_vbc_w5_no_raw_path(pg: s.PgCluster, tmp_path: Path,
+                            monkeypatch: pytest.MonkeyPatch) -> None:
     """W5 "no raw path". The composed vbc port has one public operation, `call`; the controlled
     gateways, the health gateway, VB1 names and malformed names have no runtime key and are
-    refused (KeyError) before any statement: no row changes."""
+    refused (KeyError) with ZERO attempts at the resolver, transaction and statement boundaries
+    (R-R2 instrument) and no row change. Positive control in the same row and instrument: a
+    valid `m05_vbc_bind` crosses all three (statement key `m05.voice.vbc.bind`) and binds."""
     inst = vbc_install(pg, tmp_path)
     with running_app(vbc_env(inst, tmp_path)) as (app, client):
         gw = app.state.vbc.gateways
         public = {n for n in dir(type(gw)) if not n.startswith("_")}
         assert public == {"call"}, public
+        hits = instrument_m01(monkeypatch)
+
+        async def probed(name: str, command: dict[str, Any]) -> Any:
+            token = W5_PROBE.set(name)
+            try:
+                return await gw.call(name, command)
+            finally:
+                W5_PROBE.reset(token)
+
         before = e4.q(inst, "SELECT (SELECT count(*) FROM {s}.m05_vbc_calls),"
                             " (SELECT count(*) FROM {s}.m05_vbc_reconciliations)")
         for name in ("m05_vbc_reconcile", "m05_vbc_read_canonical", "m05_vbc_health",
                      "m05_vb_book_intent", "bind", "m05_vbc_bind;", "M05_VBC_BIND"):
             with pytest.raises(KeyError):
-                client.portal.call(gw.call, name, bind_command(inst, str(uuid.uuid4())))
+                client.portal.call(probed, name, bind_command(inst, str(uuid.uuid4())))
+            assert [h for h in hits if h[1] == name] == [], (name, hits)
         assert e4.q(inst, "SELECT (SELECT count(*) FROM {s}.m05_vbc_calls),"
                           " (SELECT count(*) FROM {s}.m05_vbc_reconciliations)") == before
+        ok = str(uuid.uuid4())
+        out = client.portal.call(probed, "m05_vbc_bind", bind_command(inst, ok))
+        assert out["state"] == "BOUND", out
+        seen = {(h[0], h[2]) for h in hits if h[1] == "m05_vbc_bind"}
+        assert {("resolve", ""), ("transaction", ""),
+                ("statement", "m05.voice.vbc.bind")} <= seen, hits
+        assert len(calls(inst, ok)) == 1
 
 
 W5_ACTIVATION: Final = {
@@ -1110,8 +1280,10 @@ def test_vbc_w6_normal_mode_end_to_end_over_http(pg: s.PgCluster, tmp_path: Path
     """W6. A real vbc_serve (real uvicorn, real socket) in normal mode: binding, the ledger rows
     DONE, offers published, then a book with exactly ONE simulator write, the op VERIFIED by
     this lifespan's worker and the VB1 session BOOKED_VERIFIED, each asserted in the database
-    at its own step; a provider retry of the same toolCallId is answered from the ledger with
-    no second write. Stop: SIGTERM (the lifecycle's own stop), exit 0, nothing left."""
+    at its own step; the caller hears the verified booking sentence (provider and location from
+    the display map), equal to the stored ledger reply; a provider retry of the same toolCallId
+    is answered from the ledger with the same text and no second write. Stop: SIGTERM through
+    the bridge, exit 0, the SIGNAL line, nothing left."""
     inst = vbc_install(pg, tmp_path)
     sv = serve(vbc_env(inst, tmp_path), tmp_path, "a")
     la = sv.running()
@@ -1130,12 +1302,15 @@ def test_vbc_w6_normal_mode_end_to_end_over_http(pg: s.PgCluster, tmp_path: Path
     assert sv.trace().count("sim.book") == 1
     assert e4.q(inst, "SELECT status FROM {s}.m05_vb_call_sessions WHERE session_id = %s",
                 (session,)) == [("BOOKED_VERIFIED",)]
+    text = result_text(reply, "tc-book")                       # R-R3: the caller-facing reply
+    assert text.startswith(BOOKED_PREFIX), text
+    assert text == ledger_reply(inst, call_id, "tc-book"), (text, ledger_reply(inst, call_id,
+                                                                               "tc-book"))
     code, again = post(sv.port, tool_calls(call_id, ("tc-book", "book", {"option": 1})))
     assert (code, again) == (200, reply)
+    assert result_text(again, "tc-book") == text
     assert sv.trace().count("sim.book") == 1
-    sv.sigterm()
-    assert sv.wait() == 0, sv.out()[-2000:]
-    assert sv.last_line() == "vbc_serve: stopped: drained RUNTIME_STOPPED"
+    signal_stop(sv)
     stopped_cleanly(inst, sv)
 
 
@@ -1320,14 +1495,19 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
                                             monkeypatch: pytest.MonkeyPatch) -> None:
     """W8 (F3 corrected). Run 1 (a real vbc_serve) is stopped while call A's book is held after
     its simulator write (op WRITTEN, ledger row CLAIMED, read-back held) and call B's lookup is
-    held after its claim (ledger row CLAIMED): D3 cannot drain, `fatal: HTTP_NOT_DRAINED http`,
-    exit 3. Run 2 (in process, voice clock 2 min ahead so the run-1 leases are expired):
+    held after its claim (ledger row CLAIMED). SIGTERM through the bridge: D0 and D3 are stamped
+    after the signal; a new request after D0 is not admitted (no row); D3 cannot drain, so
+    `fatal: HTTP_NOT_DRAINED http` and exit 3 come 10..12.5 s after D3 (the T_HTTP window, well
+    before uvicorn's 55 s graceful cancellation); neither held request is released, cancelled or
+    answered (both clients see the connection drop). Run 2 (in process, voice clock 2 min ahead
+    so the run-1 leases are expired):
     (a) VB1 refuses Auth(old token hash, line) and accepts the new route's Auth;
     (b) a new signed call binds with the new route and its offers exclude run 1's tainted slot;
     (c) the recovery sweep takes B's non-book row to RECOVERED;
-    (d) the provider's retry of A's toolCallId re-executes the stored book payload, VB1 recovery
-        resolves the old op UNRESOLVED (no false confirmation), and run 2 makes NO simulator
-        write."""
+    (d) VB1 recovery resolves the old op UNRESOLVED (no false confirmation); the provider's
+        retry of A's toolCallId then re-executes the stored book payload and the caller hears
+        the unresolved text (never a booking sentence), equal to the stored ledger reply; a
+        further retry gets the same text; run 2 makes NO simulator write."""
     inst = vbc_install(pg, tmp_path)
     env = vbc_env(inst, tmp_path)
     run1 = serve(env, tmp_path, "run1", sim_hold=("get_appointment",),
@@ -1338,10 +1518,8 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
     call_a, call_b = str(uuid.uuid4()), str(uuid.uuid4())
     drive_to_offers(run1.port, inst, call_a)                 # after_claim #1..#3
     box: dict[str, Any] = {}
-    ta = threading.Thread(target=lambda: box.update(a=post(run1.port, tool_calls(
-        call_a, ("tc-book", "book", {"option": 1})))), daemon=True)
-    ta.start()                                                # after_claim #4
-    run1.reached("sim-get_appointment#1")
+    ta = bg_post(box, "a", run1.port, tool_calls(call_a, ("tc-book", "book", {"option": 1})))
+    run1.reached("sim-get_appointment#1")                    # after_claim #4 passed
     [(op_id, state, ref, _)] = ops(inst)
     assert state == "WRITTEN" and ref is not None, state
     assert run1.trace().count("sim.book") == 1
@@ -1349,14 +1527,29 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
     tainted_slot = e4.q(inst, "SELECT o.slot_ref FROM {s}.m05_vb_operations p"
                               " JOIN {s}.m05_vb_offers o ON o.offer_id = p.offer_id"
                               " WHERE p.op_id = %s", (op_id,))[0][0]
-    tb = threading.Thread(target=lambda: box.update(b=post(run1.port, tool_calls(
-        call_b, ("tc-b", "lookup", {})))), daemon=True)
-    tb.start()
+    tb = bg_post(box, "b", run1.port, tool_calls(call_b, ("tc-b", "lookup", {})))
     run1.reached("tpause-after_claim#5")
     assert tool_rows(inst, call_b)["tc-b"] == ("lookup", "CLAIMED")
-    run1.sigterm()
+    sent = run1.sigterm()                                     # R-R1: through the bridge
+    run1.reached_point("b3.stop.http")
+    stamps = run1.stamps()
+    d0, d3 = stamps["b3.stop.watcher"], stamps["b3.stop.http"]
+    assert sent <= d0 <= d3 <= sent + 5, (sent, d0, d3)
+    late = str(uuid.uuid4())                                  # admission closed after D0
+    outcome = attempt_post(run1.port, tool_calls(late, ("tc-late", "lookup", {})))
+    assert outcome[0] == "error" or outcome[1] != 200, outcome
+    assert calls(inst, late) == []
     assert run1.wait(120) == TERMINAL_EXIT, run1.out()[-2000:]
+    exited = time.time()
+    assert 10 <= exited - d3 <= 12.5, (exited - d3, d3)       # inside D3, before uvicorn's 55 s
     assert "fatal: HTTP_NOT_DRAINED http" in run1.out(), run1.out()[-2000:]
+    assert not any(ln.startswith("vbc_serve: stopped:") for ln in run1.out().splitlines())
+    assert run1.cancelled() == [], run1.cancelled()           # never cancelled by uvicorn
+    assert not (run1.bar / "sim-get_appointment#1.released").exists()
+    assert not (run1.bar / "tpause-after_claim#5.released").exists()
+    ta.join(30)
+    tb.join(30)
+    assert box["a"][0] == "error" and box["b"][0] == "error", box   # no HTTP response at all
     assert tool_rows(inst, call_a)["tc-book"] == ("book", "CLAIMED")
     assert tool_rows(inst, call_b)["tc-b"] == ("lookup", "CLAIMED")
     s.wait_for(lambda: named_backends(inst) == [], 60)        # the server notices the exit
@@ -1392,15 +1585,58 @@ def test_vbc_w8_restart_after_terminal_stop(pg: s.PgCluster, tmp_path: Path,
         assert slots and tainted_slot not in slots, (tainted_slot, slots)
         until(lambda: tool_rows(inst, call_b)["tc-b"] == ("lookup", "RECOVERED"), 60,
               "B recovered")                                                    # (c)
-        code, reply = post(client, tool_calls(call_a, ("tc-book", "book", {"option": 1})))
-        assert code == 200, (code, reply)                                       # (d)
-        assert tool_rows(inst, call_a)["tc-book"] == ("book", "DONE")
-        until(lambda: ops(inst)[0][1] == "UNRESOLVED", 60, "old op resolved")
+        until(lambda: ops(inst)[0][1] == "UNRESOLVED", 60, "old op resolved")  # (d)
         [(op_after, state_after, _, _)] = ops(inst)
         assert (op_after, state_after) == (op_id, "UNRESOLVED")
         assert e4.q(inst, "SELECT count(*) FROM {s}.m05_vb_items WHERE op_id = %s"
                           " AND reason LIKE 'write_unconfirmed%%'", (op_id,))[0][0] == 1
+        code, reply = post(client, tool_calls(call_a, ("tc-book", "book", {"option": 1})))
+        assert code == 200, (code, reply)
+        assert tool_rows(inst, call_a)["tc-book"] == ("book", "DONE")
+        text = result_text(reply, "tc-book")              # R-R3: what the caller hears
+        assert text.startswith(UNRESOLVED_TEXT), text
+        assert "You're booked" not in text, text
+        assert text == ledger_reply(inst, call_a, "tc-book"), (text, ledger_reply(
+            inst, call_a, "tc-book"))
+        code, again = post(client, tool_calls(call_a, ("tc-book", "book", {"option": 1})))
+        assert code == 200 and result_text(again, "tc-book") == text, (code, again)
+        assert ops(inst)[0][1] == "UNRESOLVED"
         assert sim_books == []
+
+
+def test_vbc_w8b_signal_drains_request_released_in_window(pg: s.PgCluster,
+                                                         tmp_path: Path) -> None:
+    """W8 control (R-R1 bounded release). One lookup is held after its claim; SIGTERM through
+    the bridge; D3 (`b3.stop.http`) starts; the hold is released 3 s into the 10 s window. The
+    held request is answered 200 with its ledger row DONE, nothing is cancelled, the process
+    exits 0 with the SIGNAL line before D3 + T_HTTP, and nothing is left."""
+    inst = vbc_install(pg, tmp_path)
+    sv = serve(vbc_env(inst, tmp_path), tmp_path, "a", tpause=("after_claim#1",))
+    sv.running()
+    call_id = str(uuid.uuid4())
+    box: dict[str, Any] = {}
+    th = bg_post(box, "r", sv.port, tool_calls(call_id, ("tc-held", "lookup", {})))
+    sv.reached("tpause-after_claim#1")
+    assert tool_rows(inst, call_id)["tc-held"] == ("lookup", "CLAIMED")
+    sent = sv.sigterm()
+    sv.reached_point("b3.stop.http")
+    d3 = sv.stamps()["b3.stop.http"]
+    assert sent <= sv.stamps()["b3.stop.watcher"] <= d3, (sent, sv.stamps())
+    assert sv.proc.poll() is None
+    time.sleep(max(0.0, d3 + 3 - time.time()))
+    sv.go("tpause-after_claim#1")
+    th.join(30)
+    assert box.get("r", ("missing",))[:2] == ("reply", 200), box
+    assert tool_rows(inst, call_id)["tc-held"] == ("lookup", "DONE")
+    rc = sv.wait(60)
+    exited = time.time()
+    assert rc == 0, (rc, sv.out()[-2000:])
+    assert exited - d3 < 10, exited - d3
+    assert sv.last_line() == SIGNAL_LINE, sv.out()[-2000:]
+    assert "fatal:" not in sv.out(), sv.out()[-2000:]
+    assert sv.cancelled() == [], sv.cancelled()
+    assert (sv.bar / "tpause-after_claim#1.released").exists()
+    stopped_cleanly(inst, sv)
 
 
 # --------------------------------------------------------------------------------------- W9
@@ -1531,8 +1767,7 @@ def test_vbc_w10_normal_mode_has_no_controlled_path(pg: s.PgCluster, tmp_path: P
             with pytest.raises(psycopg.Error) as caught:
                 conn.execute(f'SELECT "{inst.schema}".{fn}(%s::jsonb)', ("{}",))
             assert caught.value.sqlstate == "42501", (fn, caught.value.sqlstate)
-    sv.sigterm()
-    assert sv.wait() == 0, sv.out()[-2000:]
+    signal_stop(sv)
     stopped_cleanly(inst, sv)
 
 
@@ -1541,12 +1776,26 @@ def test_vbc_w10_normal_mode_has_no_controlled_path(pg: s.PgCluster, tmp_path: P
 CONTROLLED_ROLE: Final = "haloflow_vbc_controlled"
 
 
+def w11_obligation(inst: b3.Install, op: str, item: str, sid: str) -> list[Any]:
+    """The VB1 obligation rows a reconcile must leave as they are: the op, its item and its
+    session (whole rows, as jsonb)."""
+    return [e4.q(inst, "SELECT to_jsonb(t) FROM {s}." + table + " AS t WHERE " + col + " = %s",
+                 (key,)) for table, col, key in (("m05_vb_operations", "op_id", op),
+                                                 ("m05_vb_items", "item_id", item),
+                                                 ("m05_vb_call_sessions", "session_id", sid))]
+
+
 def test_vbc_w11_controlled_ops_run_as_controlled_role(pg: s.PgCluster, tmp_path: Path) -> None:
     """W11 (real 010 graph). Controlled mode: the service, RecoveryWorker and Sweepers use one
     StagedAdapter; `read_canonical` and `reconcile` through the composed ControlledGateways each
-    run as `haloflow_vbc_controlled` (current_user recorded per op) and reach the function body
-    (never 42501). A failed controlled op closes its connection: no `/ctl` backend is left and the
-    next runtime call (a vbc bind, which the controlled role may not execute) succeeds."""
+    run as `haloflow_vbc_controlled` (current_user recorded per op) and reach the function body:
+    the read returns the op and its item; the reconcile returns exactly LINKED, its evidence row
+    reads back with every submitted value, and the VB1 op, item and session rows are unchanged
+    (R-R2); a malformed read is the body's own refusal, `GatewayError(P0001,
+    VBC_COMMAND_MALFORMED)`. A failed controlled op closes its connection: no `/ctl` backend is
+    left and the next runtime call (a vbc bind, which the controlled role may not execute)
+    succeeds. (Green obligation, R-R2: a mutant recording a constant instead of the live
+    `current_user` is killed.)"""
     inst = vbc_install(pg, tmp_path)
     t0 = datetime.now(UTC)
     sid, stmt = vb1_session(inst, t0, "PENDING_STAFF", terminal=True)
@@ -1572,18 +1821,23 @@ def test_vbc_w11_controlled_ops_run_as_controlled_role(pg: s.PgCluster, tmp_path
                                   {"clinic_id": CLINIC, "op_id": op, "now": now_iso()})
         assert read.get("state") == "UNRESOLVED" and read.get("item_id") == item, read
         assert ctl.roles == [CONTROLLED_ROLE]
-        try:
-            client.portal.call(ctl.call, "m05_vbc_reconcile", {
-                "clinic_id": CLINIC, "op_id": op, "item_id": item,
-                "appointment_ref": "APPT-W11-PROBE", "attr_digest": "0" * 64,
-                "read_at": now_iso(), "probe_record_id": str(uuid.uuid4()), "now": now_iso()})
-        except Exception as error:  # noqa: BLE001 - a body refusal, never a privilege error
-            assert getattr(error, "sqlstate", None) not in (None, "42501"), repr(error)
+        obligation = w11_obligation(inst, op, item, sid)
+        probe_record = str(uuid.uuid4())
+        linked = client.portal.call(ctl.call, "m05_vbc_reconcile", {
+            "clinic_id": CLINIC, "op_id": op, "item_id": item,
+            "appointment_ref": "APPT-W11-PROBE", "attr_digest": "0" * 64,
+            "read_at": now_iso(), "probe_record_id": probe_record, "now": now_iso()})
+        assert linked == {"outcome": "LINKED"}, linked                   # R-R2: the outcome
         assert ctl.roles == [CONTROLLED_ROLE, CONTROLLED_ROLE]
+        assert e4.q(inst, "SELECT op_id::text, clinic_id, item_id::text, appointment_ref,"
+                          " attr_digest, probe_record_id FROM {s}.m05_vbc_reconciliations") \
+            == [(op, CLINIC, item, "APPT-W11-PROBE", "0" * 64, probe_record)]
+        assert w11_obligation(inst, op, item, sid) == obligation         # VB1 rows untouched
         with pytest.raises(Exception) as caught:
             client.portal.call(ctl.call, "m05_vbc_read_canonical", {"clinic_id": CLINIC})
-        assert not isinstance(caught.value, NotImplementedError), caught.value
-        assert getattr(caught.value, "sqlstate", None) != "42501", repr(caught.value)
+        assert (type(caught.value).__name__, getattr(caught.value, "sqlstate", None),
+                getattr(caught.value, "message", None)) \
+            == ("GatewayError", "P0001", "VBC_COMMAND_MALFORMED"), repr(caught.value)
         assert ctl.roles == [CONTROLLED_ROLE] * 3
         until(lambda: [n for n in named_backends(inst) if n.endswith("/ctl")] == [], 10,
               "no /ctl backend")

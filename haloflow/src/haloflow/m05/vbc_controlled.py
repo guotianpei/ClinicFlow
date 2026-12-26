@@ -333,7 +333,10 @@ class ControlledGateways:
     `SET LOCAL ROLE haloflow_vbc_controlled`, `set_config('app.tenant_id')`, a check that
     `current_user` is the controlled role (appended to `roles`), the ONE fixed statement
     (`m05_vbc_read_canonical` or `m05_vbc_reconcile` only), COMMIT, close. Never pooled, never a
-    fallback; any failure closes the connection."""
+    fallback; any failure closes the connection. A database error is
+    `vb_runtime.GatewayError(sqlstate, message)` (a body refusal keeps its SQLSTATE and primary
+    message, e.g. P0001 VBC_COMMAND_MALFORMED); `roles` records the live `current_user` read
+    inside the transaction, never a constant."""
 
     def __init__(self, voice: Any, *, endpoint: Any, schema: str, tenant_id: str) -> None:
         self.roles: list[str] = []

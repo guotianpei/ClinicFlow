@@ -34,8 +34,10 @@ Contract (frozen by the CP-R red tests):
 - `VbcCatalogGateways(rt, tenant_id)` (public `rt`, `tenant_id`; one public operation `call`):
   each call is ONE composed-catalogue statement `RUNTIME_KEYS[name]` (name `m05_vbc_<name>`) in
   its own guarded tenant transaction (principal capability `RUNTIME_CAPABILITY`); a name without
-  a runtime key raises KeyError before any I/O; a database error becomes
-  `vb_runtime.GatewayError`; an activation refusal propagates unchanged.
+  a runtime key raises KeyError before any I/O (no resolver, transaction or statement call); a
+  database error becomes `vb_runtime.GatewayError(sqlstate, message)`; an M01 refusal
+  (`TenantDenied`, `CapabilityDenied`, `ActivationRefused`) propagates unchanged, with its
+  reason code.
 - `VbcVoiceExtension`: `wrap_adapter(tainted)` (normal: identity; controlled: a `StagedAdapter`),
   `owned_suffixes()` -> `OWNED_SUFFIXES`, `start(voice)` -> the vbc loop factories in
   `LOOP_CADENCE_S` (started in `voice.tasks` by `run_loop`, so D2's VoiceStop joins them; the
@@ -48,7 +50,19 @@ Contract (frozen by the CP-R red tests):
   (`vbc_serve: refused: <CODE>`); `EXIT_START_FAILED` (1) for any other start failure
   (`vbc_serve: failed: start`); `EXIT_RUNTIME_STOPPED` (1) when the lifecycle stopped itself;
   the inherited terminal path exits 3. A served run ends with one stderr line
-  `vbc_serve: stopped: <disposition> <lc.stop_code>`.
+  `vbc_serve: stopped: <disposition> <lc.stop_code> <result.reason>`; exit 0 iff the
+  disposition is `drained` and the stop code RUNTIME_STOPPED.
+- Signals (Codex REVISE 9e0fdc8a R-R1): the default serve builds `uvicorn.Config(app, host,
+  port, lifespan="on", timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S)` and
+  `uvicorn.Server(config)`, and replaces `server.handle_exit` ON THE INSTANCE before
+  `server.run()`: SIGINT/SIGTERM only schedule `lc.request_stop("SIGNAL")` on the server's event
+  loop (`call_soon_threadsafe`); they do not set `should_exit` and are not recorded for re-raise,
+  so the process exit code is vbc_serve's (never -15). A supervisor task started in the lifespan
+  sets `server.should_exit` once the lifecycle has left RUNNING (any stop source). Hence the
+  lifecycle's D3 step (`b3.stop.http`, budget `T_HTTP`) decides about in-flight requests:
+  drained within T_HTTP -> the normal stop; not drained -> the inherited terminal path
+  (`fatal: HTTP_NOT_DRAINED http`, exit 3) at D3 + T_HTTP, before uvicorn's graceful window
+  (`GRACEFUL_SHUTDOWN_S`) could cancel a request.
 """
 
 from __future__ import annotations
