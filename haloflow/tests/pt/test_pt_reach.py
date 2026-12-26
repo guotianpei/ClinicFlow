@@ -71,6 +71,9 @@ def _scratch(where: Path, *, broken: bool = False) -> tuple[Path, Path]:
     (hf / "scripts").mkdir()
     shutil.copyfile(s.SCRIPTS / "gate-reachability.sh", hf / "scripts" / "gate-reachability.sh")
     (hf / "scripts" / "gate-reachability.sh").chmod(0o755)
+    # amendment P2 v1r2 (P2-R3): the harness's recovery pass predicate is a committed file
+    (hf / "ci").mkdir()
+    shutil.copyfile(s.HALOFLOW / "ci" / "ci_recovery_check.py", hf / "ci" / "ci_recovery_check.py")
     workflow = where / ".github" / "workflows" / "m01.yml"
     s.write_files(where, {".github/workflows/m01.yml": WORKFLOW})
     git = ["git", "-C", str(where), "-c", "user.name=pt", "-c", "user.email=pt@example.invalid"]
