@@ -282,6 +282,10 @@ def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
     log = out / "direct.log"
     log.write_text(f"command {' '.join(cmd)}\nexit {p.returncode}\n--- stdout\n{p.stdout}\n"
                    f"--- stderr\n{p.stderr}")
+    # the terminal path (`os._exit`) skips the row's cluster teardown: stop what it left
+    for pid_file in base.rglob("postmaster.pid"):
+        subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
+                        "-m", "immediate"], capture_output=True, text=True)
     shutil.rmtree(base, ignore_errors=True)
     return {"exit": p.returncode, "stderr_tail": p.stderr[-1000:],
             "log_sha256": cph.hashlib.sha256(log.read_bytes()).hexdigest()}
