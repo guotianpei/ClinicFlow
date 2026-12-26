@@ -161,7 +161,7 @@ MUTANTS: Final = (
            "(Jsonb(command),))",
            "(Jsonb({**command, **({\"item_id\": \"00000000-0000-4000-8000-00000000dead\"}"
            " if gateway == \"m05_vbc_reconcile\" else {})}),))"))],
-       [W11], witness=[(W11, F + "1839"), (W11, F + "1843")]),
+       [W11], witness=[(W11, F + "1946"), (W11, F + "1950")]),
     _m("CR-obligation-touched", "controlled", "the reconcile also updates the VB1 item row",
        CTL, [(_CTL_OUT, "                out = await cur.fetchone()\n"
                         "                if gateway == \"m05_vbc_reconcile\":   # MUTANT\n"
@@ -174,12 +174,12 @@ MUTANTS: Final = (
                         "                        sql.Identifier(self._schema)),"
                         " (command[\"item_id\"],))\n"
                         "                await conn.commit()\n")],
-       [W11], witness=[(W11, F + "1848")]),
+       [W11], witness=[(W11, F + "1955")]),
     _m("CR-roles-constant", "controlled", "roles records the constant, not the live"
        " current_user", CTL,
        [("                self.roles.append(str(row[0]) if row is not None else \"\")\n",
          "                self.roles.append(CONTROLLED_ROLE)      # MUTANT\n")],
-       [W11P], witness=[(W11P, F + "1905")]),
+       [W11P], witness=[(W11P, F + "2012")]),
     _m("CR-reply-not-from-ledger", "gateways", "the gateway result loses the stored reply_text",
        RTM, [(_GW_EXCEPT, _GW_EXCEPT.replace(
            "        return value if isinstance(value, dict) else {\"value\": value}\n",
@@ -226,17 +226,17 @@ MUTANTS: Final = (
     _m("S7-wrap-not-recovery", "adapter", "RecoveryWorker gets the unwrapped adapter", VBR,
        [("        self.recovery = RecoveryWorker(self.gateways, adapter,",
          "        self.recovery = RecoveryWorker(self.gateways, self.adapter,")],
-       [W11], witness=[(W11, F + "1830")]),
+       [W11], witness=[(W11, F + "1937")]),
     _m("S7-wrap-not-sweepers", "adapter", "Sweepers get the unwrapped adapter", VBR,
        [("        self.sweepers = Sweepers(self.gateways, adapter,",
          "        self.sweepers = Sweepers(self.gateways, self.adapter,")],
-       [W11], witness=[(W11, F + "1830")]),
+       [W11], witness=[(W11, F + "1937")]),
     *(_vbc_loop_removed(n) for n in ("vbc_end", "vbc_idle", "vbc_recovery")),
     *(_vb1_loop_removed(n) for n in ("abandon", "handoff", "recover", "late")),
     _m("S7-ctl-not-owned", "quiesce", "/ctl dropped from the owned names", VBR,
        [("        extra = () if self._extension is None else tuple(",
          "        extra = () if True else tuple(                  # MUTANT")],
-       [W10], witness=[(W10, F + "1770")]),
+       [W10], witness=[(W10, F + "1877")]),
     _m("S7-lock-not-released", "lock", "the run-dir lock is not released", RTM,
        [("        finally:\n            lock.release()\n",
          "        finally:\n            pass                                # MUTANT\n")],
@@ -267,7 +267,7 @@ MUTANTS: Final = (
     _m("S7-role-not-set", "controlled", "no SET LOCAL ROLE in the controlled transaction", CTL,
        [("                await conn.execute(sql.SQL(\"SET LOCAL ROLE {}\").format(\n"
          "                    sql.Identifier(CONTROLLED_ROLE)))\n", "")],
-       [W11], witness=[(W11, F + "1833")]),
+       [W11], witness=[(W11, F + "1940")]),
     _m("S7-config-version-bool", "config", "schema_version accepts JSON true", RTM,
        [("        if type(version) is not int or version != 1:",
          "        if not isinstance(version, int) or version != 1:")],
