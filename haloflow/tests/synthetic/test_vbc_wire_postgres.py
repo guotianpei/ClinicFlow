@@ -1859,5 +1859,62 @@ def test_vbc_w11_controlled_ops_run_as_controlled_role(pg: s.PgCluster, tmp_path
                                   bind_command(inst, ok))["state"] == "BOUND"
 
 
+class _RoleReset:
+    """W11p fault: forwards to the real controlled connection, but right after the code's
+    `SET LOCAL ROLE` it issues `RESET ROLE`, so the DATABASE then reports the login role as
+    `current_user` while the code believes the controlled role is in effect."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    async def execute(self, query: Any, params: Any = None, **kw: Any) -> Any:
+        cur = await self._conn.execute(query, params, **kw)
+        text = query if isinstance(query, str) else query.as_string(self._conn)
+        if text.startswith("SET LOCAL ROLE"):
+            await self._conn.execute("RESET ROLE")
+        return cur
+
+
+def test_vbc_w11p_controlled_role_is_read_live(pg: s.PgCluster, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """W11p (CP-R green, ADDITIVE provenance probe; R-R2 "live current_user"). With the
+    database reverting the role inside the controlled transaction (fault `_RoleReset`), the
+    recorded role is the LOGIN role the database reports, the op is refused (PermissionError)
+    before its statement, no evidence row is written and no `/ctl` backend remains. Control in
+    the same row, fault removed: the same port records the controlled role and reaches the body
+    (a malformed read is the body's P0001 VBC_COMMAND_MALFORMED). A mutant that records a
+    constant (or skips the live read) is killed at the first `roles` assertion."""
+    inst = vbc_install(pg, tmp_path)
+    env = vbc_env(inst, tmp_path, VBC_CONTROLLED_TEST="1")
+    vb_admin = _m("haloflow.synthetic.vb_admin")
+    real_connect = vb_admin.admin_op_connect
+    with running_app(env, ("--controlled-test",)) as (app, client):
+        ctl = app.state.vbc.service.control_gateways
+        login_role = app.state.lifecycle.runtime.state["logins"]["migrator"]["role"]
+        assert login_role != CONTROLLED_ROLE
+
+        async def reset_connect(*a: Any, **k: Any) -> Any:
+            return _RoleReset(await real_connect(*a, **k))
+
+        monkeypatch.setattr(vb_admin, "admin_op_connect", reset_connect)
+        with pytest.raises(Exception) as caught:
+            client.portal.call(ctl.call, "m05_vbc_read_canonical", {"clinic_id": CLINIC})
+        assert ctl.roles == [login_role], ctl.roles                       # the live value
+        assert type(caught.value).__name__ == "PermissionError", repr(caught.value)
+        assert e4.q(inst, "SELECT count(*) FROM {s}.m05_vbc_reconciliations") == [(0,)]
+        until(lambda: [n for n in named_backends(inst) if n.endswith("/ctl")] == [], 10,
+              "no /ctl backend")
+        monkeypatch.setattr(vb_admin, "admin_op_connect", real_connect)
+        with pytest.raises(Exception) as control:
+            client.portal.call(ctl.call, "m05_vbc_read_canonical", {"clinic_id": CLINIC})
+        assert (type(control.value).__name__, getattr(control.value, "sqlstate", None),
+                getattr(control.value, "message", None)) \
+            == ("GatewayError", "P0001", "VBC_COMMAND_MALFORMED"), repr(control.value)
+        assert ctl.roles == [login_role, CONTROLLED_ROLE], ctl.roles
+
+
 if __name__ == "__main__":
     _child_main()
