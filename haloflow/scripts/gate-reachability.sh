@@ -29,6 +29,16 @@
 #   full  all four, in this order (the default)
 # Every run is still the resolved, unchanged gate command; C10 and C11 run in both parts.
 #
+# Amendment P2 (2026-12-26, Codex REVISE e0e1e902; run 51930131314 hit the 6 h limit in
+# test-make b): --part a1|a2|b1|b2, only with --rows test-make, ONE full Make run each:
+#   a1    the clean baseline
+#   a2    the m02 specimen run, then the bounded same-environment recovery (P2-R)
+#   b1    the m01 specimen run, then the bounded same-environment recovery (P2-R)
+#   b2    an independent clean control (NOT a post-run: it does not follow b1)
+# P2-R runs the real Make target over RECOVERY_PATHS only; it replaces the same-job full
+# post-run of part b with a bounded observation (see RECOVERY_PATHS). a, b and full are
+# unchanged.
+#
 # Command resolution fails closed (2A-C10). Each gate `run:` line in the
 # workflow must be preceded by exactly one marker comment:
 #     # gate-reachability: lint | type | test
@@ -74,8 +84,15 @@ case "$ROWS" in
     *) echo "gate-reachability: unknown --rows $ROWS" >&2; exit 2 ;;
 esac
 case "$PART" in
-    full|a|b) ;;
+    full|a|b|a1|a2|b1|b2) ;;
     *) echo "gate-reachability: unknown --part $PART" >&2; exit 2 ;;
+esac
+case "$PART" in
+    a1|a2|b1|b2)
+        if [ "$ROWS" != "test-make" ]; then
+            echo "gate-reachability: --part $PART needs --rows test-make" >&2
+            exit 2
+        fi ;;
 esac
 if [ "$PART" != "full" ] && [ "$ROWS" != "test-ci" ] && [ "$ROWS" != "test-make" ]; then
     echo "gate-reachability: --part $PART needs --rows test-ci or test-make" >&2
@@ -221,8 +238,6 @@ if [ "$MODE" = "selftest" ]; then
     # generic "unknown argument" refusal does not count.
     for args in "--rows test-ci --part a" "--rows test-ci --part b" \
         "--rows test-make --part a" "--rows test-make --part b" \
-        "--rows test-ci --part a1" "--rows test-ci --part a2" \
-        "--rows test-ci --part b1" "--rows test-ci --part b2" \
         "--rows test-make --part a1" "--rows test-make --part a2" \
         "--rows test-make --part b1" "--rows test-make --part b2"; do
         rm -rf "$tmp/part-ok"
@@ -239,7 +254,9 @@ if [ "$MODE" = "selftest" ]; then
         "--rows test-unit --part a|--part a needs --rows test-ci or test-make" \
         "--rows lint-type --part b|--part b needs --rows test-ci or test-make" \
         "--rows all --part a|--part a needs --rows test-ci or test-make" \
-        "--rows test-unit --part a1|--part a1 needs --rows test-ci or test-make" \
+        "--rows test-unit --part a1|--part a1 needs --rows test-make" \
+        "--rows test-ci --part a2|--part a2 needs --rows test-make" \
+        "--rows test-ci --part b2|--part b2 needs --rows test-make" \
         "--rows test-make --part b3|unknown --part b3"; do
         args="${case%%|*}"; want_msg="${case#*|}"
         # shellcheck disable=SC2086
@@ -460,8 +477,25 @@ expect_test_failure() {
     log "$label: '$node' failed on its assertion (exit $RC)"
 }
 
+# P2-R (amendment P2, parts a2/b1): after the specimen run and its removal, the real Make
+# target runs in the SAME job over the bounded path set below (only the path list is narrowed,
+# through Make's command-line override); it must exit 0 with at least one passing test. It is
+# NOT the full-suite post-run: a leftover only a test outside this set would see is not caught.
+RECOVERY_PATHS="tests/m01/test_gateway_postgres.py tests/m02"
+
+expect_recovery() {
+    local label="$1" spec="$2"; shift 2
+    [ ! -e "$spec" ] || die "$label: specimen $spec still present before recovery"
+    run_capture "$label" "$@"
+    [ "$RC" = "0" ] || die "$label: recovery run exited $RC"
+    printf '%s' "$OUT" | grep -qE '(^|[^0-9])[1-9][0-9]* passed' \
+        || die "$label: recovery run reported no passing test"
+    log "$label: recovery clean (exit 0, $(printf '%s' "$OUT" | grep -oE '[0-9]+ passed' | tail -n 1))"
+}
+
 ci() { bash -c "$1"; }
 mk() { make VENV="$VENV" "$1"; }
+mk_paths() { make VENV="$VENV" "$1" TEST_PATHS="$2"; }
 
 LINT_SPECIMEN=$'import os\n'
 TYPE_SPECIMEN=$'x: int = "s"\n'
@@ -508,17 +542,24 @@ for path in ci:"$TEST_CMD" mk:test mu:test-unit; do
     runner=( ci "$target" ); [ "$kind" != "ci" ] && runner=( mk "$target" )
     row="2A-C09${kind}"
     case "$PART" in
-        a) specs=( tests/m02/test_c09_specimen.py ) ;;
-        b) specs=( tests/m01/test_c09_twin.py ) ;;
+        a|a2) specs=( tests/m02/test_c09_specimen.py ) ;;
+        b|b1) specs=( tests/m01/test_c09_twin.py ) ;;
+        a1|b2) specs=() ;;
         *) specs=( tests/m02/test_c09_specimen.py tests/m01/test_c09_twin.py ) ;;
     esac
-    [ "$PART" = "b" ] || expect_clean "$row baseline" "${runner[@]}"
-    for spec in "${specs[@]}"; do
+    case "$PART" in full|a|a1) expect_clean "$row baseline" "${runner[@]}" ;; esac
+    for spec in ${specs[@]+"${specs[@]}"}; do
         write_specimen "$spec" "$TEST_SPECIMEN"
         expect_test_failure "$row $spec" "$spec::test_specimen" "${runner[@]}"
         remove_specimen "$spec"
+        case "$PART" in
+            a2|b1) expect_recovery "$row $spec recovery" "$spec" mk_paths test "$RECOVERY_PATHS" ;;
+        esac
     done
-    [ "$PART" = "a" ] || expect_clean "$row post-run" "${runner[@]}"
+    case "$PART" in
+        full|b) expect_clean "$row post-run" "${runner[@]}" ;;
+        b2) expect_clean "$row independent clean control" "${runner[@]}" ;;
+    esac
 done
 
 # --- 2A-F03 (via the C07 path lists): tests/conftest.py is in both lint scopes
