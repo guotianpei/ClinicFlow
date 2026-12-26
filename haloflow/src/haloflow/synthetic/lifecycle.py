@@ -400,7 +400,10 @@ class SyntheticLifecycle:
                  application_name: str | None = None,
                  profile: str = "default",
                  clearinghouse_factory: Callable[[], Any] | None = None,
-                 voice_clock: Callable[[], Any] | None = None) -> None:
+                 voice_clock: Callable[[], Any] | None = None,
+                 voice_extension: Any = None) -> None:
+        if voice_extension is not None:     # vbc G-WIRE CP-R red skeleton (plan v1r3 5)
+            raise NotImplementedError("VBC CP-R skeleton")
         self._environ = dict(environ)
         # VB1 CP7b (voice profile): the voice runtime, registered before any acquisition
         # (design v1r4 3.1); `voice_clock` is the EffectiveClock base (tests freeze it).

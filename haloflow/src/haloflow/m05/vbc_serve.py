@@ -134,9 +134,10 @@ def settings_of(plan: LaunchPlan) -> VbcSettings:
                        port=plan.port)
 
 
-def construct_app(plan: LaunchPlan) -> Any:
-    """The real application construction (module docstring; not pinned by the unit tests)."""
-    raise NotImplementedError("vbc_serve: production gateway/adapter wiring is a later gate")
+def construct_app(plan: LaunchPlan, *, environ: Mapping[str, str] | None = None) -> Any:
+    """The real application construction (module docstring; not pinned by the unit tests).
+    vbc G-WIRE CP-R red skeleton: the contract is `vbc_runtime`'s module docstring."""
+    raise NotImplementedError("VBC CP-R skeleton")
 
 
 def _serve_uvicorn(app: Any, *, host: str, port: int) -> None:

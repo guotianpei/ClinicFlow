@@ -327,6 +327,22 @@ class ControlledTestService(VbcService):
         return "LINKED" if out.get("outcome") == "LINKED" else "UNKNOWN"
 
 
+class ControlledGateways:
+    """vbc G-WIRE CP-R red skeleton (plan v1r3 5, "Controlled identity"). Each call is one `/ctl`
+    op (`voice.ops`): a fresh login as the install's migrator, BEGIN, the guard,
+    `SET LOCAL ROLE haloflow_vbc_controlled`, `set_config('app.tenant_id')`, a check that
+    `current_user` is the controlled role (appended to `roles`), the ONE fixed statement
+    (`m05_vbc_read_canonical` or `m05_vbc_reconcile` only), COMMIT, close. Never pooled, never a
+    fallback; any failure closes the connection."""
+
+    def __init__(self, voice: Any, *, endpoint: Any, schema: str, tenant_id: str) -> None:
+        self.roles: list[str] = []
+        raise NotImplementedError("VBC CP-R skeleton")
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError("VBC CP-R skeleton")
+
+
 def build_controlled_test_service(*, vb1_gateways: GatewayPort, vbc_gateways: Any,
                                   control_gateways: Any, inner: SchedulingAdapter,
                                   settings: Any, display_map: dict[str, Any], clock: Clock,
@@ -348,5 +364,6 @@ def build_controlled_test_service(*, vb1_gateways: GatewayPort, vbc_gateways: An
     return service
 
 
-__all__ = ["A6B_DEADLINE_S", "ATTR_DIGEST_KEYS", "CONTROLLED_ENV", "ControlledTestService",
+__all__ = ["A6B_DEADLINE_S", "ATTR_DIGEST_KEYS", "CONTROLLED_ENV", "ControlledGateways",
+           "ControlledTestService",
            "StagedAdapter", "attr_digest", "build_controlled_test_service"]

@@ -471,7 +471,9 @@ class VbRuntime:
     async def start(self, *, endpoint: Any, expected: str, schema: str, target_oid: int,
                     tenant_id: str, rt: Any, base: Callable[[], datetime] | None,
                     request_stop: Callable[[str], Any],
-                    fire: Callable[[str, dict[str, Any]], Any]) -> None:
+                    fire: Callable[[str, dict[str, Any]], Any], extension: Any = None) -> None:
+        if extension is not None:           # vbc G-WIRE CP-R red skeleton (plan v1r3 5)
+            raise NotImplementedError("VBC CP-R skeleton")
         from fastapi import FastAPI
 
         from haloflow.m05.vb_booking import RecoveryWorker, Sweepers, VoiceBookingService
