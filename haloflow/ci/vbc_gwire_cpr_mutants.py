@@ -277,17 +277,14 @@ def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
     py = str(out / "venv" / "bin" / "python")
     cmd = [py, "-B", "-P", "-m", "pytest", *m.rows, "-p", "no:xdist", "-s", "-q", "-rA",
            "-p", "no:randomly", "-p", "no:cacheprovider", f"--basetemp={base}"]
-    p = subprocess.run(cmd, cwd=src.parent, env=env, capture_output=True, text=True,
-                       timeout=cph.MUTANT_TIMEOUT_S)
+    # the terminal path (`os._exit`) skips the row's cluster teardown: bounded_run stops what
+    # it left on every exit path (normal, crash, timeout) before deleting base
+    rc, stdout, stderr, timed_out, pgid = cph.bounded_run(
+        cmd, cwd=src.parent, env=env, base=base, pg_bin=pg_bin, timeout=cph.MUTANT_TIMEOUT_S)
     log = out / "direct.log"
-    log.write_text(f"command {' '.join(cmd)}\nexit {p.returncode}\n--- stdout\n{p.stdout}\n"
-                   f"--- stderr\n{p.stderr}")
-    # the terminal path (`os._exit`) skips the row's cluster teardown: stop what it left
-    for pid_file in base.rglob("postmaster.pid"):
-        subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
-                        "-m", "immediate"], capture_output=True, text=True)
-    shutil.rmtree(base, ignore_errors=True)
-    return {"exit": p.returncode, "stderr_tail": p.stderr[-1000:],
+    log.write_text(f"command {' '.join(cmd)}\nexit {rc}\ntimed_out {timed_out} after "
+                   f"{cph.MUTANT_TIMEOUT_S}s\n--- stdout\n{stdout}\n--- stderr\n{stderr}")
+    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "stderr_tail": stderr[-1000:],
             "log_sha256": cph.hashlib.sha256(log.read_bytes()).hexdigest()}
 
 

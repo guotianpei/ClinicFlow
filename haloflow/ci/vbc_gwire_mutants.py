@@ -512,6 +512,47 @@ def venv_for(src: Path, out: Path, base_python: str) -> Path:
     return v / "bin" / "python"
 
 
+def stop_clusters(base: Path, pg_bin: str) -> int:
+    """Stop every PostgreSQL cluster whose postmaster.pid lies under `base`. pg_ctl starts the
+    postmaster in its own session, so killing the run's process group never reaches it."""
+    stopped = 0
+    for pid_file in sorted(base.rglob("postmaster.pid")):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
+                            "-m", "immediate"], capture_output=True, text=True, timeout=120)
+        stopped += 1
+    return stopped
+
+
+def bounded_run(cmd: list[str], *, cwd: Path, env: dict[str, str], base: Path, pg_bin: str,
+                timeout: float) -> tuple[int, str, str, bool, int]:
+    """Run `cmd` in its own process group, bounded by `timeout`. Whatever way it ends (normal
+    exit, crashed worker, timeout, or an exception here) the group is killed, then the clusters
+    left under `base` are stopped, and only then is `base` deleted: the discovery paths must
+    outlive the stop. Returns (exit or -9 on timeout, stdout, stderr, timed_out, pgid)."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    timed_out = False
+    stdout = stderr = ""
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+    finally:
+        # stragglers in the group (an orphaned xdist worker) go too; the leader is reaped
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        if proc.poll() is None:
+            proc.wait()
+        stop_clusters(base, pg_bin)
+        shutil.rmtree(base, ignore_errors=True)
+    return (-9 if timed_out else proc.returncode), stdout, stderr, timed_out, proc.pid
+
+
 def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python: str,
              pg_bin: str) -> dict[str, object]:
     hf = src.parent                    # the scratch haloflow/ copy
@@ -540,27 +581,16 @@ def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python:
     t0 = time.time()
     # Own process group, bounded: a mutant that makes a row hang (an unbounded wait in a frozen
     # row) is stopped after MUTANT_TIMEOUT_S and reported as TIMEOUT, never counted as KILLED.
-    proc = subprocess.Popen(cmd, cwd=hf, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
-    timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=MUTANT_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        stdout, stderr = proc.communicate()
-        for pid_file in base.rglob("postmaster.pid"):
-            subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
-                            "-m", "immediate"], capture_output=True, text=True)
-    rc = -9 if timed_out else proc.returncode
+    # Clusters a crashed worker left are stopped on every exit path, before base goes.
+    rc, stdout, stderr, timed_out, pgid = bounded_run(cmd, cwd=hf, env=env, base=base,
+                                                      pg_bin=pg_bin, timeout=MUTANT_TIMEOUT_S)
     log = out / "pytest.log"
     log.write_text(f"command {' '.join(cmd)}\ncwd {hf}\nimport origin {origin}\n"
                    f"exit {rc}\ntimed_out {timed_out} after {MUTANT_TIMEOUT_S}s\n"
                    f"{stdout}\n{stderr}")
     outcomes = junit_outcomes(out / "junit.xml")
-    shutil.rmtree(base, ignore_errors=True)
-    return {"exit": rc, "timed_out": timed_out, "origin": origin, "child_src": child_src,
+    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "origin": origin,
+            "child_src": child_src,
             "seconds": round(time.time() - t0, 1), "outcomes": outcomes,
             "tail": (stdout.strip().splitlines() or [""])[-1],
             "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}

@@ -76,6 +76,14 @@ def scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
                            out=tmp_path / "out")
 
 
+def _base_python() -> str:
+    """The interpreter whose own site-packages hold pytest: the runner's venv chains exactly one
+    site directory, so a venv that reaches pytest only through another .pth would not do."""
+    site = Path(pytest.__file__).resolve().parents[1]
+    candidate = site.parents[2] / "bin" / "python"
+    return str(candidate) if candidate.exists() else sys.executable
+
+
 def _stops(log: Path) -> list[str]:
     return [ln for ln in log.read_text().splitlines() if ln.strip()]
 
@@ -98,7 +106,7 @@ def test_rc01_run_rows_stops_clusters_on_every_exit(cpr: ModuleType, scratch: Si
     scratch.out.mkdir()
     base = Path("/tmp/vbct") / ("gm" + hashlib.sha256(str(scratch.out).encode()).hexdigest()[:8])
     r: dict[str, Any] = cph.run_rows(scratch.hf, scratch.src, ("tests/test_child.py",),
-                                     scratch.out, sys.executable, scratch.pg_bin)
+                                     scratch.out, _base_python(), scratch.pg_bin)
     assert r["timed_out"] is (mode == "hang"), r
     if mode == "exit0":
         assert r["exit"] == 0, r
@@ -115,7 +123,7 @@ def test_rc02_run_direct_stops_clusters_on_every_exit(cpr: ModuleType, scratch: 
     monkeypatch.setenv("CF_CHILD_MODE", mode)
     monkeypatch.setattr(cph, "MUTANT_TIMEOUT_S", 15)
     scratch.out.mkdir()
-    cph.venv_for(scratch.src, scratch.out, sys.executable)
+    cph.venv_for(scratch.src, scratch.out, _base_python())
     base = Path("/tmp/vbct") / ("gd" + hashlib.sha256(str(scratch.out).encode()).hexdigest()[:8])
     m = SimpleNamespace(rows=("tests/test_child.py",))
     r: dict[str, Any] = cpr.run_direct(scratch.src, m, scratch.out, scratch.pg_bin)
@@ -132,7 +140,7 @@ def test_rc03_no_leftover_child_process_after_timeout(cpr: ModuleType, scratch: 
     monkeypatch.setenv("CF_CHILD_MODE", "hang")
     monkeypatch.setattr(cph, "MUTANT_TIMEOUT_S", 15)
     scratch.out.mkdir()
-    cph.venv_for(scratch.src, scratch.out, sys.executable)
+    cph.venv_for(scratch.src, scratch.out, _base_python())
     r = cpr.run_direct(scratch.src, SimpleNamespace(rows=("tests/test_child.py",)), scratch.out,
                        scratch.pg_bin)
     pgid = r["pgid"]
