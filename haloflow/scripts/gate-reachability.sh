@@ -273,8 +273,15 @@ if [ "$MODE" = "selftest" ]; then
     # A bounded execution fixture: a PATH shim `make` records every invocation as
     # "<target> <kind>" (kind: clean, m02, m01, or recovery-<specimen present> when TEST_PATHS
     # is overridden), prints `FAILED <node>` and exits 1 while a C09 specimen exists, else
-    # prints "3 passed" and exits 0. SHIM_MODE=miss passes the specimen run; SHIM_MODE=recfail
-    # fails the recovery run. No real suite runs here.
+    # prints "3 passed" and exits 0. With TEST_PATHS overridden (the P2-R recovery) the shim
+    # honours the recovery invocation's own reporting (amendment P2 v1r2, Codex REVISE ec276723
+    # P2-R3): PYTEST_ADDOPTS=--collect-only prints node lines and the pytest count line (kind
+    # collect-<specimen present>); PYTEST_ADDOPTS=--junitxml=<file> writes that JUnit file
+    # (kind recovery-<specimen present>). SHIM_MODE: ok; miss (specimen run passes); recfail
+    # (recovery exits 1); recempty (exit 0, nothing collected or run); recskip (exit 0, the
+    # database node skipped); recsubset (exit 0, a collected node not executed); recnom02
+    # (exit 0, only the M01 harness node); nodb (ok, but HALOFLOW_TEST_DATABASE_URL unset).
+    # No real suite runs here.
     mkdir -p "$tmp/bin"
     cat > "$tmp/bin/make" <<'SHIM'
 #!/usr/bin/env bash
@@ -285,34 +292,69 @@ done
 spec=none
 [ -e tests/m02/test_c09_specimen.py ] && spec=m02
 [ -e tests/m01/test_c09_twin.py ] && spec=m01
-if [ "$rec" = "1" ]; then kind="recovery-$spec"
+mode="${SHIM_MODE:-ok}"
+if [ "$rec" = "1" ]; then
+    case "${PYTEST_ADDOPTS:-}" in
+        *--collect-only*) kind="collect-$spec" ;;
+        *) kind="recovery-$spec" ;;
+    esac
 elif [ "$spec" = "none" ]; then kind=clean
 else kind="$spec"; fi
 printf '%s %s\n' "$target" "$kind" >> "$SHIM_LOG"
 if [ "$spec" != "none" ] && [ "$rec" = "0" ]; then
-    if [ "${SHIM_MODE:-ok}" = "miss" ]; then echo "3 passed"; exit 0; fi
+    if [ "$mode" = "miss" ]; then echo "3 passed"; exit 0; fi
     node=tests/m02/test_c09_specimen.py
     [ "$spec" = "m01" ] && node=tests/m01/test_c09_twin.py
     echo "FAILED $node::test_specimen - assert 1 == 2"; exit 1
 fi
-if [ "$rec" = "1" ] && [ "${SHIM_MODE:-ok}" = "recfail" ]; then
-    echo "FAILED tests/m02/test_recovery_fixture.py::test_x - injected"; exit 1
+if [ "$rec" = "1" ]; then
+    n1=tests/m01/test_gateway_postgres.py::test_db
+    n2=tests/m02/test_m02_db.py::test_db
+    n3=tests/m02/test_m02_db.py::test_more
+    case "$kind" in
+        collect-*)
+            case "$mode" in
+                recempty) echo "no tests collected in 0.01s" ;;
+                recsubset) printf '%s\n' "$n1" "$n2" "$n3" "" "3 tests collected in 0.01s" ;;
+                recnom02) printf '%s\n' "$n1" "" "1 test collected in 0.01s" ;;
+                *) printf '%s\n' "$n1" "$n2" "" "2 tests collected in 0.01s" ;;
+            esac
+            exit 0 ;;
+    esac
+    if [ "$mode" = "recfail" ]; then
+        echo "FAILED $n2 - injected"; exit 1
+    fi
+    xml="${PYTEST_ADDOPTS#*--junitxml=}"; xml="${xml%% *}"
+    c1='<testcase classname="tests.m01.test_gateway_postgres" name="test_db"/>'
+    c2='<testcase classname="tests.m02.test_m02_db" name="test_db"/>'
+    c2s='<testcase classname="tests.m02.test_m02_db" name="test_db"><skipped message="db"/></testcase>'
+    case "$mode" in
+        recempty) cases="" ;;
+        recskip) cases="$c1$c2s" ;;
+        recnom02) cases="$c1" ;;
+        *) cases="$c1$c2" ;;
+    esac
+    printf '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">%s</testsuite></testsuites>\n' \
+        "$cases" > "$xml"
+    echo "shim recovery ($mode)"; exit 0
 fi
 echo "3 passed"; exit 0
 SHIM
     chmod +x "$tmp/bin/make"
     # ps_run <part> <mode> -> sets PS_RC, PS_SEQ (invocations joined by ';'), PS_OUT
     ps_run() {
+        local db=(HALOFLOW_TEST_DATABASE_URL="postgresql://shim@127.0.0.1:1/haloflow_test_shim")
+        [ "$2" = "nodb" ] && db=(-u HALOFLOW_TEST_DATABASE_URL)
         rm -rf "$tmp/ps" "$tmp/ps.log"; : > "$tmp/ps.log"
-        PS_OUT=$(env -u HALOFLOW_TEST_WORKERS PATH="$tmp/bin:$PATH" SHIM_LOG="$tmp/ps.log" \
-            SHIM_MODE="$2" "$0" --rows test-make --part "$1" --venv "$VENV_DIR" \
-            --workflow "$WORKFLOW" --evidence "$tmp/ps" 2>&1)
+        PS_OUT=$(env -u HALOFLOW_TEST_WORKERS "${db[@]}" PATH="$tmp/bin:$PATH" \
+            SHIM_LOG="$tmp/ps.log" SHIM_MODE="$2" "$0" --rows test-make --part "$1" \
+            --venv "$VENV_DIR" --workflow "$WORKFLOW" --evidence "$tmp/ps" 2>&1)
         PS_RC=$?
         PS_SEQ=$(paste -sd ';' "$tmp/ps.log")
         printf '%s\n' "$PS_OUT" >> "$LOG"
     }
-    for case in "a1|test clean" "a2|test m02;test recovery-none" \
-        "b1|test m01;test recovery-none" "b2|test clean" \
+    for case in "a1|test clean" "a2|test m02;test collect-none;test recovery-none" \
+        "b1|test m01;test collect-none;test recovery-none" "b2|test clean" \
         "a|test clean;test m02" "b|test m01;test clean" \
         "full|test clean;test m02;test m01;test clean"; do
         part="${case%%|*}"; want_seq="${case#*|}"
@@ -322,13 +364,25 @@ SHIM
             || die "selftest PS '$part': invocations '$PS_SEQ', expected '$want_seq'"
         grep -qx "PASS (test-make, part $part)" "$tmp/ps/gate-reachability.log" \
             || die "selftest PS '$part': no PASS line"
+        case "$part" in
+            a2|b1) grep -q "recovery clean (collected 2, passed 2, skipped 0" \
+                       "$tmp/ps/gate-reachability.log" \
+                       || die "selftest PS '$part': no recovery node record in the log" ;;
+        esac
         [ -z "$(git status --porcelain)" ] || die "selftest PS '$part': tree not clean"
         log "selftest PS '$part': invocations '$PS_SEQ' (positive control)"
     done
     for case in "a2|miss|specimen not detected|test m02" \
         "b1|miss|specimen not detected|test m01" \
-        "a2|recfail|recovery|test m02;test recovery-none" \
-        "b1|recfail|recovery|test m01;test recovery-none"; do
+        "a2|recfail|recovery run exited|test m02;test collect-none;test recovery-none" \
+        "b1|recfail|recovery run exited|test m01;test collect-none;test recovery-none" \
+        "a2|recempty|no node|test m02;test collect-none;test recovery-none" \
+        "b1|recempty|no node|test m01;test collect-none;test recovery-none" \
+        "a2|recskip|skipped|test m02;test collect-none;test recovery-none" \
+        "b1|recskip|skipped|test m01;test collect-none;test recovery-none" \
+        "a2|recsubset|not executed|test m02;test collect-none;test recovery-none" \
+        "b1|recnom02|tests/m02/|test m01;test collect-none;test recovery-none" \
+        "a2|nodb|HALOFLOW_TEST_DATABASE_URL|test m02;test collect-none;test recovery-none"; do
         IFS='|' read -r part mode want_msg want_seq <<< "$case"
         ps_run "$part" "$mode"
         [ "$PS_RC" != "0" ] || die "selftest PS '$part' $mode: fault accepted"
