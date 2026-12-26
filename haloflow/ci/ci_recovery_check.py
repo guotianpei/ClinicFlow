@@ -96,16 +96,49 @@ def under(nodeid: str, prefix: str) -> bool:
     return path == prefix or (prefix.endswith("/") and path.startswith(prefix))
 
 
+HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})\Z")
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}\Z")
+PORT_RE = re.compile(r"[0-9]{1,5}\Z")
+
+
 def binding(env_name: str, problems: list[str]) -> str:
+    """host[:port]/database user=<user> from a supported URI (P2-R4, Codex REVISE d718d349).
+
+    Supported: ``postgresql://`` or ``postgres://`` with an authority, an allowlisted host, an
+    optional numeric port 1-65535, an optional plain user, one plain database name, and no
+    params, query or fragment. The password is accepted and never read into the output. Any
+    other value is refused with a fixed message that never quotes the value or a parser error.
+    """
     raw = os.environ.get(env_name, "")
     if not raw:
         problems.append(f"{env_name} is not set: no database binding for the recovery run")
         return ""
-    u = urlsplit(raw)
-    where = u.hostname or ""
-    if u.port is not None:
-        where += f":{u.port}"
-    return f"{where}{u.path} user={u.username or ''}"
+    refused = (
+        f"{env_name} is not a supported postgresql:// URI (host, port, database, user only); "
+        "value not shown"
+    )
+    try:
+        u = urlsplit(raw)
+        if u.scheme not in ("postgresql", "postgres") or not u.netloc:
+            raise ValueError
+        if u.query or u.fragment or ";" in u.path:
+            raise ValueError
+        hostport = u.netloc.rpartition("@")[2]
+        host, sep, port = hostport.partition(":")
+        if not HOST_RE.match(host) or (sep and not PORT_RE.match(port)):
+            raise ValueError
+        if port and not 1 <= int(port) <= 65535:
+            raise ValueError
+        user = u.netloc.rpartition("@")[0].partition(":")[0] if "@" in u.netloc else ""
+        if user and not NAME_RE.match(user):
+            raise ValueError
+        database = u.path.removeprefix("/")
+        if not u.path.startswith("/") or not NAME_RE.match(database):
+            raise ValueError
+    except ValueError:
+        problems.append(refused)
+        return ""
+    return f"{host}{':' + port if port else ''}/{database} user={user}"
 
 
 def main(argv: list[str]) -> int:
