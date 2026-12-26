@@ -61,7 +61,12 @@ def write(
 
 
 def run(
-    tmp: Path, junit: Path, coll: Path, *, url: str | None = URL, requires: tuple[str, ...] = (GW, M2)
+    tmp: Path,
+    junit: Path,
+    coll: Path,
+    *,
+    url: str | None = URL,
+    requires: tuple[str, ...] = (GW, M2),
 ) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k != "HALOFLOW_TEST_DATABASE_URL"}
     if url is not None:
