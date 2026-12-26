@@ -170,3 +170,72 @@ def test_cs_rc12_collected_count_line_must_agree(tmp_path: Path) -> None:
     text = coll.read_text(encoding="utf-8").replace("4 tests collected", "5 tests collected")
     coll.write_text(text, encoding="utf-8")
     assert "count" in run(tmp_path, junit, coll).stderr
+
+
+# --- P2-R4 (Codex REVISE d718d349): binding input family, no credential ever echoed ----------
+# Supported form only: postgresql:// or postgres:// with an authority, an allowlisted host,
+# optional numeric port 1-65535, optional plain user, a single plain database name, and no
+# query, fragment or params. The password is accepted but never reported. Anything else is a
+# fixed REFUSED message that does not quote the value.
+
+MARK = "SYNTHMARK"
+
+
+def _no_marker(tmp: Path, p: subprocess.CompletedProcess[str]) -> None:
+    assert MARK not in p.stdout and MARK not in p.stderr, (p.stdout, p.stderr)
+    rec = tmp / "record.json"
+    if rec.exists():
+        assert MARK not in rec.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        (f"postgresql://haloflow_ci:{MARK}@127.0.0.1:5432/haloflow_test_ci",
+         "127.0.0.1:5432/haloflow_test_ci user=haloflow_ci"),
+        (f"postgres://haloflow_ci:p%40{MARK}%3A@localhost/haloflow_test_ci",
+         "localhost/haloflow_test_ci user=haloflow_ci"),
+        (f"postgresql://haloflow_ci:{MARK}@localhost:5432/haloflow_test_ci",
+         "localhost:5432/haloflow_test_ci user=haloflow_ci"),
+    ],
+    ids=["uri-password", "encoded-password", "localhost"],
+)
+def test_cs_rc13_supported_uri_reports_identity_only(tmp_path: Path, url: str, shown: str) -> None:
+    junit, coll = write(tmp_path, [(n, "passed") for n in BASE_NODES], BASE_NODES)
+    p = run(tmp_path, junit, coll, url=url)
+    assert p.returncode == 0, p.stderr
+    rec = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    assert rec["binding"] == shown
+    _no_marker(tmp_path, p)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"host=127.0.0.1 port=5432 dbname=haloflow_test user=u password={MARK}",
+        f"postgresql://u:{MARK}@127.0.0.1:99999/haloflow_test",
+        f"postgresql://u:{MARK}@127.0.0.1:5x32/haloflow_test",
+        f"postgresql://u:pw@127.0.0.1:5432/haloflow_test?password={MARK}",
+        "postgresql://u:pw@127.0.0.1:5432/haloflow_test?sslmode=require",
+        f"postgresql:///haloflow_test?host=/tmp&password={MARK}",
+        f"mysql://u:{MARK}@127.0.0.1/haloflow_test",
+        f"postgresql://us%40{MARK}:pw@127.0.0.1/haloflow_test",
+        f"postgresql://u:pw@127.0.0.1:5432/haloflow_test/{MARK}",
+        f"postgresql://u:pw@127.0.0.1:5432/haloflow_test#{MARK}",
+        f"postgresql://u:pw@[{MARK}/haloflow_test",
+        f"postgresql://u:pw@127.0.0.1:5432/{MARK}%20db",
+        "postgresql://u:pw@127.0.0.1:5432/",
+    ],
+    ids=[
+        "keyword-conninfo", "port-out-of-range", "port-not-numeric", "query-password",
+        "query-option", "no-authority", "other-scheme", "encoded-user", "extra-path",
+        "fragment", "malformed-authority", "encoded-database", "no-database",
+    ],
+)
+def test_cs_rc14_unsupported_binding_refused_without_echo(tmp_path: Path, url: str) -> None:
+    junit, coll = write(tmp_path, [(n, "passed") for n in BASE_NODES], BASE_NODES)
+    p = run(tmp_path, junit, coll, url=url)
+    assert p.returncode == 1
+    assert "HALOFLOW_TEST_DATABASE_URL is not a supported postgresql:// URI" in p.stderr
+    assert "Traceback" not in p.stderr
+    _no_marker(tmp_path, p)
