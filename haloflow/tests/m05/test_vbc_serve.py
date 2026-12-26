@@ -44,8 +44,12 @@ V7  main with spies: build called once with the plan, serve called once as
     serve(app, host=..., port=...) exactly, return 0 (normal, --port, controlled). Refusals
     (--host, missing secret, gated controlled, bad port): return 2, neither spy called, one
     "vbc_serve: refused:" line on stderr, no secret in the output.
-V8  main defaults: argv from sys.argv[1:], environ from os.environ, serve = uvicorn.run (looked
-    up at call time; replaced by a spy here, so nothing listens).
+V8  main defaults: argv from sys.argv[1:], environ from os.environ, and the default serve.
+    AMENDED at vbc G-WIRE CP-R red (declared; plan v1r3 section 7 "V8 amendment" and section 5
+    "Serving"): the default serve is `uvicorn.Server(uvicorn.Config(app, host="127.0.0.1",
+    port=<plan.port>, lifespan="on", timeout_graceful_shutdown=55)).run()`, called once after
+    build(plan) (looked up at call time; Config and Server are spies here, so nothing listens;
+    uvicorn.run is never called).
 V9  Child interpreter import graph: normal plan -> vbc_controlled NOT loaded (vbc_serve and
     vbc_service loaded: not vacuous); `--controlled-test` without the switch -> LaunchRefused and
     vbc_controlled NOT loaded; control: with the switch -> loaded.
@@ -313,21 +317,59 @@ def test_v7_main_refuses_before_build_and_serve(argv: list[str], environ: dict[s
 
 def test_v8_main_defaults_read_argv_environ_and_use_uvicorn(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """V8 (C1). SCAFFOLDING at red. uvicorn.run is replaced by a spy: nothing listens."""
+    """V8 (C1), AMENDED at vbc G-WIRE CP-R red (declared; plan v1r3 7 and 5 "Serving").
+    uvicorn.Config and uvicorn.Server are replaced by spies: nothing listens. argv and environ
+    default to sys.argv[1:] and os.environ; build(plan) runs first, then exactly
+    Config(app, host="127.0.0.1", port=8803, lifespan="on", timeout_graceful_shutdown=55),
+    Server(config) and one Server.run(), with `handle_exit` replaced on that Server instance
+    before run() (the signal bridge, Codex REVISE 9e0fdc8a R-R1; its behaviour is pinned by the
+    real-signal rows W3/W6/W8/W8b/W10); uvicorn.run is never called."""
     import uvicorn
 
+    events: list[tuple[str, Any]] = []
+    bridged: list[bool] = []
+
+    class ConfigSpy:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            events.append(("config", (args, kwargs)))
+
+    class ServerSpy:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            events.append(("server", (args, kwargs)))
+
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            events.append(("run", (args, kwargs)))
+            # R-R1 signal bridge: uvicorn's handler replaced ON THE INSTANCE before run()
+            bridged.append(callable(vars(self).get("handle_exit")))
+
     run = Spy()
+    monkeypatch.setattr(uvicorn, "Config", ConfigSpy)
+    monkeypatch.setattr(uvicorn, "Server", ServerSpy)
     monkeypatch.setattr(uvicorn, "run", run)
     monkeypatch.setattr(sys, "argv", ["vbc_serve", "--port", "8803"])
     monkeypatch.setenv("VBC_VAPI_HMAC_SECRET", SECRET)
     monkeypatch.delenv("VBC_CONTROLLED_TEST", raising=False)
     app = object()
-    build = Spy(app)
+
+    def build(plan: Any, **kwargs: Any) -> Any:
+        events.append(("build", (plan, kwargs)))
+        return app
+
     assert main(build=build) == 0
-    ((plan,), build_kwargs), = build.calls
+    assert [kind for kind, _ in events] == ["build", "config", "server", "run"], events
+    plan, build_kwargs = events[0][1]
     assert build_kwargs == {}, build_kwargs
     assert (plan.host, plan.port, plan.mode, plan.secret) == (HOST, 8803, "normal", SECRET)
-    assert run.calls == [((app,), {"host": HOST, "port": 8803})], run.calls
+    config_args, config_kwargs = events[1][1]
+    assert config_args == (app,), config_args
+    assert config_kwargs == {"host": HOST, "port": 8803, "lifespan": "on",
+                             "timeout_graceful_shutdown": 55}, config_kwargs
+    server_args, server_kwargs = events[2][1]
+    assert len(server_args) == 1 and isinstance(server_args[0], ConfigSpy), server_args
+    assert server_kwargs == {}, server_kwargs
+    assert events[3][1] == ((), {}), events[3]
+    assert bridged == [True], bridged
+    assert run.calls == [], run.calls
 
 
 # --- V9: import graph in a child interpreter (S6b pattern) ---

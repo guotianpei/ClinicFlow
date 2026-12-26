@@ -226,7 +226,8 @@ def _executable(inst: Any, role: str) -> dict[str, bool]:
     effective, _ = _routine_execute(lambda query, params: w.q(inst, query, params), role,
                                     inst.schema)
     out = {ident: ok for ident, ok in effective.items() if ident.startswith("m05_vbc_")}
-    assert set(out) == {f"{name}(jsonb)" for name in GATEWAY_NAMES}, out
+    # H7 (declared amendment): exactly the install's gateways (t254 adds the health gateway)
+    assert set(out) == {f"{name}(jsonb)" for name in inst.gateway_names()}, out
     return out
 
 

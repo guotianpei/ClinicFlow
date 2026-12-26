@@ -73,14 +73,16 @@ def test_vbc_i01_install_is_a_real_t252_tenant_with_the_four_tables(
         install: w.VbcInstall) -> None:
     import hx1_support as h
 
-    assert h.recorded_version(install) == VBC_TARGET == w.VBC_TARGET == 252
+    assert VBC_TARGET == w.VBC_TARGET == 252
+    # H7 (declared amendment): the install's own target - 252, or 254 under VBC_TEST_TARGET=254
+    assert h.recorded_version(install) == install.runtime_target in (252, w.VBC_OPS_TARGET)
     present = {r[0] for r in w.q(install, "SELECT tablename FROM pg_tables WHERE schemaname = %s",
                                  (install.schema,))}
     assert set(TABLES) <= present, present
     funcs = {r[0] for r in w.q(install, "SELECT p.proname FROM pg_proc p JOIN pg_namespace n"
                                 " ON n.oid = p.pronamespace WHERE n.nspname = %s"
                                 " AND p.proname LIKE 'm05\\_vbc\\_%%'", (install.schema,))}
-    assert funcs == set(GATEWAY_NAMES), funcs
+    assert funcs == set(install.gateway_names()) >= set(GATEWAY_NAMES), funcs   # H7 amendment
 
 
 def test_vbc_i02_state_check_constraints_refuse_other_states(install: w.VbcInstall) -> None:

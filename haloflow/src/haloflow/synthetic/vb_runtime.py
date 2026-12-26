@@ -441,6 +441,7 @@ class VbRuntime:
         self._expected: str | None = None
         self._schema: str | None = None
         self._request_stop: Callable[[str], Any] = lambda _reason: None
+        self._extension: Any = None
 
     @classmethod
     def for_test(cls, *, token: str | None = None, application_name: str = "test"
@@ -453,12 +454,30 @@ class VbRuntime:
     def token(self) -> str | None:
         return self._token
 
+    @property
+    def endpoint(self) -> Any:
+        """The admin endpoint of this start (vbc controlled ops log in through it)."""
+        return self._endpoint
+
+    @property
+    def expected(self) -> str | None:
+        """The install guard value of this start."""
+        return self._expected
+
+    @property
+    def schema(self) -> str | None:
+        """The tenant schema of this start."""
+        return self._schema
+
     def name(self, suffix: str = "") -> str:
         return self.application_name + (f"/{suffix}" if suffix else "")
 
     def owned_names(self) -> tuple[str, ...]:
-        """The backends quiescence waits for (3.4); `/kv` is the lease step's, not listed."""
-        return (self.application_name, self.name("adm"), self.name("taint"))
+        """The backends quiescence waits for (3.4); `/kv` is the lease step's, not listed. A vbc
+        extension adds its own suffixes (plan v1r3 1.3 row 8: `/ctl`)."""
+        extra = () if self._extension is None else tuple(
+            self.name(s) for s in self._extension.owned_suffixes())
+        return (self.application_name, self.name("adm"), self.name("taint"), *extra)
 
     def __repr__(self) -> str:
         return (f"VbRuntime(lifespan={self.lifespan!r}, credential="
@@ -471,7 +490,13 @@ class VbRuntime:
     async def start(self, *, endpoint: Any, expected: str, schema: str, target_oid: int,
                     tenant_id: str, rt: Any, base: Callable[[], datetime] | None,
                     request_stop: Callable[[str], Any],
-                    fire: Callable[[str, dict[str, Any]], Any]) -> None:
+                    fire: Callable[[str, dict[str, Any]], Any], extension: Any = None) -> None:
+        """The voice start (3.1). `extension` (vbc G-WIRE CP-R, plan v1r3 5; None keeps the VB1
+        behaviour): `wrap_adapter(tainted)` gives the adapter of the service, RecoveryWorker and
+        Sweepers (`self.adapter` stays the TaintedAdapter); `owned_suffixes()` extends
+        `owned_names`; after the VB1 loops, `start(self, rt=, tenant_id=)` returns
+        `{name: (step, interval)}`, each started in `self.tasks` by `run_loop` (so D2's VoiceStop
+        joins them), then `b3.start.voice.vbc` fires."""
         from fastapi import FastAPI
 
         from haloflow.m05.vb_booking import RecoveryWorker, Sweepers, VoiceBookingService
@@ -483,6 +508,7 @@ class VbRuntime:
         self._schema = schema
         self.target_oid = int(target_oid)
         self._request_stop = request_stop
+        self._extension = extension
         if base is not None:
             self._base = base
         check_driver()
@@ -509,11 +535,12 @@ class VbRuntime:
         fire("b3.start.voice.adapter", {})
         self.gateways = CatalogGateways(rt, tenant_id)
 
-        self.service = VoiceBookingService(self.gateways, self.adapter, worker_id=self.worker_id,
+        adapter = self.adapter if extension is None else extension.wrap_adapter(self.adapter)
+        self.service = VoiceBookingService(self.gateways, adapter, worker_id=self.worker_id,
                                            clock=clock)
-        self.recovery = RecoveryWorker(self.gateways, self.adapter, worker_id=self.worker_id,
+        self.recovery = RecoveryWorker(self.gateways, adapter, worker_id=self.worker_id,
                                        clinic_id=vb_fixtures.CLINIC_ID, clock=clock)
-        self.sweepers = Sweepers(self.gateways, self.adapter, worker_id=self.worker_id,
+        self.sweepers = Sweepers(self.gateways, adapter, worker_id=self.worker_id,
                                  clinic_id=vb_fixtures.CLINIC_ID, clock=clock)
         fire("b3.start.voice.service", {})
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -527,6 +554,14 @@ class VbRuntime:
             self.tasks[name] = loop.create_task(run_loop(
                 name, self._step(name), LOOP_CADENCE_S[name], self.stop, request_stop))
             fire(f"b3.start.voice.{name}", {})
+        if extension is not None:
+            for name, (step, interval) in extension.start(self, rt=rt,
+                                                          tenant_id=tenant_id).items():
+                if name in self.tasks:
+                    raise ValueError("duplicate voice loop")
+                self.tasks[name] = loop.create_task(run_loop(
+                    name, step, interval, self.stop, request_stop))
+            fire("b3.start.voice.vbc", {})
 
     def _step(self, name: str) -> Callable[[], Awaitable[Any]]:
         if name == "recover":
