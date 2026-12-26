@@ -220,7 +220,11 @@ if [ "$MODE" = "selftest" ]; then
     # non-C09 row, is refused (exit 2) with its own message before anything runs; a
     # generic "unknown argument" refusal does not count.
     for args in "--rows test-ci --part a" "--rows test-ci --part b" \
-        "--rows test-make --part a" "--rows test-make --part b"; do
+        "--rows test-make --part a" "--rows test-make --part b" \
+        "--rows test-ci --part a1" "--rows test-ci --part a2" \
+        "--rows test-ci --part b1" "--rows test-ci --part b2" \
+        "--rows test-make --part a1" "--rows test-make --part a2" \
+        "--rows test-make --part b1" "--rows test-make --part b2"; do
         rm -rf "$tmp/part-ok"
         # shellcheck disable=SC2086
         "$0" $args --resolve-only --venv "$VENV_DIR" --workflow "$WORKFLOW" \
@@ -234,7 +238,9 @@ if [ "$MODE" = "selftest" ]; then
     for case in "--rows test-ci --part c|unknown --part c" \
         "--rows test-unit --part a|--part a needs --rows test-ci or test-make" \
         "--rows lint-type --part b|--part b needs --rows test-ci or test-make" \
-        "--rows all --part a|--part a needs --rows test-ci or test-make"; do
+        "--rows all --part a|--part a needs --rows test-ci or test-make" \
+        "--rows test-unit --part a1|--part a1 needs --rows test-ci or test-make" \
+        "--rows test-make --part b3|unknown --part b3"; do
         args="${case%%|*}"; want_msg="${case#*|}"
         # shellcheck disable=SC2086
         msg=$("$0" $args --venv "$VENV_DIR" --workflow "$WORKFLOW" \
@@ -245,6 +251,89 @@ if [ "$MODE" = "selftest" ]; then
         printf '%s' "$msg" | grep -qF -- "$want_msg" \
             || die "selftest P1 '$args': refused without the part message"
         log "selftest P1 '$args': refused (exit 2, '$want_msg')"
+    done
+    # P2 phase selection (PS) and cleanup (CL) (amendment P2 v1r1, Codex REVISE e0e1e902).
+    # A bounded execution fixture: a PATH shim `make` records every invocation as
+    # "<target> <kind>" (kind: clean, m02, m01, or recovery-<specimen present> when TEST_PATHS
+    # is overridden), prints `FAILED <node>` and exits 1 while a C09 specimen exists, else
+    # prints "3 passed" and exits 0. SHIM_MODE=miss passes the specimen run; SHIM_MODE=recfail
+    # fails the recovery run. No real suite runs here.
+    mkdir -p "$tmp/bin"
+    cat > "$tmp/bin/make" <<'SHIM'
+#!/usr/bin/env bash
+target=""; rec=0
+for a in "$@"; do
+    case "$a" in VENV=*) ;; TEST_PATHS=*) rec=1 ;; *) target="$a" ;; esac
+done
+spec=none
+[ -e tests/m02/test_c09_specimen.py ] && spec=m02
+[ -e tests/m01/test_c09_twin.py ] && spec=m01
+if [ "$rec" = "1" ]; then kind="recovery-$spec"
+elif [ "$spec" = "none" ]; then kind=clean
+else kind="$spec"; fi
+printf '%s %s\n' "$target" "$kind" >> "$SHIM_LOG"
+if [ "$spec" != "none" ] && [ "$rec" = "0" ]; then
+    if [ "${SHIM_MODE:-ok}" = "miss" ]; then echo "3 passed"; exit 0; fi
+    node=tests/m02/test_c09_specimen.py
+    [ "$spec" = "m01" ] && node=tests/m01/test_c09_twin.py
+    echo "FAILED $node::test_specimen - assert 1 == 2"; exit 1
+fi
+if [ "$rec" = "1" ] && [ "${SHIM_MODE:-ok}" = "recfail" ]; then
+    echo "FAILED tests/m02/test_recovery_fixture.py::test_x - injected"; exit 1
+fi
+echo "3 passed"; exit 0
+SHIM
+    chmod +x "$tmp/bin/make"
+    # ps_run <part> <mode> -> sets PS_RC, PS_SEQ (invocations joined by ';'), PS_OUT
+    ps_run() {
+        rm -rf "$tmp/ps" "$tmp/ps.log"; : > "$tmp/ps.log"
+        PS_OUT=$(env -u HALOFLOW_TEST_WORKERS PATH="$tmp/bin:$PATH" SHIM_LOG="$tmp/ps.log" \
+            SHIM_MODE="$2" "$0" --rows test-make --part "$1" --venv "$VENV_DIR" \
+            --workflow "$WORKFLOW" --evidence "$tmp/ps" 2>&1)
+        PS_RC=$?
+        PS_SEQ=$(paste -sd ';' "$tmp/ps.log")
+        printf '%s\n' "$PS_OUT" >> "$LOG"
+    }
+    for case in "a1|test clean" "a2|test m02;test recovery-none" \
+        "b1|test m01;test recovery-none" "b2|test clean" \
+        "a|test clean;test m02" "b|test m01;test clean" \
+        "full|test clean;test m02;test m01;test clean"; do
+        part="${case%%|*}"; want_seq="${case#*|}"
+        ps_run "$part" ok
+        [ "$PS_RC" = "0" ] || die "selftest PS '$part': harness exited $PS_RC"
+        [ "$PS_SEQ" = "$want_seq" ] \
+            || die "selftest PS '$part': invocations '$PS_SEQ', expected '$want_seq'"
+        grep -qx "PASS (test-make, part $part)" "$tmp/ps/gate-reachability.log" \
+            || die "selftest PS '$part': no PASS line"
+        [ -z "$(git status --porcelain)" ] || die "selftest PS '$part': tree not clean"
+        log "selftest PS '$part': invocations '$PS_SEQ' (positive control)"
+    done
+    for case in "a2|miss|specimen not detected|test m02" \
+        "b1|miss|specimen not detected|test m01" \
+        "a2|recfail|recovery|test m02;test recovery-none" \
+        "b1|recfail|recovery|test m01;test recovery-none"; do
+        IFS='|' read -r part mode want_msg want_seq <<< "$case"
+        ps_run "$part" "$mode"
+        [ "$PS_RC" != "0" ] || die "selftest PS '$part' $mode: fault accepted"
+        grep -q "FAIL: .*$want_msg" "$tmp/ps/gate-reachability.log" \
+            || die "selftest PS '$part' $mode: no '$want_msg' failure"
+        [ "$PS_SEQ" = "$want_seq" ] \
+            || die "selftest PS '$part' $mode: invocations '$PS_SEQ', expected '$want_seq'"
+        [ -z "$(git status --porcelain)" ] || die "selftest CL '$part' $mode: tree not clean"
+        log "selftest PS/CL '$part' $mode: refused at '$want_msg', tree clean (negative control)"
+    done
+    for part in a2 b1; do
+        rm -rf "$tmp/cl"
+        env -u HALOFLOW_TEST_WORKERS PATH="$tmp/bin:$PATH" SHIM_LOG="$tmp/cl.log" \
+            GATE_HARNESS_INJECT_FAILURE=after-first-specimen "$0" --rows test-make \
+            --part "$part" --venv "$VENV_DIR" --workflow "$WORKFLOW" \
+            --evidence "$tmp/cl" >>"$LOG" 2>&1
+        rc=$?
+        [ "$rc" != "0" ] || die "selftest CL '$part': injected failure did not fail"
+        grep -q "injected failure after writing" "$tmp/cl/gate-reachability.log" \
+            || die "selftest CL '$part': the injected failure was not reached"
+        [ -z "$(git status --porcelain)" ] || die "selftest CL '$part': specimen left behind"
+        log "selftest CL '$part': injected failure exited $rc; specimen removed; tree clean"
     done
     # C12 agreement (PT). A parallel copy of the workflow's test line (`-n 2` added when
     # the line has none) and a serial copy (any `-n <N>` removed). Each case runs the real
