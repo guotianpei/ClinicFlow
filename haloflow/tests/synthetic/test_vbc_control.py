@@ -585,16 +585,25 @@ def _held_reconcile(b: c.Booted) -> tuple[str, str, c.BgCli, list[str]]:
     return op, probe, p1, items
 
 
+def _reader_done(sv: w.Serve, cmd: str) -> c.Event:
+    """The (last) TRACE conn.reader_done of the connection that read `cmd`."""
+    found = [e for e in c.events(sv, "ctl.conn.reader_done") if e.info.get("cmd") == cmd]
+    assert found, c.events(sv, "ctl.conn.reader_done")
+    return found[-1]
+
+
 def _task_of(sv: w.Serve, cmd: str) -> int:
     """The connection task that read `cmd` (TRACE conn.reader_done)."""
-    found = [e.info["task"] for e in c.events(sv, "ctl.conn.reader_done")
-             if e.info.get("cmd") == cmd]
-    assert found, c.events(sv, "ctl.conn.reader_done")
-    return int(found[-1])
+    return int(_reader_done(sv, cmd).info["task"])
 
 
-def _conn_closed(sv: w.Serve, task: int) -> c.Event | None:
-    found = [e for e in c.events(sv, "ctl.conn.close") if e.info.get("task") == task]
+def _conn_closed(sv: w.Serve, task: int, *, after: float) -> c.Event | None:
+    """CP-O amendment A-O5: `task` is `id()` of the asyncio task (contract), unique only among
+    live tasks, so successive connections can carry the same value (row 48 of the 55ec17f run:
+    four connections, one id). The close of THIS connection is the first `conn.close` of `task`
+    at or after `after` (its own conn.open / conn.reader_done)."""
+    found = [e for e in c.events(sv, "ctl.conn.close")
+             if e.info.get("task") == task and e.mono >= after]
     return found[0] if found else None
 
 
@@ -667,10 +676,12 @@ def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path,
     acc = c.wait_event(b.sv, "ctl.stop.accepted", 30)
     watcher = c.wait_event(b.sv, "hook b3.stop.watcher", 30)
     assert watcher.mono >= acc.mono, (watcher, acc)
-    stop_task = _task_of(b.sv, "stop")
-    w.until(lambda: _conn_closed(b.sv, stop_task), 10, "stop reply written")
+    stop_read = _reader_done(b.sv, "stop")
+    stop_task = int(stop_read.info["task"])
+    w.until(lambda: _conn_closed(b.sv, stop_task, after=stop_read.mono), 10,
+            "stop reply written")
     _producers, _d3, rel = _release_after_d3(b, "cpause-reconcile.between_ops#1")
-    closed = _conn_closed(b.sv, stop_task)
+    closed = _conn_closed(b.sv, stop_task, after=stop_read.mono)
     assert closed is not None and closed.mono < rel.mono, (closed, rel)
     r1 = c.finish(p1)
     assert r1.rc == 0 and r1.json_line() == {"result": "LINKED"}, c.cli_msg(r1)
@@ -742,14 +753,16 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
         cpo["cancel_conn"] = True
     b = c.boot(inst, tmp_path, controlled=True, cpo=cpo)
     op, probe, p1, items = _held_reconcile(b)
-    conn_task = _task_of(b.sv, "reconcile")
+    conn_read = _reader_done(b.sv, "reconcile")
+    conn_task = int(conn_read.info["task"])
     if variant == "client_sigkill":
         p1.proc.kill()
         p1.proc.wait(10)
     else:
         (b.sv.bar / "cancel_conn").touch()
         c.wait_event(b.sv, "cancel_conn", 10)
-        ended = w.until(lambda: _conn_closed(b.sv, conn_task), 10, "connection task ended")
+        ended = w.until(lambda: _conn_closed(b.sv, conn_task, after=conn_read.mono), 10,
+                        "connection task ended")
         assert ended.info.get("cancelled") is True, ended
         [cmd_task] = [e.info["task"] for e in c.events(b.sv, "ctl.cmd.create")
                       if e.info.get("cmd") == "reconcile"]
@@ -759,7 +772,7 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
     p2 = c.ops_cli_bg(b.env, "stop")
     c.wait_event(b.sv, "ctl.stop.accepted", 30)
     if variant == "server_cancel":
-        ended = _conn_closed(b.sv, conn_task)
+        ended = _conn_closed(b.sv, conn_task, after=conn_read.mono)
         d3 = c.wait_event(b.sv, "hook b3.stop.http", 60)
         assert ended is not None and ended.mono < d3.mono and d3.info.get("counter") == 1, \
             (ended, d3)
@@ -800,13 +813,14 @@ def test_cpo_o6b4_partial_reader_cancelled_at_d2(pg: s.PgCluster, tmp_path: Path
     finally:
         partial.close()
     assert _exited(b.sv) == 0, b.sv.out()[-2000:]
-    closed = _conn_closed(b.sv, task)
+    closed = _conn_closed(b.sv, task, after=opened.mono)
     acc_closed = c.first(b.sv, "ctl.acceptance.closed")
     assert closed is not None and acc_closed is not None, (closed, acc_closed)
     assert closed.info.get("cancelled") is True, closed
     assert closed.mono <= min(acc_closed.mono + 1.0, opened.mono + vc.READ_DEADLINE_S + 1.0), \
         (closed, acc_closed, opened)
-    assert all(e.info.get("task") != task for e in c.events(b.sv, "ctl.conn.reader_done"))
+    assert all(e.info.get("task") != task for e in c.events(b.sv, "ctl.conn.reader_done")
+               if opened.mono <= e.mono <= closed.mono)    # A-O5: this connection's span only
     assert c.events(b.sv, "ctl.admission") == []
     assert b'"stopping"' not in tail, tail
     w.stopped_cleanly(inst, b.sv)

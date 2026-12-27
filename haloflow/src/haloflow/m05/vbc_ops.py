@@ -274,7 +274,9 @@ def _stop(run_dir: str, environ: Mapping[str, str], start: float) -> int:
 
     def done(result: str, reply: str | None, detail: Sequence[str], code: int) -> int:
         _emit({"result": result, "reply": reply, "detail": list(detail),
-               "elapsed_s": round(time.monotonic() - start, 3)})
+               # truncated, never rounded up: the report must not exceed the time observed
+               # around main (CPO-R2; a rounded 63.039 > 63.0389 failed O6f at 55ec17f)
+               "elapsed_s": int((time.monotonic() - start) * 1000) / 1000})
         return code
 
     if not lock.held():

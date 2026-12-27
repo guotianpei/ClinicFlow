@@ -78,6 +78,10 @@ Green details (where the contract above is silent):
   `reconcile.between_ops` is passed to it as `between_ops` (awaited right after op 1 returned).
 - A failed start raises `ControlStartFailed` (code CONTROL_START_FAILED) after removing only a
   socket this host bound (same inode); an existing object it did not create is never removed.
+- The stop reply is handed to the kernel synchronously (`_write_now`: a non-blocking write on
+  the connection's socket when the transport has nothing queued; any remainder through the
+  transport). uvloop defers `transport.write` to a later loop iteration, so without this a loop
+  wedged after `stop.replied` never sends the reply (O6e, run at 55ec17f).
 """
 
 from __future__ import annotations
@@ -209,6 +213,25 @@ def parse_request(raw: bytes, *, controlled: bool) -> Request:
 
 def _line(obj: dict[str, Any]) -> bytes:
     return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+
+
+def _write_now(writer: asyncio.StreamWriter, data: bytes) -> None:
+    """Hand `data` to the kernel before returning when the transport holds nothing queued: an
+    event loop may defer `transport.write` to a later iteration (uvloop queues every write),
+    and the stop reply must leave even if the loop never runs again (CP-O O6e). The socket is
+    non-blocking; whatever the kernel does not take now (or any error) goes through the
+    transport as usual, so the byte order is kept."""
+    sock = writer.get_extra_info("socket")
+    if sock is not None and writer.transport.get_write_buffer_size() == 0:
+        try:
+            sent = os.write(sock.fileno(), data)
+        except (BlockingIOError, InterruptedError):
+            sent = 0
+        except OSError:
+            sent = 0                      # the transport reports the error on its own write
+        data = data[sent:]
+    if data:
+        writer.write(data)
 
 
 class _Framing(Exception):
@@ -421,7 +444,7 @@ class ControlHost:
         server = self.server_ref()
         if server is not None:
             server.should_exit = True
-        writer.write(_line({"stopping": True}))
+        _write_now(writer, _line({"stopping": True}))
         _trace("stop.replied")
 
     # --- effectful commands --------------------------------------------------------------------
