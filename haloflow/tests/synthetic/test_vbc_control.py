@@ -1238,3 +1238,62 @@ def test_cpo_o6k_count_and_slot_released_exactly_once(pg: s.PgCluster, tmp_path:
     w.signal_stop(b.sv)
     http = c.events(b.sv, "hook b3.stop.http")
     assert http and http[0].info.get("counter") == 0, http
+
+
+# ================================================= additive at green (CP-O amendment A-O6)
+# Two rows added at CP-O green because the planned mutation campaign's discovery run at 44b25c8
+# showed mutants surviving every frozen row: CO-precondition-leaks-count (O6k never meets a
+# precondition refusal) and R3-unlink-any-inode (no row replaces the socket before close).
+# Additive only: no frozen row is changed by them.
+
+def test_cpo_o6k2_precondition_refusals_release_the_count(pg: s.PgCluster,
+                                                          tmp_path: Path) -> None:
+    """A-O6. Controlled server: arm_a7 (taken), arm_a7 again (ALREADY_ARMED) and release
+    while attribution is open (NOT_CLOSED). Each refusal is decided at admission point A,
+    creates no command task and releases the count it took in the same block: TRACE admission
+    carries the refusal code, there is one cmd.create, and the stop's D3 hook (`b3.stop.http`)
+    sees counter 0, asserted before the stop's own outcome. Then STOPPED, exit 0, the server
+    exits 0 with the OPERATOR_STOP line."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    assert c.req(b.sock, {"cmd": "arm_a7"}) == {"armed": vc.ATTRIBUTION_LATCH}
+    assert c.req(b.sock, {"cmd": "arm_a7"}) == {"error": vc.ALREADY_ARMED}
+    assert c.req(b.sock, {"cmd": "release", "latch": vc.ATTRIBUTION_LATCH}) == \
+        {"error": vc.NOT_CLOSED}
+    refused = [e.info.get("outcome") for e in c.events(b.sv, "ctl.admission")
+               if e.info.get("outcome") != "taken"]
+    assert refused == [vc.ALREADY_ARMED, vc.NOT_CLOSED], c.events(b.sv, "ctl.admission")
+    assert [e.info.get("cmd") for e in c.events(b.sv, "ctl.cmd.create")] == ["arm_a7"]
+    stopper = c.ops_cli_bg(b.env, "stop")
+    d3 = c.wait_event(b.sv, "hook b3.stop.http", 30)
+    assert d3.info.get("counter") == 0, d3             # no count left behind by a refusal
+    run = c.finish(stopper)
+    assert run.rc == vo.EXIT_STOPPED, c.cli_msg(run)
+    assert (run.json_line()["result"], run.json_line()["reply"]) == ("STOPPED", "stopping")
+    assert _exited(b.sv) == 0, b.sv.out()[-2000:]
+    assert b.sv.last_line() == c.OPERATOR_LINE, b.sv.out()[-2000:]
+
+
+def test_cpo_o1_replaced_socket_kept_at_close(pg: s.PgCluster, tmp_path: Path) -> None:
+    """A-O6. While the server runs, its socket path is replaced: the host's socket is unlinked
+    and a test-owned socket is bound at the same path (another inode). At close the host
+    removes only the socket it created (the inode recorded at bind), so after the stop
+    (SIGTERM; the CLI cannot reach a replaced socket) the replacement is still there with its
+    inode, and the host traced host.closed."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path)
+    own = os.lstat(b.sock).st_ino
+    b.sock.unlink()
+    other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        other.bind(str(b.sock))
+        replaced = os.lstat(b.sock).st_ino
+        assert replaced != own, (replaced, own)
+        w.signal_stop(b.sv)
+        assert c.first(b.sv, "ctl.host.closed") is not None, c.mtrace(b.sv)[-10:]
+        st = os.lstat(b.sock)                          # FileNotFoundError if the host removed it
+        assert stat.S_ISSOCK(st.st_mode) and st.st_ino == replaced, (st, replaced)
+    finally:
+        other.close()
+        with contextlib.suppress(FileNotFoundError):
+            b.sock.unlink()
