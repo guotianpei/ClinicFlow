@@ -28,7 +28,7 @@ the vbc variables:
 | `VBC_ASSISTANT_FILE` | absolute path of the assistant file |
 | `VBC_DISPLAY_MAP` | absolute path of the display map |
 | `VBC_RUN_DIR` | absolute path of a directory owned by you with mode 0700: it holds the lock `vbc_serve.lock` and the control socket `vbc-control.sock` |
-| `VBC_PYTHON` | optional: the interpreter to use (default `python`) |
+| `VBC_PYTHON` | the haloflow environment's interpreter, e.g. `.venv/bin/python` (default `python`, which is right only inside the activated environment; a `python` without the project packages fails with `ModuleNotFoundError`) |
 
 `python -P` keeps the current directory off `sys.path` (from `haloflow/`, the `alembic/`
 directory would otherwise shadow the alembic package).

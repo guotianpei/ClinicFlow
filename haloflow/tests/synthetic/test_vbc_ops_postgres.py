@@ -566,7 +566,10 @@ def test_cpo_o7_runbook_exec_blocks(pg: s.PgCluster, tmp_path: Path) -> None:
     kinds = {k for k, _ in blocks}
     assert kinds == {"vbc-exec", "vbc-manual"}, kinds
     inst = w.vbc_install(pg, tmp_path)
-    env = {**w.vbc_env(inst, tmp_path), **c.src_env()}
+    # CP-O amendment A-O7: the operator names the haloflow interpreter (runbook `VBC_PYTHON`, as
+    # an activated venv would); CI's PATH `python` has no project packages (exact-head run
+    # 52107794483: ModuleNotFoundError), and a bare PATH lookup is not the row's subject
+    env = {**w.vbc_env(inst, tmp_path), **c.src_env(), "VBC_PYTHON": sys.executable}
     rd = Path(env["VBC_RUN_DIR"])
     executed: list[str] = []
     printed: list[dict[str, Any]] = []
