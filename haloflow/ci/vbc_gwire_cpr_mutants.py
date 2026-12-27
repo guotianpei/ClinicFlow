@@ -354,13 +354,16 @@ def run_direct(src: Path, m: Any, out: Path, pg_bin: str) -> dict[str, Any]:
            "-s", "-q", "-rA",
            "-p", "no:randomly", "-p", "no:cacheprovider", f"--basetemp={base}"]
     # the terminal path (`os._exit`) skips the row's cluster teardown: bounded_run stops what
-    # it left on every exit path (normal, crash, timeout) before deleting base
-    rc, stdout, stderr, timed_out, pgid = cph.bounded_run(
+    # it left on every exit path (normal, crash, timeout) before deleting base, and keeps base
+    # (reported) when a stop failed
+    rc, stdout, stderr, timed_out, pgid, cleanup = cph.bounded_run(
         cmd, cwd=src.parent, env=env, base=base, pg_bin=pg_bin, timeout=cph.MUTANT_TIMEOUT_S)
     log = out / "direct.log"
     log.write_text(f"command {' '.join(cmd)}\nexit {rc}\ntimed_out {timed_out} after "
-                   f"{cph.MUTANT_TIMEOUT_S}s\n--- stdout\n{stdout}\n--- stderr\n{stderr}")
-    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "stderr_tail": stderr[-1000:],
+                   f"{cph.MUTANT_TIMEOUT_S}s\n{cph.cleanup_line(cleanup)}\n--- stdout\n{stdout}\n"
+                   f"--- stderr\n{stderr}")
+    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "cleanup": cleanup,
+            "stderr_tail": stderr[-1000:],
             "log_sha256": cph.hashlib.sha256(log.read_bytes()).hexdigest()}
 
 
@@ -403,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     ctl = cph.run_rows(wt, ctl_src, rows, ctl_out, a.python, a.pg_bin)
     res["control"] = ctl
     print("control exit", ctl["exit"], ctl["tail"], flush=True)
+    if failed := cph.cleanup_failures(ctl):
+        (a.out / "results.json").write_text(json.dumps(res, indent=1))
+        print("CLEANUP FAILED (campaign stopped; stop these by hand)", failed, flush=True)
+        return int(cph.CLEANUP_FAILED_EXIT)
     ctl_bad = [o["row"] for o in ctl["outcomes"] if o["outcome"] != "PASSED"]
     if ctl["exit"] != 0 or ctl_bad or not str(ctl["origin"]).startswith(str(ctl_src)):
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
@@ -431,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
         print(m.mid, verdict, hits[:2], r["tail"], flush=True)
         shutil.rmtree(src.parent)
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
+        if failed := cph.cleanup_failures(r, direct):
+            print("CLEANUP FAILED (campaign stopped; stop these by hand)", failed, flush=True)
+            return int(cph.CLEANUP_FAILED_EXIT)
     lines = ["| Mutant | Family | Change | Verdict | Witness hit | Non-passing rows"
              " (phase, crash frame, message) |", "|---|---|---|---|---|---|"]
     for rec in res["mutants"]:

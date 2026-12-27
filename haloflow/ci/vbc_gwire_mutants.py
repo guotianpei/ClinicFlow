@@ -512,28 +512,44 @@ def venv_for(src: Path, out: Path, base_python: str) -> Path:
     return v / "bin" / "python"
 
 
-def stop_clusters(base: Path, pg_bin: str) -> int:
+#: Bound on one `pg_ctl stop -m immediate` of a leftover cluster.
+STOP_TIMEOUT_S = 120
+
+
+def stop_clusters(base: Path, pg_bin: str) -> dict[str, Any]:
     """Stop every PostgreSQL cluster whose postmaster.pid lies under `base`. pg_ctl starts the
-    postmaster in its own session, so killing the run's process group never reaches it."""
+    postmaster in its own session, so killing the run's process group never reaches it. A stop
+    that exits non-zero, times out, or leaves its postmaster.pid behind is a FAILED cleanup:
+    that data directory is reported (Codex CPR-F1)."""
     stopped = 0
+    failed: list[str] = []
     for pid_file in sorted(base.rglob("postmaster.pid")):
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
-                            "-m", "immediate"], capture_output=True, text=True, timeout=120)
-        stopped += 1
-    return stopped
+        try:
+            p = subprocess.run([str(Path(pg_bin) / "pg_ctl"), "stop", "-D", str(pid_file.parent),
+                                "-m", "immediate"], capture_output=True, text=True,
+                               timeout=STOP_TIMEOUT_S)
+            ok = p.returncode == 0 and not pid_file.exists()
+        except subprocess.TimeoutExpired:
+            ok = False
+        stopped += ok
+        if not ok:
+            failed.append(str(pid_file.parent))
+    return {"ok": not failed, "stopped": stopped, "failed": failed}
 
 
 def bounded_run(cmd: list[str], *, cwd: Path, env: dict[str, str], base: Path, pg_bin: str,
-                timeout: float) -> tuple[int, str, str, bool, int]:
+                timeout: float) -> tuple[int, str, str, bool, int, dict[str, Any]]:
     """Run `cmd` in its own process group, bounded by `timeout`. Whatever way it ends (normal
     exit, crashed worker, timeout, or an exception here) the group is killed, then the clusters
     left under `base` are stopped, and only then is `base` deleted: the discovery paths must
-    outlive the stop. Returns (exit or -9 on timeout, stdout, stderr, timed_out, pgid)."""
+    outlive the stop. If any stop failed, `base` is KEPT (the paths are what a manual stop
+    needs) and the failure is reported. Returns (exit or -9 on timeout, stdout, stderr,
+    timed_out, pgid, cleanup) with cleanup = {ok, stopped, failed, base_kept}."""
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     timed_out = False
     stdout = stderr = ""
+    cleanup: dict[str, Any] = {"ok": False, "stopped": 0, "failed": [], "base_kept": True}
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -548,9 +564,29 @@ def bounded_run(cmd: list[str], *, cwd: Path, env: dict[str, str], base: Path, p
             os.killpg(proc.pid, signal.SIGKILL)
         if proc.poll() is None:
             proc.wait()
-        stop_clusters(base, pg_bin)
-        shutil.rmtree(base, ignore_errors=True)
-    return (-9 if timed_out else proc.returncode), stdout, stderr, timed_out, proc.pid
+        cleanup = {**stop_clusters(base, pg_bin), "base_kept": True}
+        if cleanup["ok"]:
+            shutil.rmtree(base, ignore_errors=True)
+            cleanup["base_kept"] = False
+    return (-9 if timed_out else proc.returncode), stdout, stderr, timed_out, proc.pid, cleanup
+
+
+#: Campaign exit code when a run's cluster cleanup failed: the campaign stops, so leftover
+#: clusters do not accumulate across mutants (Codex CPR-F1).
+CLEANUP_FAILED_EXIT = 4
+
+
+def cleanup_failures(*runs: dict[str, Any]) -> list[str]:
+    """The data directories whose stop failed, over the given run records."""
+    return [d for r in runs if r and "cleanup" in r for d in r["cleanup"]["failed"]]
+
+
+def cleanup_line(cleanup: dict[str, Any]) -> str:
+    """One log line for a run's cluster cleanup."""
+    if cleanup["ok"]:
+        return f"cleanup ok: {cleanup['stopped']} cluster(s) stopped, basetemp removed"
+    return (f"cleanup FAILED: data dirs not stopped {cleanup['failed']}; basetemp kept for a"
+            " manual stop")
 
 
 def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python: str,
@@ -582,14 +618,15 @@ def run_rows(wt: Path, src: Path, rows: tuple[str, ...], out: Path, base_python:
     # Own process group, bounded: a mutant that makes a row hang (an unbounded wait in a frozen
     # row) is stopped after MUTANT_TIMEOUT_S and reported as TIMEOUT, never counted as KILLED.
     # Clusters a crashed worker left are stopped on every exit path, before base goes.
-    rc, stdout, stderr, timed_out, pgid = bounded_run(cmd, cwd=hf, env=env, base=base,
-                                                      pg_bin=pg_bin, timeout=MUTANT_TIMEOUT_S)
+    rc, stdout, stderr, timed_out, pgid, cleanup = bounded_run(
+        cmd, cwd=hf, env=env, base=base, pg_bin=pg_bin, timeout=MUTANT_TIMEOUT_S)
     log = out / "pytest.log"
     log.write_text(f"command {' '.join(cmd)}\ncwd {hf}\nimport origin {origin}\n"
                    f"exit {rc}\ntimed_out {timed_out} after {MUTANT_TIMEOUT_S}s\n"
-                   f"{stdout}\n{stderr}")
+                   f"{cleanup_line(cleanup)}\n{stdout}\n{stderr}")
     outcomes = junit_outcomes(out / "junit.xml")
-    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "origin": origin,
+    return {"exit": rc, "timed_out": timed_out, "pgid": pgid, "cleanup": cleanup,
+            "origin": origin,
             "child_src": child_src,
             "seconds": round(time.time() - t0, 1), "outcomes": outcomes,
             "tail": (stdout.strip().splitlines() or [""])[-1],
@@ -712,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
     ctl = run_rows(wt, ctl_src, tuple(rows), ctl_out, a.python, a.pg_bin)
     res["control"] = ctl
     print("control exit", ctl["exit"], ctl["tail"], flush=True)
+    if failed := cleanup_failures(ctl):
+        (a.out / "results.json").write_text(json.dumps(res, indent=1))
+        print("CLEANUP FAILED (campaign stopped; stop these by hand)", failed, flush=True)
+        return CLEANUP_FAILED_EXIT
     ctl_bad = [o["row"] for o in ctl["outcomes"] if o["outcome"] != "PASSED"]  # type: ignore[attr-defined]
     if ctl["exit"] != 0 or ctl_bad or not str(ctl["origin"]).startswith(str(ctl_src)):
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
@@ -748,6 +789,9 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(src.parent)
         res["mutants"] = mutants
         (a.out / "results.json").write_text(json.dumps(res, indent=1))
+        if failed := cleanup_failures(r):
+            print("CLEANUP FAILED (campaign stopped; stop these by hand)", failed, flush=True)
+            return CLEANUP_FAILED_EXIT
     lines = ["| Mutant | Family | Change | Verdict | Witness hit | Non-passing rows"
              " (phase, crash frame, message) |", "|---|---|---|---|---|---|"]
     for rec in mutants:
