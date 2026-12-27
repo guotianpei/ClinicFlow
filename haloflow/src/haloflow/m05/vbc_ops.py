@@ -14,7 +14,8 @@ Socket subcommands (CP-O green contract; VBC_RUN_DIR names the run dir, its lock
   --probe-record-id Y -> `{"cmd":"reconcile","op_id":X,"probe_record_id":Y}`. Wrong arguments:
   `{"error":"USAGE",...}`, exit 2, nothing sent.
 - Every subcommand except stop: lock free at entry -> `{"error":"NOT_RUNNING","detail":[]}`, exit
-  2, nothing sent; socket missing or not a uid-owned socket, connect (CONNECT_S), send (SEND_S),
+  2, nothing sent; socket missing or not a uid-owned socket (`os.lstat`: a symlink, a regular
+  file or another uid's socket is refused without connecting), connect (CONNECT_S), send (SEND_S),
   or no complete reply line within REPLY_S -> `{"error":"UNREACHABLE","detail":[<phase>]}`, exit
   6 (detail `starting_or_wedged` when the lock is held and the socket is missing). The reply
   bound is REPLY_S for status and COMMAND_REPLY_S for the effectful subcommands (a reconcile is
@@ -23,7 +24,10 @@ Socket subcommands (CP-O green contract; VBC_RUN_DIR names the run dir, its lock
 - stop: ONE JSON line `{"result": R, "reply": P, "detail": [...], "elapsed_s": <float>}`, R in
   NOT_RUNNING (0), STOPPED (0), STOP_TIMEOUT (4), STOPPED_UNCONFIRMED (5), UNREACHABLE (6); P is
   `null` when nothing was sent, else "stopping", "none", "eof" or "malformed"; `elapsed_s` is
-  the client's own monotonic time from its start to the result. The probes use
+  the client's own monotonic time from its start to the result. With the lock held, a socket
+  path that is missing or not the effective uid's AF_UNIX socket (`os.lstat`: a symlink, a
+  regular file or another uid's socket) is UNREACHABLE (6) with reply `null`, nothing sent and
+  the object left in place. The probes use
   HALOFLOW_SYNTHETIC_ADMIN_DSN and the lifespan read from the lock content at entry.
 
 `health`:

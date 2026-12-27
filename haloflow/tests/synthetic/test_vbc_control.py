@@ -15,7 +15,14 @@ Rows -> plan item (this file):
 - cpo_p1_statement_log_positive_control ............ CPO-D3 preflight (observation method)
 - cpo_o1_non_socket_path_refused_and_kept .......... O1 non-socket (CPO-D4 inode/content)
 - cpo_o1_run_dir_owner_injected[2] ................. O1 owner, INJECTED input + control (CPO-D4)
-- cpo_o1_stale_lock_and_stale_socket_taken_over .... O1 stale lock
+- cpo_p2_armed_wedge_mechanism_watchdog ............ CPO-R1 preflight: the in-place block_on
+  seam and the 55 s DRAIN_DEADLINE watchdog figure, measured (passes at red)
+- cpo_r2_deadline_checks_discriminate[7] ........... CPO-R2 fault controls of the deadline
+  checks (pure; passes at red)
+- cpo_o1_stale_lock_and_stale_socket_taken_over .... O1 stale lock (CPO-R3: live, 0600, no inode
+  policy)
+- cpo_o1_stale_socket_other_owner_injected_kept .... O1 socket owner, INJECTED (CPO-R3)
+- cpo_o1_socket_mode_owner_under_permissive_umask .. O1 socket mode 0600 under umask 0 (CPO-R3)
 - cpo_o1_competing_starts_loser_keeps_winner_socket  O1 concurrent starts (CPO-D4 witness)
 - cpo_o2_refused_without_effect[*] ................. O2 per input, both modes (CPO-D5)
 - cpo_o2_size_boundary_and_read_deadline[2] ........ O2 1024 bytes, no newline within 5 s
@@ -67,6 +74,7 @@ pytestmark = pytest.mark.postgres
 pg = w.pg
 _seams_reset = w._seams_reset
 _haloflow_loggers_enabled = w._haloflow_loggers_enabled
+cpo_retained = c.cpo_retained
 
 
 def test_cpo_p0_harness_child_selected_and_seams_live(pg: s.PgCluster, tmp_path: Path) -> None:
@@ -233,36 +241,97 @@ def test_cpo_o1_run_dir_owner_injected(pg: s.PgCluster, tmp_path: Path,
 
 
 def _dead_socket(path: Path) -> None:
-    """A uid-owned AF_UNIX socket file nobody listens on (a crashed server's leftover)."""
+    """A uid-owned AF_UNIX socket file, mode 0600, nobody listening (a crashed server's
+    leftover); a connect to it is refused."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
         sk.bind(str(path))
-    assert stat.S_ISSOCK(os.lstat(path).st_mode)
+    os.chmod(path, 0o600)
+    assert stat.S_ISSOCK(os.lstat(path).st_mode) and not _connects(path)
+
+
+def _connects(path: Path) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+        sk.settimeout(2)
+        try:
+            sk.connect(str(path))
+        except OSError:
+            return False
+        return True
+
+
+def _live_socket(sv: w.Serve, timeout: float = 15) -> Path:
+    """The control socket path accepts connections (a live listener, not a dead leftover)."""
+    p = c.socket_path(sv.rd)
+    with contextlib.suppress(AssertionError):
+        w.until(lambda: _connects(p) or sv.proc.poll() is not None, timeout, "live socket")
+    assert _connects(p), ("no live control socket while RUNNING (a stale socket was not taken"
+                          " over)", sv.proc.poll(), sv.out()[-1500:])
+    return p
 
 
 def test_cpo_o1_stale_lock_and_stale_socket_taken_over(pg: s.PgCluster, tmp_path: Path) -> None:
-    """O1 stale lock: lock content of a dead lifespan and no holder, plus a stale uid-owned
-    socket nobody listens on. The start takes both over: new lock content (this pid and
-    lifespan), and the stale socket is replaced by a live one (another inode) that answers
-    status; an ordinary stop then clears both."""
+    """O1 stale lock (Codex CPO-R3: no inode-allocation dependence). Lock content of a dead
+    lifespan and no holder, plus a stale uid-owned 0600 socket nobody listens on (connect
+    refused). The start takes both over: new lock content (this pid and lifespan); the path now
+    accepts connections, is the uid's AF_UNIX socket with mode 0600, and its status names THIS
+    lifespan; an ordinary stop then clears both. (Same-row control of the injected other-owner
+    row below.)"""
     inst = w.vbc_install(pg, tmp_path)
     env = w.vbc_env(inst, tmp_path)
     rd = Path(env["VBC_RUN_DIR"])
     (rd / w.LOCK).write_text(json.dumps({"lifespan": "dead", "pid": 1, "mode": "normal"}))
     os.chmod(rd / w.LOCK, 0o600)
     _dead_socket(c.socket_path(rd))
-    stale_ino = os.lstat(c.socket_path(rd)).st_ino
-    b = c.boot(inst, tmp_path, env=env)
+    sv = c.cpo_serve(env, tmp_path, "a")
+    c.assert_child_origin(sv)
+    la = sv.running()
     content = w.lock_content(rd)
-    assert content is not None and content["lifespan"] == b.lifespan != "dead", content
-    assert content["pid"] == b.sv.proc.pid, content
-    with contextlib.suppress(AssertionError):
-        w.until(lambda: os.lstat(b.sock).st_ino != stale_ino, 15, "stale socket replaced")
-    assert os.lstat(b.sock).st_ino != stale_ino, "the stale socket was not replaced by a live one"
-    assert c.status(b.sock)["state"] == "RUNNING"
-    run = c.ops_cli(b.env, "stop")
+    assert content is not None and content["lifespan"] == la != "dead", content
+    assert content["pid"] == sv.proc.pid, content
+    sock = _live_socket(sv)
+    c.assert_socket_authority(sock)
+    assert c.status(sock) == {"state": "RUNNING", "mode": "normal", "lifespan": la}
+    run = c.ops_cli(env, "stop")
     assert run.rc == 0 and run.json_line()["result"] == "STOPPED", c.cli_msg(run)
-    assert _exited(b.sv) == 0
+    assert _exited(sv) == 0
     assert not c.socket_path(rd).exists() and w.lock_content(rd) is None
+
+
+def test_cpo_o1_stale_socket_other_owner_injected_kept(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O1 socket owner (Codex CPO-R3), INJECTED ownership input (branch-level evidence, not a
+    real different-uid object): the same stale dead socket as the row above, but the child's
+    `os.lstat` of the socket path reports another uid. The host must not unlink it:
+    CONTROL_START_FAILED after RUNNING, the lifecycle stopped, nothing left, and the socket
+    object is still there (same inode, still a socket). The row above is the matching-owner
+    control (takeover)."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    rd = Path(env["VBC_RUN_DIR"])
+    path = c.socket_path(rd)
+    _dead_socket(path)
+    ino = os.lstat(path).st_ino
+    sv = c.cpo_serve(env, tmp_path, "a", cpo={"socket_owner_inject": True})
+    c.assert_child_origin(sv)
+    with contextlib.suppress(AssertionError):
+        w.until(lambda: sv.proc.poll() is not None, 180, "exit")
+    assert sv.proc.poll() is not None, ("the server runs although the socket path holds another"
+                                       " uid's socket", sv.out()[-1500:])
+    assert c.first(sv, "inject.socket_lstat") is not None      # the injected input was read
+    _start_failed(sv, inst)
+    st = os.lstat(path)
+    assert stat.S_ISSOCK(st.st_mode) and st.st_ino == ino, (oct(st.st_mode), st.st_ino, ino)
+
+
+def test_cpo_o1_socket_mode_owner_under_permissive_umask(pg: s.PgCluster,
+                                                         tmp_path: Path) -> None:
+    """O1 socket authority (Codex CPO-R3): the child inherits umask 0o000; the live control
+    socket is still the effective uid's AF_UNIX socket with mode exactly 0600 (created under
+    umask 0177), and it answers status."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, umask=0o000)
+    c.assert_socket_authority(b.sock)
+    assert c.status(b.sock)["state"] == "RUNNING"
+    w.signal_stop(b.sv)
 
 
 def test_cpo_o1_competing_starts_loser_keeps_winner_socket(pg: s.PgCluster,
@@ -277,6 +346,8 @@ def test_cpo_o1_competing_starts_loser_keeps_winner_socket(pg: s.PgCluster,
     gate = tmp_path / "start-gate"
     a = c.cpo_serve(env, tmp_path, "a", cpo={"start_gate": str(gate)})
     b2 = c.cpo_serve(env, tmp_path, "b", cpo={"start_gate": str(gate)})
+    c.assert_child_origin(a)
+    c.assert_child_origin(b2)
     c.wait_event(a, "startgate.enter", 120)
     c.wait_event(b2, "startgate.enter", 120)
     gate.touch()
@@ -288,6 +359,7 @@ def test_cpo_o1_competing_starts_loser_keeps_winner_socket(pg: s.PgCluster,
     sock = c.socket_ready(winner)
     ino = os.lstat(sock).st_ino
     third = c.cpo_serve(env, tmp_path, "c")
+    c.assert_child_origin(third)
     assert third.wait() == w.REFUSED_EXIT, third.out()[-1500:]
     assert "vbc_serve: refused: VBC_ALREADY_RUNNING" in third.out(), third.out()[-1500:]
     assert os.lstat(sock).st_ino == ino
@@ -485,6 +557,7 @@ def test_cpo_o6a_idle_stop(pg: s.PgCluster, tmp_path: Path) -> None:
     assert run.rc == vo.EXIT_STOPPED, c.cli_msg(run)
     out = run.json_line()
     assert (out["result"], out["reply"]) == ("STOPPED", "stopping"), out
+    c.check_stop_success_bound(run)                  # CPO-R2: 75 s overall, true elapsed
     assert _exited(b.sv) == 0, b.sv.out()[-2000:]
     assert b.sv.last_line() == c.OPERATOR_LINE, b.sv.out()[-2000:]
     assert not b.sock.exists()
@@ -497,19 +570,19 @@ def _ctl_app(b: c.Booted) -> str:
     return f"{w.APP}/v{b.lifespan}/ctl"
 
 
-def _held_reconcile(b: c.Booted) -> tuple[str, str, Any, float, list[str]]:
+def _held_reconcile(b: c.Booted) -> tuple[str, str, c.BgCli, list[str]]:
     """A7 op (O3 steps), then client 1 `vbc_ops reconcile` held at `reconcile.between_ops`
-    after op 1 (read_canonical) with the count held. Returns (op, probe, p1, t1, item rows)."""
+    after op 1 (read_canonical) with the count held. Returns (op, probe, client 1, item rows)."""
     op, _call = c.a7_unresolved(b)
     items = [r[2] for r in c.items_of(b.inst, op)]
     probe = f"cpo-probe-{uuid.uuid4().hex[:8]}"
-    p1, t1 = c.ops_cli_bg(b.env, "reconcile", "--op-id", op, "--probe-record-id", probe)
+    p1 = c.ops_cli_bg(b.env, "reconcile", "--op-id", op, "--probe-record-id", probe)
     held = c.wait_event(b.sv, "cpause-reconcile.between_ops#1", 60)
     assert held.info.get("counter") == 1, held
     gws = [(e.name, e.info.get("gateway")) for e in c.mtrace(b.sv) if e.name.startswith("gw.")]
     assert ("gw.done", "m05_vbc_read_canonical") in gws, gws
     assert ("gw.issue", "m05_vbc_reconcile") not in gws, gws
-    return op, probe, p1, t1, items
+    return op, probe, p1, items
 
 
 def _task_of(sv: w.Serve, cmd: str) -> int:
@@ -567,7 +640,8 @@ def _command_survived(b: c.Booted, rel: c.Event, op: str, probe: str,
     assert [r[2] for r in c.items_of(b.inst, op)] == items
 
 
-def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path) -> None:
+def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path,
+                                            request: pytest.FixtureRequest) -> None:
     """O6b1 (plan text; Codex CPO-D2 timing). Client 1 `vbc_ops reconcile` is held between
     read_canonical and reconcile. Client 2 `vbc_ops stop` (a separate process): the stop is
     accepted and its reply written while the hold is in force (stop connection closed before
@@ -578,9 +652,10 @@ def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path) -> 
     O6b2 statement method: the same row-local statement log sees op 2 (m05_vbc_reconcile) from
     the /ctl application."""
     log = c.StatementLog(pg)
+    log.retain_at_teardown(request, tmp_path)
     inst = w.vbc_install(pg, tmp_path)
     b = c.boot(inst, tmp_path, controlled=True, cpo={"cpause": ["reconcile.between_ops"]})
-    op, probe, p1, t1, items = _held_reconcile(b)
+    op, probe, p1, items = _held_reconcile(b)
     # mutant "command inline": the command must be its own task, not the connection task
     [cmd_task] = [e.info["task"] for e in c.events(b.sv, "ctl.cmd.create")
                   if e.info.get("cmd") == "reconcile"]
@@ -588,7 +663,7 @@ def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path) -> 
     # mutant "command in voice.tasks": voice.tasks is the seven loops plus vbc_control_close
     assert sorted(b.sv.probe()["tasks"]) == sorted([*w.W7_LOOPS, "vbc_control_close"]), \
         "an effectful command is registered in voice.tasks"
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    p2 = c.ops_cli_bg(b.env, "stop")
     acc = c.wait_event(b.sv, "ctl.stop.accepted", 30)
     watcher = c.wait_event(b.sv, "hook b3.stop.watcher", 30)
     assert watcher.mono >= acc.mono, (watcher, acc)
@@ -597,11 +672,11 @@ def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path) -> 
     _producers, _d3, rel = _release_after_d3(b, "cpause-reconcile.between_ops#1")
     closed = _conn_closed(b.sv, stop_task)
     assert closed is not None and closed.mono < rel.mono, (closed, rel)
-    r1 = c.finish(p1, t1)
+    r1 = c.finish(p1)
     assert r1.rc == 0 and r1.json_line() == {"result": "LINKED"}, c.cli_msg(r1)
     assert _exited(b.sv) == 0, b.sv.out()[-2000:]
     assert b.sv.last_line() == c.OPERATOR_LINE, b.sv.out()[-2000:]
-    r2 = c.finish(p2, t2)
+    r2 = c.finish(p2)
     assert r2.rc == 0, c.cli_msg(r2)
     assert (r2.json_line()["result"], r2.json_line()["reply"]) == ("STOPPED", "stopping"), r2
     _command_survived(b, rel, op, probe, items)
@@ -610,7 +685,8 @@ def test_cpo_o6b1_stop_while_reconcile_held(pg: s.PgCluster, tmp_path: Path) -> 
     w.stopped_cleanly(inst, b.sv)
 
 
-def test_cpo_o6b2_hold_never_released_is_terminal(pg: s.PgCluster, tmp_path: Path) -> None:
+def test_cpo_o6b2_hold_never_released_is_terminal(pg: s.PgCluster, tmp_path: Path,
+                                                  request: pytest.FixtureRequest) -> None:
     """O6b2 (Codex CPO-D3: two sources, no fallback). As O6b1, never released:
     `fatal: HTTP_NOT_DRAINED http`, exit 3, observed in [D3 + 10, D3 + 12] s (monotonic). Op 2
     never issued: (1) the row-local PostgreSQL statement log (log_statement=all, application
@@ -620,10 +696,11 @@ def test_cpo_o6b2_hold_never_released_is_terminal(pg: s.PgCluster, tmp_path: Pat
     STOPPED_UNCONFIRMED; client 1 gets no result. A restart shows no reconciliation row. The
     retained log digest is recorded by the packet."""
     log = c.StatementLog(pg)
+    log.retain_at_teardown(request, tmp_path)
     inst = w.vbc_install(pg, tmp_path)
     b = c.boot(inst, tmp_path, controlled=True, cpo={"cpause": ["reconcile.between_ops"]})
-    op, _probe, p1, t1, _items = _held_reconcile(b)
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    op, _probe, p1, _items = _held_reconcile(b)
+    p2 = c.ops_cli_bg(b.env, "stop")
     c.wait_event(b.sv, "ctl.stop.accepted", 30)
     d3 = c.wait_event(b.sv, "hook b3.stop.http", 60)
     assert d3.info.get("counter") == 1, d3
@@ -639,9 +716,9 @@ def test_cpo_o6b2_hold_never_released_is_terminal(pg: s.PgCluster, tmp_path: Pat
                                                                           "m05_vbc_reconcile")
     gws = [e.info.get("gateway") for e in c.events(b.sv, "gw.issue")]
     assert "m05_vbc_reconcile" not in gws, gws
-    r1 = c.finish(p1, t1)
+    r1 = c.finish(p1)
     assert r1.rc != 0 and "LINKED" not in r1.stdout, c.cli_msg(r1)
-    r2 = c.finish(p2, t2)
+    r2 = c.finish(p2)
     assert r2.json_line()["result"] in ("STOPPED", "STOPPED_UNCONFIRMED"), c.cli_msg(r2)
     assert r2.rc in (vo.EXIT_STOPPED, vo.EXIT_STOPPED_UNCONFIRMED), c.cli_msg(r2)
     again = c.boot(inst, tmp_path, "restart", controlled=True, env=b.env)
@@ -664,11 +741,11 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
     if variant == "server_cancel":
         cpo["cancel_conn"] = True
     b = c.boot(inst, tmp_path, controlled=True, cpo=cpo)
-    op, probe, p1, t1, items = _held_reconcile(b)
+    op, probe, p1, items = _held_reconcile(b)
     conn_task = _task_of(b.sv, "reconcile")
     if variant == "client_sigkill":
-        p1.kill()
-        p1.wait(10)
+        p1.proc.kill()
+        p1.proc.wait(10)
     else:
         (b.sv.bar / "cancel_conn").touch()
         c.wait_event(b.sv, "cancel_conn", 10)
@@ -679,7 +756,7 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
         assert cmd_task != conn_task                  # the command is its own task
         assert [e for e in c.events(b.sv, "ctl.cmd.done")
                 if e.info.get("task") == cmd_task] == []   # still pending after the conn ended
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    p2 = c.ops_cli_bg(b.env, "stop")
     c.wait_event(b.sv, "ctl.stop.accepted", 30)
     if variant == "server_cancel":
         ended = _conn_closed(b.sv, conn_task)
@@ -690,10 +767,10 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
     assert _exited(b.sv) == 0, b.sv.out()[-2000:]
     assert b.sv.last_line() == c.OPERATOR_LINE, b.sv.out()[-2000:]
     _command_survived(b, rel, op, probe, items)
-    r2 = c.finish(p2, t2)
+    r2 = c.finish(p2)
     assert r2.rc == 0 and r2.json_line()["result"] == "STOPPED", c.cli_msg(r2)
     if variant == "server_cancel":
-        c.finish(p1, t1)
+        c.finish(p1)
     w.stopped_cleanly(inst, b.sv)
 
 
@@ -745,7 +822,7 @@ def test_cpo_o6b5_busy_then_stopping_then_idempotent_stop(pg: s.PgCluster,
     inst = w.vbc_install(pg, tmp_path)
     b = c.boot(inst, tmp_path, controlled=True,
                cpo={"cpause": ["reconcile.between_ops", "close.before_acceptance"]})
-    op, probe, p1, t1, items = _held_reconcile(b)
+    op, probe, p1, items = _held_reconcile(b)
     assert c.req(b.sock, {"cmd": "arm_a7"}) == {"error": vc.BUSY}
     busy = [e for e in c.events(b.sv, "ctl.admission") if e.info.get("outcome") == vc.BUSY]
     assert len(busy) == 1 and busy[0].info.get("counter") == 1, busy
@@ -762,7 +839,7 @@ def test_cpo_o6b5_busy_then_stopping_then_idempotent_stop(pg: s.PgCluster,
     assert c.first(b.sv, "cpause-close.before_acceptance#1 cancelled") is None, \
         "HARNESS TIMING: the D2 barrier was cancelled by VoiceStop's grace before release"
     _p, _d3, rel = _release_after_d3(b, "cpause-reconcile.between_ops#1")
-    r1 = c.finish(p1, t1)
+    r1 = c.finish(p1)
     assert r1.rc == 0 and r1.json_line() == {"result": "LINKED"}, c.cli_msg(r1)
     assert _exited(b.sv) == 0, b.sv.out()[-2000:]
     _command_survived(b, rel, op, probe, items)
@@ -803,7 +880,7 @@ def test_cpo_o6c_abandoned_ctl_op_holds_d6(pg: s.PgCluster, tmp_path: Path,
     assert ignored.info.get("abandoned") is True, ignored
     done = c.events(b.sv, "ctl.cmd.done")
     assert len(done) == 1 and done[0].info.get("outcome") == "failed", done
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    p2 = c.ops_cli_bg(b.env, "stop")
     d3 = c.wait_event(b.sv, "hook b3.stop.http", 60)
     assert (d3.info.get("counter"), d3.info.get("pending")) == (0, 1), d3
     d6 = c.wait_event(b.sv, "hook b3.stop.quiesce", 60)
@@ -825,7 +902,7 @@ def test_cpo_o6c_abandoned_ctl_op_holds_d6(pg: s.PgCluster, tmp_path: Path,
         lease = c.wait_event(b.sv, "hook b3.stop.lease", 5)
         assert lease.mono > resumed.mono, (lease, resumed)
         w.stopped_cleanly(b.inst, b.sv)
-    r2 = c.finish(p2, t2)
+    r2 = c.finish(p2)
     assert r2.json_line()["result"] in ("STOPPED", "STOPPED_UNCONFIRMED"), c.cli_msg(r2)
     assert w.k_v_free(b.inst)
 
@@ -846,7 +923,7 @@ def test_cpo_o6d_late_ctl_backend_holds_d6(pg: s.PgCluster, tmp_path: Path,
     assert run.rc == 0 and run.json_line() == {"result": "UNKNOWN"}, c.cli_msg(run)
     c.wait_event(b.sv, "ctl.close.deferred", 5)
     assert _ctl_app(b) in w.named_backends(b.inst), w.named_backends(b.inst)
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    p2 = c.ops_cli_bg(b.env, "stop")
     d3 = c.wait_event(b.sv, "hook b3.stop.http", 60)
     assert d3.info.get("counter") == 0, d3
     d6 = c.wait_event(b.sv, "hook b3.stop.quiesce", 60)
@@ -867,41 +944,82 @@ def test_cpo_o6d_late_ctl_backend_holds_d6(pg: s.PgCluster, tmp_path: Path,
         lease = c.wait_event(b.sv, "hook b3.stop.lease", 5)
         assert lease.mono > released.mono, (lease, released)
         w.stopped_cleanly(b.inst, b.sv)
-    r2 = c.finish(p2, t2)
+    r2 = c.finish(p2)
     assert r2.json_line()["result"] in ("STOPPED", "STOPPED_UNCONFIRMED"), c.cli_msg(r2)
     w.until(lambda: w.k_v_free(b.inst), 30, "K_V free after exit")
 
 
 # ================================================================================== O6e-O6g
 
-T_DRAIN_S = 54        # plan 1.4: the drain total of the vbc lifecycle (watchdog at + 1 s)
+WATCHDOG_AT_S = 55.0  # plan 1.4: T_drain 54 + 1 after request_stop (pinned independently)
+TIMER_SLACK_S = 0.05  # request_stop precedes the traced acceptance by at most this
+
+
+def test_cpo_p2_armed_wedge_mechanism_watchdog(pg: s.PgCluster, tmp_path: Path) -> None:
+    """CPO-R1 preflight, independent of the (missing) control host. The CP-O child's in-place
+    block (`block_on`) at the FIRST stop hook, `b3.stop.watcher`: a SIGTERM stop is requested
+    (watchdog armed), the coordinator blocks the loop synchronously at its first step, so the
+    drain is pending (no later stop hook) when the block is entered. The armed watchdog ends the
+    process: `fatal: DRAIN_DEADLINE watchdog`, exit 3, at [sent + 55, hook + 56] s (monotonic),
+    the block never exits. Positive control of ordinary idle drain: O6a and CP-R W6."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    sv = c.cpo_serve(env, tmp_path, "a", cpo={"block_on": ["hook b3.stop.watcher"]})
+    c.assert_child_origin(sv)
+    sv.running()
+    sent = time.monotonic()
+    sv.proc.terminate()
+    blocked = c.wait_event(sv, "loopblock.enter", 30)
+    hook = c.first(sv, "hook b3.stop.watcher")
+    assert hook is not None and sent <= hook.mono <= blocked.mono, (sent, hook, blocked)
+    assert [e.name for e in c.mtrace(sv) if e.name.startswith("hook b3.stop.")] == \
+        ["hook b3.stop.watcher"]
+    rc = _exited(sv, 90)
+    exited = time.monotonic()
+    assert rc == w.TERMINAL_EXIT, (rc, sv.out()[-2000:])
+    assert "fatal: DRAIN_DEADLINE watchdog" in sv.out(), sv.out()[-2000:]
+    assert sent + WATCHDOG_AT_S - TIMER_SLACK_S <= exited <= hook.mono + WATCHDOG_AT_S + 1, \
+        (exited - sent, exited - hook.mono)
+    assert c.first(sv, "loopblock.exit") is None
+    assert [e.name for e in c.mtrace(sv) if e.name.startswith("hook b3.stop.")] == \
+        ["hook b3.stop.watcher"]
 
 
 def test_cpo_o6e_armed_wedge_watchdog(pg: s.PgCluster, tmp_path: Path) -> None:
-    """O6e (Codex CPO-D5 receipt witness). A raw stop's reply `{"stopping":true}` is RECEIVED by
-    the test first; only then is the loop blocked synchronously (thread seam). The armed
-    watchdog ends the process: `fatal: DRAIN_DEADLINE watchdog`, exit 3, within T_drain + 2 s of
-    the acceptance (and not before T_drain - 4 s). A `vbc_ops stop` sent during the wedge gets no
-    reply and then STOPPED or STOPPED_UNCONFIRMED once the lock frees."""
+    """O6e (Codex CPO-R1: deterministic armed wedge). The ORIGINAL stop client is `vbc_ops stop`.
+    The child blocks the loop in place at `ctl.stop.replied`, which the contract emits after
+    request_stop and the reply write with no await in between: so the reply bytes are with the
+    transport, the watchdog is armed, and the drain has not run a single step (no stop hook, no
+    acceptance.closed) when the block is entered. Order asserted: stop.accepted <= stop.replied
+    <= loopblock.enter. The watchdog ends the process: `fatal: DRAIN_DEADLINE watchdog`, exit 3,
+    at [accepted + 55 - 0.05, accepted + 56] s. The same client then reports reply "stopping"
+    (received before the wedge), waited on the lock until the exit, and gives STOPPED or
+    STOPPED_UNCONFIRMED within the 75 s overall bound. No fresh client is needed after D2."""
     inst = w.vbc_install(pg, tmp_path)
-    b = c.boot(inst, tmp_path, cpo={"loop_block": True})
-    assert c.req(b.sock, {"cmd": "stop"}) == {"stopping": True}
-    received = time.monotonic()
-    (b.sv.bar / "block").touch()
-    blocked = c.wait_event(b.sv, "loopblock.enter", 10)
+    b = c.boot(inst, tmp_path, cpo={"block_on": ["ctl.stop.replied"]})
+    stopper = c.ops_cli_bg(b.env, "stop")
+    blocked = c.wait_event(b.sv, "loopblock.enter", 30)
     acc = c.first(b.sv, "ctl.stop.accepted")
-    assert acc is not None and acc.mono <= received <= blocked.mono, (acc, received, blocked)
-    p2, t2 = c.ops_cli_bg(b.env, "stop")
+    replied = c.first(b.sv, "ctl.stop.replied")
+    assert acc is not None and replied is not None, c.mtrace(b.sv)[-10:]
+    assert acc.mono <= replied.mono <= blocked.mono, (acc, replied, blocked)
+    assert not [e for e in c.mtrace(b.sv) if e.name.startswith("hook b3.stop.")
+                or e.name == "ctl.acceptance.closed"], "the drain ran before the wedge"
     rc = _exited(b.sv, 90)
     exited = time.monotonic()
     assert rc == w.TERMINAL_EXIT, (rc, b.sv.out()[-2000:])
     assert "fatal: DRAIN_DEADLINE watchdog" in b.sv.out(), b.sv.out()[-2000:]
-    assert acc.mono + T_DRAIN_S - 4 <= exited <= acc.mono + T_DRAIN_S + 2, exited - acc.mono
+    assert acc.mono + WATCHDOG_AT_S - TIMER_SLACK_S <= exited <= acc.mono + WATCHDOG_AT_S + 1, \
+        exited - acc.mono
     assert c.first(b.sv, "loopblock.exit") is None
-    r2 = c.finish(p2, t2)
-    out = r2.json_line()
-    assert out["result"] in ("STOPPED", "STOPPED_UNCONFIRMED") and out["reply"] == "none", \
-        c.cli_msg(r2)
+    run = c.finish(stopper)
+    out = run.json_line()
+    assert (out["result"], out["reply"]) in (("STOPPED", "stopping"),
+                                             ("STOPPED_UNCONFIRMED", "stopping")), c.cli_msg(run)
+    assert run.rc == (0 if out["result"] == "STOPPED" else c.EXIT_STOPPED_UNCONFIRMED), \
+        c.cli_msg(run)
+    assert run.main_t1 is not None and run.main_t1 >= exited - 1.0, (run.main_t1, exited)
+    c.check_stop_success_bound(run)
 
 
 def _stop_after_wedge(b: c.Booted) -> None:
@@ -916,11 +1034,41 @@ def _stop_after_wedge(b: c.Booted) -> None:
 
 
 def _assert_stop_timeout(run: c.CliRun) -> None:
-    assert run.rc == vo.EXIT_STOP_TIMEOUT, c.cli_msg(run)
-    out = run.json_line()
-    assert (out["result"], out["reply"]) == ("STOP_TIMEOUT", "none"), out
-    assert vo.LOCK_WAIT_S <= out["elapsed_s"] < vo.LOCK_WAIT_S + 1, out
-    assert run.duration >= vo.LOCK_WAIT_S, run.duration
+    """CPO-R2: contractual 63 s / exit 4 pinned in the support module (not vbc_ops), judged on
+    the wrapper's independent monotonic stamps around `vbc_ops.main`; the reported elapsed time
+    must agree with them."""
+    assert run.rc == c.EXIT_STOP_TIMEOUT, c.cli_msg(run)
+    c.check_stop_timeout(run.rc, run.json_line(), run.main_elapsed)
+    assert run.duration >= c.STOP_TIMEOUT_AT_S, run.duration
+
+
+@pytest.mark.parametrize(("label", "main_elapsed", "reported", "ok"), [
+    ("control", 63.2, 63.1, True),
+    ("early-deadline", 1.2, 1.1, False),
+    ("extended-deadline", 119.0, 63.1, False),
+    ("false-low-report", 63.5, 30.0, False),
+    ("report-above-observed", 63.2, 63.6, False),
+    ("just-under-63", 62.9, 62.85, False),
+    ("at-64", 64.0, 63.9, False),
+])
+def test_cpo_r2_deadline_checks_discriminate(label: str, main_elapsed: float, reported: float,
+                                             ok: bool) -> None:
+    """CPO-R2 fault controls for the deadline judgement itself (no database): an early deadline,
+    an extended deadline and a false or impossible elapsed report are each rejected; the
+    control is accepted. The success-path bound rejects 75 s and accepts 10 s."""
+    out = {"result": "STOP_TIMEOUT", "reply": "none", "detail": [], "elapsed_s": reported}
+    if ok:
+        c.check_stop_timeout(4, out, main_elapsed)
+    else:
+        with pytest.raises(AssertionError):
+            c.check_stop_timeout(4, out, main_elapsed)
+    good = c.CliRun(0, json.dumps({"result": "STOPPED", "reply": "stopping", "detail": [],
+                                   "elapsed_s": 9.9}), "", 0.0, 10.5, 100.0, 110.0)
+    c.check_stop_success_bound(good)
+    slow = c.CliRun(0, json.dumps({"result": "STOPPED", "reply": "stopping", "detail": [],
+                                   "elapsed_s": 74.9}), "", 0.0, 76.0, 100.0, 175.0)
+    with pytest.raises(AssertionError):
+        c.check_stop_success_bound(slow)
 
 
 def test_cpo_o6f_pre_stop_wedge_stop_timeout(pg: s.PgCluster, tmp_path: Path) -> None:

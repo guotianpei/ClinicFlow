@@ -20,7 +20,13 @@ Contract (green):
   mode is UNKNOWN_CMD. `release` of any other latch (including `book_hold`) is MALFORMED.
 - Connections are serviced concurrently (one task each, in `connections`); `status` and `stop`
   run inline in their connection task. `stop`: `lc.request_stop("OPERATOR_STOP")`, then
-  `server.should_exit = True`, synchronously, then the reply `{"stopping": true}`; idempotent.
+  `server.should_exit = True`, then `writer.write(b'{"stopping":true}\n')`, then
+  TRACE `stop.replied`, with NO await between `request_stop` and `stop.replied` (the reply
+  bytes are handed to the transport in the same loop step that closed admission; only then is
+  the write drained and the connection closed); idempotent.
+- The socket path's existing object is examined with `os.lstat` (type and `st_uid`); after
+  bind the live socket is checked to be the uid's AF_UNIX socket with mode exactly 0600
+  (created under umask 0177, whatever umask was inherited).
 - Admission point A (effectful commands), one synchronous block: `lc.http_enter()` False ->
   STOPPING; slot busy -> `http_leave()`, BUSY; else take the slot, create the command task, add it
   to `commands`, attach the done-callback (slot free, `http_leave()`, discard) - the ONLY place
@@ -54,8 +60,8 @@ Test seams (production calls them only when set; they observe, never decide):
   `conn.close` (`task`, `cancelled`), `cmd.create` (`task`, `cmd`), `cmd.done` (`task`,
   `cancelled`, `outcome` = "ok" | "failed" | "cancelled"; emitted at the END of the
   done-callback, after the slot is freed and `http_leave()` ran), `admission` (`outcome` =
-  "taken" | "STOPPING" | "BUSY", `cmd`), `stop.accepted`, `acceptance.closed`, `host.started`,
-  `host.closed`. `task` is `id()` of the asyncio task.
+  "taken" | "STOPPING" | "BUSY", `cmd`), `stop.accepted`, `stop.replied`, `acceptance.closed`,
+  `host.started`, `host.closed`. `task` is `id()` of the asyncio task.
 """
 
 from __future__ import annotations

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
@@ -25,11 +26,13 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 import b2_support as s
+import pytest
 import test_vbc_wire_postgres as w
 
 HERE: Final = Path(__file__).resolve().parent
@@ -44,12 +47,58 @@ def src_env() -> dict[str, str]:
             "PYTHONPATH": str(s.SRC)}
 
 
+BARS: list[Path] = []
+RETAIN_ENV: Final = "CPO_RETAIN_DIR"
+
+
+def _retain_at_exit() -> None:
+    """Codex CPO-R4: when the evidence driver sets CPO_RETAIN_DIR (one directory per row), copy
+    every child's barrier directory (origins.json, mtrace.txt, trace.txt, out.txt, retained
+    statement logs) there with a SHA256SUMS, at pytest process exit: before the driver's bounded
+    runner removes the row's basetemp."""
+    import hashlib
+    import shutil
+
+    dest = os.environ.get(RETAIN_ENV)
+    if not dest or not BARS:
+        return
+    root = Path(dest)
+    root.mkdir(parents=True, exist_ok=True)
+    sums: list[str] = []
+    for bar in BARS:
+        if not bar.exists():
+            continue
+        target = root / bar.name
+        shutil.copytree(bar, target, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.reached", "*.go", "*.released",
+                                                      "block", "unblock", "probe"))
+        for f in sorted(target.rglob("*")):
+            if f.is_file():
+                sums.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  "
+                            f"{f.relative_to(root)}")
+    (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+
+
+atexit.register(_retain_at_exit)
+
+
+@pytest.fixture(autouse=True)
+def cpo_retained() -> Iterator[None]:
+    """Row teardown copy of the retained directories (an xdist worker may leave without running
+    atexit); the atexit hook stays the backstop. Idempotent (dirs_exist_ok)."""
+    yield
+    _retain_at_exit()
+
+
 def cpo_serve(env: dict[str, str], tmp_path: Path, name: str, *, port: int | None = None,
               argv: tuple[str, ...] = (), cpo: dict[str, Any] | None = None,
               fault: str = "", hold: tuple[str, ...] = (), book_pause: tuple[str, ...] = (),
-              tpause: tuple[str, ...] = (), sim_hold: tuple[str, ...] = ()) -> w.Serve:
+              tpause: tuple[str, ...] = (), sim_hold: tuple[str, ...] = (),
+              umask: int = -1) -> w.Serve:
+    """`umask` (>= 0): the child's inherited umask (CPO-R3 rows use a permissive 0o000)."""
     bar = tmp_path / f"bar-{name}"
     bar.mkdir(parents=True)
+    BARS.append(bar)
     port = w.free_port() if port is None else port
     payload = json.dumps({"bar": str(bar), "environ": env, "src": str(s.SRC),
                           "argv": ["--port", str(port), *argv], "fault": fault,
@@ -58,7 +107,7 @@ def cpo_serve(env: dict[str, str], tmp_path: Path, name: str, *, port: int | Non
                           "cpo": cpo or {}})
     out = (bar / "out.txt").open("wb")
     proc = subprocess.Popen([sys.executable, "-B", "-P", str(CHILD), payload], env=src_env(),
-                            stdout=out, stderr=subprocess.STDOUT)
+                            stdout=out, stderr=subprocess.STDOUT, umask=umask)
     s.CHILDREN.append(proc)
     sv = w.Serve(proc, bar, port, Path(env["VBC_RUN_DIR"]))
     w.SERVES.append(sv)
@@ -121,17 +170,30 @@ def wait_event(sv: w.Serve, name: str, timeout: float = 60) -> Event:
     return w.until(got, timeout, name)  # type: ignore[no-any-return]
 
 
+CLI_WRAPPER: Final = HERE / "vbc_cpo_cli.py"
+
+
 @dataclass(frozen=True)
 class CliRun:
+    """One CLI process. `t0`/`t1`: the parent's monotonic time around the whole process;
+    `main_t0`/`main_t1`: the wrapper's independent monotonic stamps immediately around
+    `vbc_ops.main` (None if the wrapper wrote none)."""
     rc: int
     stdout: str
     stderr: str
     t0: float
     t1: float
+    main_t0: float | None = None
+    main_t1: float | None = None
 
     @property
     def duration(self) -> float:
         return self.t1 - self.t0
+
+    @property
+    def main_elapsed(self) -> float:
+        assert self.main_t0 is not None and self.main_t1 is not None, self.stderr[-1500:]
+        return self.main_t1 - self.main_t0
 
     def json_line(self) -> dict[str, Any]:
         lines = [ln for ln in self.stdout.splitlines() if ln.strip()]
@@ -139,39 +201,97 @@ class CliRun:
         return dict(json.loads(lines[0]))
 
 
+def _cli_argv(timing: Path, args: tuple[str, ...]) -> list[str]:
+    return [sys.executable, "-B", "-P", str(CLI_WRAPPER), str(timing), *args]
+
+
+def _timing_file(env: dict[str, str]) -> Path:
+    return Path(env["VBC_RUN_DIR"]).parent / f"cli-timing-{uuid.uuid4().hex[:10]}.json"
+
+
+def _with_timing(rc: int, out: str, err: str, t0: float, t1: float, timing: Path) -> CliRun:
+    if timing.exists():
+        tm = json.loads(timing.read_text())
+        return CliRun(rc, out, err, t0, t1, float(tm["t0"]), float(tm["t1"]))
+    return CliRun(rc, out, err, t0, t1)
+
+
 def ops_cli(env: dict[str, str], *args: str, timeout: float = 120,
             cwd: Path | None = None) -> CliRun:
     full = {**env, **src_env()}
+    timing = _timing_file(env)
     t0 = time.monotonic()
-    p = subprocess.run([sys.executable, "-B", "-P", "-m", "haloflow.m05.vbc_ops", *args],
-                       env=full, cwd=str(cwd or Path(env["VBC_RUN_DIR"]).parent),
+    p = subprocess.run(_cli_argv(timing, args), env=full,
+                       cwd=str(cwd or Path(env["VBC_RUN_DIR"]).parent),
                        capture_output=True, text=True, timeout=timeout)
-    return CliRun(p.returncode, p.stdout, p.stderr, t0, time.monotonic())
+    return _with_timing(p.returncode, p.stdout, p.stderr, t0, time.monotonic(), timing)
 
 
-def ops_cli_bg(env: dict[str, str], *args: str, cwd: Path | None = None
-               ) -> tuple[subprocess.Popen[str], float]:
+@dataclass
+class BgCli:
+    proc: subprocess.Popen[str]
+    t0: float
+    timing: Path
+
+
+def ops_cli_bg(env: dict[str, str], *args: str, cwd: Path | None = None) -> BgCli:
     full = {**env, **src_env()}
+    timing = _timing_file(env)
     t0 = time.monotonic()
-    p = subprocess.Popen([sys.executable, "-B", "-P", "-m", "haloflow.m05.vbc_ops", *args],
-                         env=full, cwd=str(cwd or Path(env["VBC_RUN_DIR"]).parent),
+    p = subprocess.Popen(_cli_argv(timing, args), env=full,
+                         cwd=str(cwd or Path(env["VBC_RUN_DIR"]).parent),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     s.CHILDREN.append(p)  # type: ignore[arg-type]
-    return p, t0
+    return BgCli(p, t0, timing)
 
 
-def finish(p: subprocess.Popen[str], t0: float, timeout: float = 120) -> CliRun:
-    out, err = p.communicate(timeout=timeout)
-    return CliRun(int(p.returncode), out, err, t0, time.monotonic())
+def finish(bg: BgCli, timeout: float = 120) -> CliRun:
+    out, err = bg.proc.communicate(timeout=timeout)
+    return _with_timing(int(bg.proc.returncode), out, err, bg.t0, time.monotonic(), bg.timing)
+
+
+# ---- contractual stop-client values, pinned here independently of vbc_ops (Codex CPO-R2)
+STOP_TIMEOUT_AT_S: Final = 63.0      # plan 1.4: lock wait ends at start + 63 s
+STOP_OVERALL_S: Final = 75.0         # plan 1.4: the success path's overall bound, probes included
+EXIT_STOP_TIMEOUT: Final = 4
+EXIT_STOPPED_UNCONFIRMED: Final = 5
+EXIT_UNREACHABLE: Final = 6
+REPORT_SLACK_S: Final = 0.25         # elapsed_s is taken inside main: within [E - slack, E]
+
+
+def check_stop_timeout(rc: int, out: dict[str, Any], main_elapsed: float) -> None:
+    """STOP_TIMEOUT judged on INDEPENDENT observations: the wrapper's monotonic time around
+    `vbc_ops.main` must lie in [63, 64), and the CLI's own `elapsed_s` must agree with it (not
+    above it, at most REPORT_SLACK_S below it). Neither bound comes from vbc_ops."""
+    assert rc == EXIT_STOP_TIMEOUT, (rc, out)
+    assert (out.get("result"), out.get("reply")) == ("STOP_TIMEOUT", "none"), out
+    assert STOP_TIMEOUT_AT_S <= main_elapsed < STOP_TIMEOUT_AT_S + 1, main_elapsed
+    reported = out.get("elapsed_s")
+    assert isinstance(reported, (int, float)), out
+    assert main_elapsed - REPORT_SLACK_S <= reported <= main_elapsed, (reported, main_elapsed)
+
+
+def check_stop_success_bound(run: CliRun) -> None:
+    """The success/probe path keeps the overall 75 s bound (independent wrapper time), and the
+    reported elapsed time agrees with it."""
+    out = run.json_line()
+    assert run.main_elapsed < STOP_OVERALL_S, run.main_elapsed
+    reported = out.get("elapsed_s")
+    assert isinstance(reported, (int, float)), out
+    assert run.main_elapsed - REPORT_SLACK_S <= reported <= run.main_elapsed, \
+        (reported, run.main_elapsed)
 
 
 def cli_origin(env: dict[str, str]) -> str:
-    """Where `python -B -P` with this environment imports vbc_ops from (must be the worktree)."""
-    p = subprocess.run([sys.executable, "-B", "-P", "-c",
-                        "import haloflow.m05.vbc_ops as m; print(m.__file__)"],
-                       env={**env, **src_env()}, cwd=str(Path(env["VBC_RUN_DIR"]).parent),
-                       capture_output=True, text=True, timeout=60)
-    origin = p.stdout.strip()
+    """Where the CLI wrapper (`python -B -P vbc_cpo_cli.py`, the interpreter and environment of
+    every CLI row) imports vbc_ops from: must be the worktree. Runs `vbc_ops` with no arguments
+    (USAGE, exit 2, no I/O) and reads the origin the wrapper recorded."""
+    timing = _timing_file(env)
+    p = subprocess.run(_cli_argv(timing, ()), env={**env, **src_env()},
+                       cwd=str(Path(env["VBC_RUN_DIR"]).parent), capture_output=True, text=True,
+                       timeout=60)
+    assert p.returncode == 2 and timing.exists(), (p.returncode, p.stdout, p.stderr[-1500:])
+    origin = str(json.loads(timing.read_text())["origin"])
     assert str(Path(origin).resolve()).startswith(str(Path(s.SRC).resolve())), (origin, p.stderr)
     return origin
 
@@ -223,7 +343,19 @@ def socket_ready(sv: w.Serve, timeout: float = 15) -> Path:
         w.until(live, timeout, "control socket")
     assert p.exists() and stat.S_ISSOCK(os.lstat(p).st_mode), \
         ("no control socket while RUNNING", sv.proc.poll(), sv.out()[-1500:])
+    assert_socket_authority(p)
     return p
+
+
+def assert_socket_authority(p: Path) -> None:
+    """Plan 6 (Codex CPO-R3): the live control socket is an AF_UNIX socket owned by the
+    effective uid with mode exactly 0600."""
+    import stat
+
+    st = os.lstat(p)
+    assert stat.S_ISSOCK(st.st_mode), oct(st.st_mode)
+    assert st.st_uid == os.geteuid(), (st.st_uid, os.geteuid())
+    assert stat.S_IMODE(st.st_mode) == 0o600, oct(stat.S_IMODE(st.st_mode))
 
 
 CONTROLLED_ARGV: Final = ("--controlled-test",)
@@ -387,6 +519,28 @@ class StatementLog:
 
     def lines(self) -> list[str]:
         return self.path.read_text(errors="replace").splitlines() if self.path.exists() else []
+
+    def retain(self, dest_bar: Path) -> str:
+        """Copy the complete statement log into a child's barrier directory (retained with it,
+        CPO-R4) BEFORE the fixture removes the cluster; returns its sha256."""
+        import hashlib
+
+        data = self.path.read_bytes() if self.path.exists() else b""
+        (dest_bar / "postgresql-statement.log").write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        (dest_bar / "postgresql-statement.log.sha256").write_text(digest + "\n")
+        return digest
+
+    def retain_at_teardown(self, request: Any, tmp_path: Path) -> Path:
+        """Register retention of the complete log for this row (CPO-R4): at the row's teardown
+        (pass or fail, before the cluster fixture is finalised) the log and its sha256 go to
+        `tmp_path/bar-statement-log`, a retained barrier directory (copied by the CPO_RETAIN_DIR
+        retention with the child directories)."""
+        dest = tmp_path / "bar-statement-log"
+        dest.mkdir(parents=True, exist_ok=True)
+        BARS.append(dest)
+        request.addfinalizer(lambda: self.retain(dest))
+        return dest
 
     def statements(self, application_name: str, needle: str) -> list[str]:
         tag = f"app={application_name} "

@@ -29,6 +29,12 @@ CP-O config (`cfg["cpo"]`):
   `voice.ops.pending` empty; O6d);
 - `cancel_conn`: true -> when `<bar>/cancel_conn` exists, every connection task of the control
   host that is awaiting a command is cancelled from the server side (O6b3).
+- `block_on`: event names (CP-O trace or hook events, e.g. `ctl.stop.replied`,
+  `hook b3.stop.watcher`): at the FIRST occurrence the thread that records the event blocks
+  synchronously, in place, until `<bar>/unblock` (CPO-R1: an armed wedge with the drain still
+  pending, no polling race);
+- `socket_owner_inject`: true -> `os.lstat` of the control socket path reports another uid
+  (INJECTED input; CPO-R3);
 - `start_gate`: a path -> `vbc_serve.main` (so `plan_launch` and the lock) waits until it exists
   (O1 competing starts);
 Always on (observational): `sim.read <method>` for every simulator read; `<bar>/sim_dup.json`
@@ -77,9 +83,17 @@ def main() -> None:
     lock = threading.Lock()
     mfile = (bar / "mtrace.txt").open("a", buffering=1)
 
+    block_on = set(cpo.get("block_on", []))
+    blocked_once: set[str] = set()
+
     def note(event: str, **info: Any) -> None:
         with lock:
             mfile.write(f"{event}\t{time.monotonic():.6f}\t{json.dumps(info, default=str)}\n")
+            hit = event in block_on and event not in blocked_once
+            if hit:
+                blocked_once.add(event)
+        if hit:                                      # CPO-R1: block synchronously, in place
+            spin_until(bar / "unblock", "loopblock")
 
     apps: list[Any] = []
     loops: list[asyncio.AbstractEventLoop] = []
@@ -214,6 +228,26 @@ def main() -> None:
             return out
 
         vbc_controlled.ControlledGateways.call = call  # type: ignore[method-assign]
+
+    if cpo.get("socket_owner_inject"):
+        # CPO-R3: INJECTED ownership input for the control socket path only: os.lstat of
+        # `<run dir>/vbc-control.sock` reports another uid; every other path and field is real.
+        import os
+
+        rd_sock = str(Path(json.loads(sys.argv[1])["environ"]["VBC_RUN_DIR"])
+                      / vbc_control.SOCKET_NAME)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *a: Any, **k: Any) -> os.stat_result:
+            st = real_lstat(path, *a, **k)
+            if os.fspath(path) != rd_sock:
+                return st
+            note("inject.socket_lstat")
+            fields = list(st)
+            fields[4] = os.geteuid() + 1
+            return os.stat_result(fields)
+
+        os.lstat = lstat  # type: ignore[assignment]
 
     sims: list[Any] = []
 

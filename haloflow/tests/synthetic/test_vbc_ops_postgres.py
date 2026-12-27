@@ -17,7 +17,11 @@ Rows -> plan item:
 - cpo_o5_health_with_server[running|sigstopped|stopped]  O5 (inherited CP-H behaviour; passes
   at red, declared; the three server states are new evidence)
 - cpo_o6h_client_edges[*] ............................ O6h (fake servers, test lock holder)
-- cpo_o7_runbook_exec_blocks ......................... O7 (runbook missing at red)
+- cpo_o6h_client_socket_authority[*] ................. O6h socket authority (Codex CPO-R3:
+  regular file, symlink to a live socket, injected other owner refused without connecting;
+  uid_socket_control is the positive control)
+- cpo_o7_runbook_exec_blocks ......................... O7 (runbook missing at red; JSON outcomes,
+  row-owned process-group cleanup)
 - cpo_e1_end_to_end .................................. E1
 """
 
@@ -30,6 +34,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -58,6 +63,7 @@ pytestmark = pytest.mark.postgres
 pg = w.pg
 _seams_reset = w._seams_reset
 _haloflow_loggers_enabled = w._haloflow_loggers_enabled
+cpo_retained = c.cpo_retained
 
 COUNTS = ("ending_aged", "ending_since_unknown", "recovery_pending_aged")
 
@@ -250,6 +256,7 @@ def test_cpo_o5_health_with_server(pg: s.PgCluster, tmp_path: Path, state: str) 
     inst = w.vbc_install(pg, tmp_path)
     env = w.vbc_env(inst, tmp_path)
     sv = c.cpo_serve(env, tmp_path, "a")
+    c.assert_child_origin(sv)
     sv.running()
     stopped = False
     if state == "stopped":
@@ -438,6 +445,97 @@ def test_cpo_o6h_client_edges(pg: s.PgCluster, tmp_path: Path, case: str) -> Non
             assert fake.requests == [b'{"cmd":"stop"}\n'], fake.requests
 
 
+O6H_AUTH_CASES = ["uid_socket_control", "regular_file", "symlink_to_live_socket",
+                  "other_owner_injected"]
+
+
+def _inject_other_owner(monkeypatch: pytest.MonkeyPatch, path: Path) -> list[str]:
+    """In-process input injection (branch-level evidence, not a real different-uid object):
+    `os.lstat(path)` reports the real result with st_uid + 1."""
+    real = os.lstat
+    seen: list[str] = []
+
+    def fake(p: Any, *a: Any, **k: Any) -> os.stat_result:
+        st = real(p, *a, **k)
+        if os.fspath(p) != os.fspath(path):
+            return st
+        seen.append(os.fspath(p))
+        fields = list(st[:10])
+        fields[4] = st.st_uid + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", fake)
+    return seen
+
+
+@pytest.mark.parametrize("case", O6H_AUTH_CASES)
+def test_cpo_o6h_client_socket_authority(pg: s.PgCluster, tmp_path: Path, case: str,
+                                         monkeypatch: pytest.MonkeyPatch,
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """O6h socket authority (Codex CPO-R3; client against fakes, no vbc_serve). A test holder
+    holds the lock (lifespan `fake`). The client examines the socket path with `os.lstat` and
+    connects only to the effective uid's AF_UNIX socket:
+    - uid_socket_control (positive control): a uid-owned fake socket answering stopping, holder
+      frees the lock 1 s after the request -> STOPPED (0), reply stopping, one connection;
+    - regular_file: a regular file at the path -> UNREACHABLE (6), reply null, the file unchanged
+      (inode, content);
+    - symlink_to_live_socket: a symlink at the path to a LIVE uid-owned fake socket elsewhere ->
+      UNREACHABLE (6), reply null, the fake records 0 connections, the symlink kept;
+    - other_owner_injected: a live fake socket at the path whose `os.lstat` reports another uid
+      (in-process `vbc_ops.main(["stop"])`, injected) -> UNREACHABLE (6), reply null, 0
+      connections, the socket kept."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    rd = Path(env["VBC_RUN_DIR"])
+    path = c.socket_path(rd)
+    holder = _LockHolder(rd, "fake")
+    fake = None
+    try:
+        if case == "uid_socket_control":
+            fake = _FakeServer(path, "stopping", on_request=lambda: holder.release_later(1.0))
+        elif case == "regular_file":
+            path.write_text("not a socket\n")
+            os.chmod(path, 0o600)
+        elif case == "symlink_to_live_socket":
+            elsewhere = tmp_path / "elsewhere.sock"
+            fake = _FakeServer(elsewhere, "stopping")
+            os.symlink(elsewhere, path)
+        else:
+            fake = _FakeServer(path, "stopping")
+        before = os.lstat(path)
+        if case == "other_owner_injected":
+            seen = _inject_other_owner(monkeypatch, path)
+            rc = vo.main(["stop"], environ=env)
+            monkeypatch.undo()
+            text = capsys.readouterr().out
+            assert seen, "the client never examined the socket path with os.lstat"
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            assert len(lines) == 1, text
+            out, msg = json.loads(lines[0]), text
+        else:
+            run = c.ops_cli(env, "stop", timeout=120)
+            rc, msg = run.rc, c.cli_msg(run)
+            out = run.json_line() if run.stdout.strip() else {}
+    finally:
+        if fake is not None:
+            fake.close()
+        holder.release()
+    if case == "uid_socket_control":
+        assert (rc, out.get("result"), out.get("reply")) == (vo.EXIT_STOPPED, "STOPPED",
+                                                             "stopping"), msg
+        assert fake is not None and fake.connections == 1, fake and fake.requests
+        return
+    assert (rc, out.get("result"), out.get("reply")) == (vo.EXIT_UNREACHABLE, "UNREACHABLE",
+                                                         None), msg
+    after = os.lstat(path)
+    assert (after.st_ino, stat.S_IFMT(after.st_mode)) == (before.st_ino,
+                                                          stat.S_IFMT(before.st_mode))
+    if case == "regular_file":
+        assert path.read_text() == "not a socket\n"
+    else:
+        assert fake is not None and fake.connections == 0, ("the client connected", fake.requests)
+
+
 # ======================================================================================== O7
 
 RUNBOOK = s.SRC.parent.parent / "documentation" / "vbc-runbook.md"
@@ -452,7 +550,12 @@ def test_cpo_o7_runbook_exec_blocks(pg: s.PgCluster, tmp_path: Path) -> None:
     0. The exec sequence starts a server (the run-dir lock is held after some block), asks
     health and status through vbc_ops, and stops it: at the end the lock is free, K_V is free
     and no named backend remains. `vbc-manual` blocks (the Vapi detach, the manual escalation)
-    are never given to the executor: the executed texts are exactly the exec blocks."""
+    are never given to the executor: the executed texts are exactly the exec blocks.
+    Outcomes are checked from the JSON lines the blocks print (Codex CPO-R4 green obligation):
+    a health value with every count 0, a status reply with state RUNNING, and a stop line with
+    result STOPPED; a substring match on the block text alone is not enough. Cleanup is
+    row-owned: every block runs in its own session (process group) and the row kills every
+    such group in `finally`, so a server a block leaves behind cannot outlive the row."""
     assert RUNBOOK.is_file(), f"runbook missing: {RUNBOOK}"
     text = RUNBOOK.read_text()
     blocks = [(m.group(1), m.group(2)) for m in _FENCE.finditer(text)]
@@ -462,24 +565,42 @@ def test_cpo_o7_runbook_exec_blocks(pg: s.PgCluster, tmp_path: Path) -> None:
     env = {**w.vbc_env(inst, tmp_path), **c.src_env()}
     rd = Path(env["VBC_RUN_DIR"])
     executed: list[str] = []
+    printed: list[dict[str, Any]] = []
+    groups: list[int] = []
     lock_held_seen = False
-    for kind, body in blocks:
-        if kind != "vbc-exec":
-            continue
-        executed.append(body)
-        p = subprocess.run(["bash", "-euo", "pipefail", "-c", body], cwd=str(s.SRC.parent),
-                           env=env, capture_output=True, text=True, timeout=300)
-        assert p.returncode == 0, (body, p.returncode, p.stdout[-1500:], p.stderr[-1500:])
-        lock_held_seen = lock_held_seen or not w.lock_free(rd)
-    assert executed == [b for k, b in blocks if k == "vbc-exec"]
-    assert not {b for k, b in blocks if k == "vbc-manual"} & set(executed)
-    assert lock_held_seen, "no vbc-exec block started a server"
-    assert any("vbc_ops health" in b for b in executed)
-    assert any("vbc_ops status" in b for b in executed)
-    assert any("vbc_ops stop" in b for b in executed)
-    w.until(lambda: w.lock_free(rd), 30, "lock free after the runbook")
-    assert w.k_v_free(inst)
-    assert w.named_backends(inst) == [], w.named_backends(inst)
+    try:
+        for kind, body in blocks:
+            if kind != "vbc-exec":
+                continue
+            executed.append(body)
+            proc = subprocess.Popen(["bash", "-euo", "pipefail", "-c", body],
+                                    cwd=str(s.SRC.parent), env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+            groups.append(proc.pid)
+            out, err = proc.communicate(timeout=300)
+            assert proc.returncode == 0, (body, proc.returncode, out[-1500:], err[-1500:])
+            for line in out.splitlines():
+                with contextlib.suppress(ValueError):
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        printed.append(value)
+            lock_held_seen = lock_held_seen or not w.lock_free(rd)
+        assert executed == [b for k, b in blocks if k == "vbc-exec"]
+        assert not {b for k, b in blocks if k == "vbc-manual"} & set(executed)
+        assert lock_held_seen, "no vbc-exec block started a server"
+        assert any(set(vo.COUNT_KEYS) <= v.keys() and all(v[k] == 0 for k in vo.COUNT_KEYS)
+                   for v in printed), ("no clean health value printed", printed)
+        assert any(v.get("state") == "RUNNING" and "lifespan" in v for v in printed), \
+            ("no status reply with state RUNNING printed", printed)
+        assert any(v.get("result") == "STOPPED" for v in printed), \
+            ("no stop result STOPPED printed", printed)
+        w.until(lambda: w.lock_free(rd), 30, "lock free after the runbook")
+        assert w.k_v_free(inst)
+        assert w.named_backends(inst) == [], w.named_backends(inst)
+    finally:
+        for pgid in groups:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signal.SIGKILL)
 
 
 # ======================================================================================== E1
