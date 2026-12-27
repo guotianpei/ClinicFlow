@@ -32,6 +32,10 @@ Green-prep details (where the design is silent):
   same clinic scope as the op). A read_canonical answer that is not an UNRESOLVED op with its
   staff item, an unparsable canonical, or an unknown / failed inner list is "UNKNOWN" with no
   reconcile call. A reconcile refusal from the gateway propagates (it is not "UNKNOWN").
+- vbc G-OPS CP-O: a read_canonical refused P0002 `VBC_NOT_FOUND` (no such op in this clinic) is
+  "UNKNOWN" with no reconcile call; any other read error propagates. `between_ops` (optional) is
+  awaited right after read_canonical returned, before the inner list (the control host's
+  `reconcile.between_ops` pause).
 - A7: when the inner `book` raises, the staged `book` still discards it, closes the attribution
   latch and returns `BookRaw(TIMEOUT)` (`book_error` records it: the attempt is inconclusive,
   C4s).
@@ -116,6 +120,11 @@ class StagedAdapter:
         self._a7_armed = True
 
     @property
+    def a7_armed(self) -> bool:
+        """True while `arm_a7` waits for the next `book` (vbc G-OPS CP-O status latch)."""
+        return self._a7_armed
+
+    @property
     def attribution_closed(self) -> bool:
         return self._attribution_closed
 
@@ -130,6 +139,11 @@ class StagedAdapter:
     def book_held(self) -> bool:
         """True while an A6b hold is in force."""
         return self._book_held
+
+    @property
+    def book_pending(self) -> bool:
+        """True while an A6b hold is armed and the next `book` has not consumed it (CP-O)."""
+        return self._book_gate is not None
 
     # --- the staged methods ----------------------------------------------------------------------
 
@@ -295,9 +309,19 @@ class ControlledTestService(VbcService):
     def _now(self) -> str:
         return self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-    async def reconcile(self, *, clinic_id: str, op_id: str, probe_record_id: str) -> str:
-        read = await self.control_gateways.call("m05_vbc_read_canonical", {
-            "clinic_id": clinic_id, "op_id": op_id, "now": self._now()})
+    async def reconcile(self, *, clinic_id: str, op_id: str, probe_record_id: str,
+                        between_ops: Callable[[], Awaitable[None]] | None = None) -> str:
+        from haloflow.synthetic.vb_runtime import GatewayError
+
+        try:
+            read = await self.control_gateways.call("m05_vbc_read_canonical", {
+                "clinic_id": clinic_id, "op_id": op_id, "now": self._now()})
+        except GatewayError as error:
+            if (error.sqlstate, error.message) == ("P0002", "VBC_NOT_FOUND"):
+                return "UNKNOWN"          # no such op of this clinic: no evidence (CP-O)
+            raise
+        if between_ops is not None:
+            await between_ops()
         canon = _canonical_of(read.get("canonical"))
         binding = _binding_of(clinic_id, read.get("binding"))
         item_id = read.get("item_id")

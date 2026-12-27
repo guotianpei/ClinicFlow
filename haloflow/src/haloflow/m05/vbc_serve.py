@@ -176,7 +176,8 @@ def _finish(app: Any, error: BaseException | None) -> int:
         if kind == "refused":
             print(f"vbc_serve: refused: {code}", file=sys.stderr)
             return EXIT_REFUSED
-        print("vbc_serve: failed: start", file=sys.stderr)
+        # CP-O: a failed start with a code (CONTROL_START_FAILED) names it
+        print("vbc_serve: failed: start" + ("" if code is None else f" {code}"), file=sys.stderr)
         return vbc_runtime.EXIT_START_FAILED
     if error is not None:           # e.g. the listener bind failed after a drained lifespan
         print("vbc_serve: failed: start", file=sys.stderr)

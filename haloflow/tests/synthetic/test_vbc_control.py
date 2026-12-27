@@ -723,7 +723,7 @@ def test_cpo_o6b2_hold_never_released_is_terminal(pg: s.PgCluster, tmp_path: Pat
     assert r2.rc in (vo.EXIT_STOPPED, vo.EXIT_STOPPED_UNCONFIRMED), c.cli_msg(r2)
     again = c.boot(inst, tmp_path, "restart", controlled=True, env=b.env)
     assert c.reconciliations(inst) == [], c.reconciliations(inst)
-    assert [r[0] for r in w.ops(inst)] == [op]
+    assert [str(r[0]) for r in w.ops(inst)] == [op]   # A-O3: `w.ops` returns uuid.UUID
     w.signal_stop(again.sv)
 
 

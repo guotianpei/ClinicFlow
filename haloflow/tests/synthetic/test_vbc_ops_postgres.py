@@ -98,8 +98,12 @@ def test_cpo_o3_a7_reconcile_linked(pg: s.PgCluster, tmp_path: Path) -> None:
     w.drive_to_offers(b.sv.port, inst, call_id)
     reads0 = len(c.sim_reads(b.sv))
     code, reply = w.post(b.sv.port, w.tool_calls(call_id, ("tc-book", "book", {"option": 1})))
-    assert code == 200 and w.result_text(reply, "tc-book") == w.UNRESOLVED_TEXT, reply
-    [(op, state, _ref, _o)] = w.ops(inst)
+    # CP-O amendment A-O2: VB1's unresolved sentence then its staff callback sentence (as CP-R
+    # W8(d)): the prefix and no booking sentence; the stored reply must equal what was heard
+    heard = w.result_text(reply, "tc-book") if code == 200 else ""
+    assert heard.startswith(w.UNRESOLVED_TEXT) and w.BOOKED_PREFIX not in heard, reply
+    [(op_uuid, state, _ref, _o)] = w.ops(inst)
+    op = str(op_uuid)        # CP-O amendment A-O3: `w.ops` returns a uuid.UUID (argv needs text)
     assert state == "UNRESOLVED"
     assert len(c.sim_reads(b.sv)) == reads0, c.sim_reads(b.sv)[reads0:]
     [(item, _reason, _row)] = c.items_of(inst, op)
@@ -121,7 +125,7 @@ def test_cpo_o3_a7_reconcile_linked(pg: s.PgCluster, tmp_path: Path) -> None:
     assert lists and all(e.mono > released for e in lists), lists
     assert b.sv.trace().count("sim.book") == 1
     assert w.w11_obligation(inst, op, item, sid) == obligation
-    assert w.ledger_reply(inst, call_id, "tc-book") == w.UNRESOLVED_TEXT
+    assert w.ledger_reply(inst, call_id, "tc-book") == heard
     w.signal_stop(b.sv)
 
 

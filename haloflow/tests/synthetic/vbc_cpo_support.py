@@ -471,7 +471,10 @@ def a7_unresolved(b: Booted) -> tuple[str, str]:
     reads_before = len(sim_reads(b.sv))
     code, reply = w.post(b.sv.port, w.tool_calls(call_id, ("tc-book", "book", {"option": 1})))
     assert code == 200, (code, reply)
-    assert w.result_text(reply, "tc-book") == w.UNRESOLVED_TEXT, reply
+    # CP-O amendment A-O2: the caller result is VB1's unresolved sentence followed by its staff
+    # callback sentence (as CP-R W8(d) checks): the prefix, never a booking sentence
+    heard = w.result_text(reply, "tc-book")
+    assert heard.startswith(w.UNRESOLVED_TEXT) and w.BOOKED_PREFIX not in heard, reply
     [(op, state, _ref, _origin)] = w.ops(b.inst)
     assert state == "UNRESOLVED", w.ops(b.inst)
     assert len(items_of(b.inst, op)) == 1, items_of(b.inst, op)

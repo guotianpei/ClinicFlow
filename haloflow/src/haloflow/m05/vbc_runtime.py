@@ -6,9 +6,12 @@ CP-R green: the contract below was frozen by the CP-R red tests (Codex ACCEPT b2
 `tests/m05/test_vbc_serve.py`).
 
 Governing: plan claude_vbc-gwire-gops-plan-v1r3-2026-12-24.md sections 1.3, 4, 5 and 6 (W-R1);
-Codex ALIGN 2dab45a3. CP-R ships NO control host (no socket, no ControlHost, no
-`vbc_control_close`, no socket subcommand): `construct_app` serves the listener and the
-lifecycle only.
+Codex ALIGN 2dab45a3. CP-R shipped no control host. vbc G-OPS CP-O (frozen by the CP-O red
+tests, Codex ACCEPT b64dae00 at 26c386c) adds it: the lifespan starts `vbc_control.ControlHost`
+only after `lc.start()` returned and the lifecycle is RUNNING; a failed start requests the stop
+`CONTROL_START_FAILED`, awaits it and re-raises (`vbc_serve: failed: start CONTROL_START_FAILED`,
+exit 1); after STOPPED the lifespan awaits `host.aclose()`; the extension adds the voice task
+`vbc_control_close` (D2: `host.close_acceptance()`), so `voice.tasks` is the seven loops plus it.
 
 Contract (frozen by the CP-R red tests):
 - `load_config(environ) -> VbcConfig` reads the vbc variables ONCE, before any database or
@@ -126,6 +129,10 @@ SUPERVISE_S: Final = 0.05
 #: the stop reasons this module issues
 SIGNAL_REASON: Final = "SIGNAL"
 LIFESPAN_REASON: Final = "LIFESPAN"
+#: vbc G-OPS CP-O (plan 1.5): the voice task that closes the control acceptance at D2, and its
+#: run_loop cadence (pacing only; the step returns once `voice.stop` is set)
+CONTROL_CLOSE_TASK: Final = "vbc_control_close"
+CONTROL_CLOSE_S: Final = 1.0
 
 _UUID_RE: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                              re.ASCII)
@@ -335,6 +342,9 @@ class VbcVoiceExtension:
         self.gateways: VbcCatalogGateways | None = None
         self.service: Any = None
         self.staged: Any = None
+        #: CP-O: the control host, set by the lifespan once it started (after RUNNING)
+        self.host: Any = None
+        self._voice_stop: asyncio.Event | None = None
 
     def wrap_adapter(self, tainted: Any) -> Any:
         if self.mode == "normal":
@@ -376,7 +386,28 @@ class VbcVoiceExtension:
         steps: dict[str, Callable[[], Awaitable[Any]]] = {
             "vbc_end": translator.end_sweep, "vbc_idle": translator.idle_sweep,
             "vbc_recovery": translator.recovery_sweep}
-        return {name: (steps[name], LOOP_CADENCE_S[name]) for name in LOOP_CADENCE_S}
+        loops = {name: (steps[name], LOOP_CADENCE_S[name]) for name in LOOP_CADENCE_S}
+        self._voice_stop = voice.stop
+        loops[CONTROL_CLOSE_TASK] = (self.control_close, CONTROL_CLOSE_S)
+        return loops
+
+    async def control_close(self) -> None:
+        """CP-O `vbc_control_close` (plan 1.5, row 12): awaits `voice.stop` (VoiceStop sets it
+        first), then the test pause `close.before_acceptance`, then `host.close_acceptance()`,
+        which runs even if VoiceStop's grace cancels the pause; returns at once."""
+        from haloflow.m05 import vbc_control
+
+        assert self._voice_stop is not None
+        await self._voice_stop.wait()
+        host = self.host
+        if host is None:
+            return
+        try:
+            pause = vbc_control.COMMAND_PAUSE
+            if pause is not None:
+                await pause("close.before_acceptance")
+        finally:
+            host.close_acceptance()
 
 
 # --------------------------------------------------------------------------- run-dir lock
@@ -438,8 +469,13 @@ class RunDirLock:
 # --------------------------------------------------------------------------- application
 
 def outcome_of(error: BaseException) -> tuple[str, str | None]:
-    """A start failure as ("refused", code) or ("failed", None)."""
+    """A start failure as ("refused", code), ("failed", CONTROL_START_FAILED) for a control host
+    that could not start (CP-O), or ("failed", None)."""
+    from haloflow.m05.vbc_control import ControlStartFailed
     from haloflow.synthetic.errors import SyntheticRefused
+
+    if isinstance(error, ControlStartFailed):
+        return ("failed", error.code)
 
     if isinstance(error, VbcConfigRefused):
         return ("refused", error.code)
@@ -500,6 +536,26 @@ def signal_stop(app: Any, server: Any) -> None:
         loop.call_soon_threadsafe(lc.request_stop, SIGNAL_REASON)
 
 
+async def _start_host(app: Any, lc: Any, extension: VbcVoiceExtension, config: VbcConfig,
+                      plan: Any) -> Any:
+    """CP-O plan 1.5 "Start" / "Failed start": the control host after RUNNING. A failure
+    requests the stop `CONTROL_START_FAILED` (the lifespan's `finally` then awaits it) and
+    re-raises; the host removed only a socket it created."""
+    from haloflow.m05 import vbc_control
+
+    host = vbc_control.ControlHost(lc, run_dir=config.run_dir,
+                                   server_ref=lambda: app.state.vbc_server,
+                                   service=extension.service,
+                                   controlled=plan.mode == "controlled")
+    try:
+        await host.start()
+    except BaseException:
+        lc.request_stop(vbc_control.START_FAILED_REASON)
+        raise
+    extension.host = host
+    return host
+
+
 def build_app(plan: Any, environ: Mapping[str, str]) -> Any:
     """`vbc_serve.construct_app`: configuration first (no I/O beyond the two files and the run
     directory), then the lifecycle, the extension and the listener with the vbc lifespan."""
@@ -539,11 +595,14 @@ def build_app(plan: Any, environ: Mapping[str, str]) -> Any:
             # `finally` releases the lock. A failure before serving keeps its start outcome.
             supervisor: asyncio.Task[None] | None = None
             serving = False
+            host: Any = None
             try:
                 lock.write({"lifespan": lc.voice.lifespan, "pid": os.getpid(),
                             "mode": plan.mode})
                 if app.state.vbc_signalled:            # a signal that came before RUNNING
                     lc.request_stop(SIGNAL_REASON)
+                if lc.state == "RUNNING":              # CP-O plan 1.5: never during STARTING
+                    host = await _start_host(app, lc, extension, config, plan)
                 supervisor = asyncio.get_running_loop().create_task(_supervise(app, lc))
                 serving = True
                 yield
@@ -556,6 +615,8 @@ def build_app(plan: Any, environ: Mapping[str, str]) -> Any:
                     supervisor.cancel()
                 lc.request_stop(LIFESPAN_REASON)
                 app.state.vbc_result = await lc.wait_stopped()
+                if host is not None:                   # X: after STOPPED (plan 1.5)
+                    await host.aclose()
         except VbcConfigRefused as error:
             app.state.vbc_outcome = outcome_of(error)
             raise

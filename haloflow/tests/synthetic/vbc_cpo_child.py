@@ -289,9 +289,28 @@ def main() -> None:
                 spec = json.loads(dup.read_text())
 
                 def external(spec: dict[str, Any] = spec) -> None:
-                    appt = sims[0].external_book(spec["clinic_id"], spec["slot_ref"],
-                                                 spec["patient_ref"])
-                    note("sim.external_book", appointment_ref=appt.appointment_ref)
+                    # CP-O amendment A-O4: the A7 booking already holds this slot, and
+                    # `external_book` enforces one active booking per slot (RuntimeError, so
+                    # the note never fired). A second record that R10 matches must carry the
+                    # same slot attributes, so the seam places a copy of the existing active
+                    # record under a new ref (a vendor double-booking); with no such record
+                    # it books the slot as before.
+                    import dataclasses
+                    sim = sims[0]
+                    clinic = sim.clinics[spec["clinic_id"]]
+                    slot = clinic.slots[spec["slot_ref"]]
+                    held = [a for a in clinic.appointments.values()
+                            if a.status == "active" and a.patient_ref == spec["patient_ref"]
+                            and (a.start_utc, a.department_id, a.provider_id)
+                            == (slot.start_utc, slot.department_id, slot.provider_id)]
+                    if held:
+                        ref = f"{held[0].appointment_ref}-DUP"
+                        clinic.appointments[ref] = dataclasses.replace(
+                            held[0], appointment_ref=ref, correlation_ref=None)
+                    else:
+                        ref = sim.external_book(spec["clinic_id"], spec["slot_ref"],
+                                                spec["patient_ref"]).appointment_ref
+                    note("sim.external_book", appointment_ref=ref, duplicate=bool(held))
                 loop.call_soon_threadsafe(external)
             if cpo.get("loop_block") and not blocked and (bar / "block").exists():
                 blocked = True

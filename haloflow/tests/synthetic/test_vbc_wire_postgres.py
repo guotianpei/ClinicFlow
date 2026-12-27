@@ -1318,6 +1318,10 @@ def test_vbc_w6_normal_mode_end_to_end_over_http(pg: s.PgCluster, tmp_path: Path
 
 W7_LOOPS: Final = ("recover", "abandon", "handoff", "late", "vbc_end", "vbc_idle",
                    "vbc_recovery")
+#: CP-O amendment A-O1 (plan v1r3 1.3 row 12 / 1.5): CP-O adds the voice task
+#: `vbc_control_close` (D2 closes the control acceptance), so `voice.tasks` is the seven loops
+#: plus it. W7_LOOPS stays the seven loops with a database effect (W7 is parametrized by it).
+VOICE_TASKS: Final = (*W7_LOOPS, "vbc_control_close")
 PATIENT: Final = "P-SYN-1"                  # vb_fixtures P1
 PROVIDER: Final = "PR-SYN-1"
 DEPARTMENT: Final = "D-SYN"
@@ -1489,7 +1493,7 @@ def test_vbc_w7_each_loop_has_its_database_effect(pg: s.PgCluster, tmp_path: Pat
     _m("haloflow.m05.vbc_runtime").VOICE_CLOCK = lambda: t0
     with running_app(vbc_env(inst, tmp_path)) as (app, _client):
         voice = app.state.lifecycle.voice
-        assert sorted(voice.tasks) == sorted(W7_LOOPS), sorted(voice.tasks)
+        assert sorted(voice.tasks) == sorted(VOICE_TASKS), sorted(voice.tasks)
         until(effect, 30, f"{loop} effect")
 
 
@@ -1875,7 +1879,7 @@ def test_vbc_w10_normal_mode_has_no_controlled_path(pg: s.PgCluster, tmp_path: P
             probe["recovery_adapter"], probe["sweepers_adapter"]) \
         == ("TaintedAdapter", "VbcService", "TaintedAdapter", "TaintedAdapter", "TaintedAdapter")
     assert f"{APP}/v{la}/ctl" in probe["owned"], probe["owned"]
-    assert sorted(probe["tasks"]) == sorted(W7_LOOPS)
+    assert sorted(probe["tasks"]) == sorted(VOICE_TASKS)
     assert [n for n in named_backends(inst) if n.endswith("/ctl")] == []
     import psycopg
 
