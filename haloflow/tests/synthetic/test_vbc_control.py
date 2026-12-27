@@ -631,7 +631,8 @@ def _command_survived(b: c.Booted, rel: c.Event, op: str, probe: str,
     creates = [e for e in c.events(b.sv, "ctl.cmd.create") if e.info.get("cmd") == "reconcile"]
     assert len(creates) == 1, creates
     task = creates[0].info["task"]
-    done = [e for e in c.events(b.sv, "ctl.cmd.done") if e.info.get("task") == task]
+    done = [e for e in c.events(b.sv, "ctl.cmd.done")     # A-O5: id() reuse; after its create
+            if e.info.get("task") == task and e.mono >= creates[0].mono]
     assert len(done) == 1 and done[0].info.get("cancelled") is False \
         and done[0].info.get("outcome") == "ok", done
     assert c.first(b.sv, "cpause-reconcile.between_ops#1 cancelled") is None
@@ -764,11 +765,13 @@ def test_cpo_o6b3_disconnect_keeps_command_and_count(pg: s.PgCluster, tmp_path: 
         ended = w.until(lambda: _conn_closed(b.sv, conn_task, after=conn_read.mono), 10,
                         "connection task ended")
         assert ended.info.get("cancelled") is True, ended
-        [cmd_task] = [e.info["task"] for e in c.events(b.sv, "ctl.cmd.create")
-                      if e.info.get("cmd") == "reconcile"]
+        [create] = [e for e in c.events(b.sv, "ctl.cmd.create")
+                    if e.info.get("cmd") == "reconcile"]
+        cmd_task = create.info["task"]
         assert cmd_task != conn_task                  # the command is its own task
-        assert [e for e in c.events(b.sv, "ctl.cmd.done")
-                if e.info.get("task") == cmd_task] == []   # still pending after the conn ended
+        assert [e for e in c.events(b.sv, "ctl.cmd.done")   # A-O5: only after its own create
+                if e.info.get("task") == cmd_task
+                and e.mono >= create.mono] == []      # still pending after the conn ended
     p2 = c.ops_cli_bg(b.env, "stop")
     c.wait_event(b.sv, "ctl.stop.accepted", 30)
     if variant == "server_cancel":
