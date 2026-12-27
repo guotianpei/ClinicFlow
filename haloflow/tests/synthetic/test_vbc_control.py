@@ -35,6 +35,7 @@ O3, O4, O5, O6h, O7 and E1 are in test_vbc_ops_postgres.py.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -254,7 +255,9 @@ def test_cpo_o1_stale_lock_and_stale_socket_taken_over(pg: s.PgCluster, tmp_path
     content = w.lock_content(rd)
     assert content is not None and content["lifespan"] == b.lifespan != "dead", content
     assert content["pid"] == b.sv.proc.pid, content
-    assert os.lstat(b.sock).st_ino != stale_ino
+    with contextlib.suppress(AssertionError):
+        w.until(lambda: os.lstat(b.sock).st_ino != stale_ino, 15, "stale socket replaced")
+    assert os.lstat(b.sock).st_ino != stale_ino, "the stale socket was not replaced by a live one"
     assert c.status(b.sock)["state"] == "RUNNING"
     run = c.ops_cli(b.env, "stop")
     assert run.rc == 0 and run.json_line()["result"] == "STOPPED", c.cli_msg(run)
@@ -1011,10 +1014,10 @@ def test_cpo_o6j_control_start_failure_after_running(pg: s.PgCluster, tmp_path: 
         os.chmod(rd, 0o500)
     try:
         (sv.bar / "unblock").touch()
-        w.until(lambda: sv.proc.poll() is not None or path.exists() and stat.S_ISSOCK(
-            os.lstat(path).st_mode), 120, "exit or socket")
-        assert sv.proc.poll() is not None, ("the server runs after a failed control start",
-                                           sv.out()[-1500:])
+        with contextlib.suppress(AssertionError):
+            w.until(lambda: sv.proc.poll() is not None, 60, "exit")
+        assert sv.proc.poll() is not None, ("the server still runs 60 s after the control"
+                                           " host could not start", sv.out()[-1500:])
     finally:
         os.chmod(rd, 0o700)
     _start_failed(sv, inst)

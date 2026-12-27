@@ -210,11 +210,19 @@ def reply_of(raw: bytes) -> dict[str, Any]:
     return dict(json.loads(lines[0]))
 
 
-def socket_ready(sv: w.Serve, timeout: float = 60) -> Path:
-    """The control socket exists while RUNNING (asserted after `sv.running()`)."""
+def socket_ready(sv: w.Serve, timeout: float = 15) -> Path:
+    """The control socket (an AF_UNIX socket) exists while RUNNING (asserted after
+    `sv.running()`; the host starts right after RUNNING, so 15 s is ample)."""
+    import stat
+
     p = socket_path(sv.rd)
-    w.until(lambda: p.exists() or sv.proc.poll() is not None, timeout, "control socket")
-    assert p.exists(), ("no control socket while RUNNING", sv.out()[-1500:])
+
+    def live() -> bool:
+        return (p.exists() and stat.S_ISSOCK(os.lstat(p).st_mode)) or sv.proc.poll() is not None
+    with contextlib.suppress(AssertionError):
+        w.until(live, timeout, "control socket")
+    assert p.exists() and stat.S_ISSOCK(os.lstat(p).st_mode), \
+        ("no control socket while RUNNING", sv.proc.poll(), sv.out()[-1500:])
     return p
 
 
