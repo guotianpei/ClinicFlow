@@ -29,13 +29,33 @@ Contract (green):
   connections still in the reader phase; never touches `commands`.
 - `aclose()` (X, after STOPPED): assert `commands` empty, cancel and join `connections` (JOIN_S),
   unlink the socket this host created.
+- Replies (one JSON line, keys exactly as listed):
+  - `status`: `{"state": "RUNNING"|"STOPPING", "mode": "normal"|"controlled", "lifespan": <L>}`;
+    controlled mode adds `"latches": {"a7_armed": bool, "attribution_closed": bool,
+    "book_held": bool, "a6b_pending": bool, "a6b_result": null|"END_RECORDED"|"INCONCLUSIVE"}`
+    (the staged state, read live from the service);
+  - `stop`: `{"stopping": true}`;
+  - `arm_a7`: `{"armed": "attribution_hold"}`; refused ALREADY_ARMED (armed) or
+    ATTRIBUTION_CLOSED (closed);
+  - `arm_a6b`: `{"armed": "book_hold", "call_id": <id>}`; refused HOLD_PENDING while a hold is
+    armed and not yet consumed, or in force;
+  - `release`: `{"released": "attribution_hold"}`; refused NOT_CLOSED when not closed;
+  - `reconcile`: `{"result": "LINKED"|"UNKNOWN"}`; refused ATTRIBUTION_CLOSED while closed;
+  - any refusal: `{"error": <code>}`; a command task that raised: `{"error": "FAILED"}`.
+- A refused request has no effect: no count taken, no command task, no staged-state change.
 
 Test seams (production calls them only when set; they observe, never decide):
-- `COMMAND_PAUSE(name)`, awaited at `"command.start"` (every effectful command task) and
-  `"reconcile.between_ops"` (after `/ctl` op 1 read_canonical, before the adapter list);
-- `TRACE(event, info)` at `conn.open`, `conn.reader_done`, `conn.close` (task id, cancelled),
-  `cmd.create`, `cmd.done` (task id, cancelled, outcome), `admission` (`taken` / `STOPPING` /
-  `BUSY`), `stop.accepted`, `acceptance.closed`, `host.started`, `host.closed`.
+- `COMMAND_PAUSE(name)`, awaited at `"command.start"` (every effectful command task),
+  `"reconcile.between_ops"` (after `/ctl` op 1 read_canonical, before the adapter list) and
+  `"close.before_acceptance"` (in the `vbc_control_close` voice task, after `voice.stop` is set
+  and before `close_acceptance()`; the D0-to-D2 barrier of Codex CPO-D5. If VoiceStop's grace
+  cancels the task there, `close_acceptance()` still runs before the cancellation propagates);
+- `TRACE(event, info)` at `conn.open` (`task`), `conn.reader_done` (`task`, `cmd`),
+  `conn.close` (`task`, `cancelled`), `cmd.create` (`task`, `cmd`), `cmd.done` (`task`,
+  `cancelled`, `outcome` = "ok" | "failed" | "cancelled"; emitted at the END of the
+  done-callback, after the slot is freed and `http_leave()` ran), `admission` (`outcome` =
+  "taken" | "STOPPING" | "BUSY", `cmd`), `stop.accepted`, `acceptance.closed`, `host.started`,
+  `host.closed`. `task` is `id()` of the asyncio task.
 """
 
 from __future__ import annotations

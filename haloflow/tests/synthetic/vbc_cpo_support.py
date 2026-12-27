@@ -218,6 +218,143 @@ def socket_ready(sv: w.Serve, timeout: float = 60) -> Path:
     return p
 
 
+CONTROLLED_ARGV: Final = ("--controlled-test",)
+OPERATOR_LINE: Final = "vbc_serve: stopped: drained RUNTIME_STOPPED OPERATOR_STOP"
+SNAP_TABLES: Final = ("m05_vb_operations", "m05_vb_items", "m05_vb_call_sessions",
+                      "m05_vb_offers", "m05_vbc_calls", "m05_vbc_tool_calls",
+                      "m05_vbc_reconciliations")
+
+
+@dataclass
+class Booted:
+    inst: Any
+    env: dict[str, str]
+    sv: w.Serve
+    lifespan: str
+    sock: Path
+
+
+def env_for(inst: Any, tmp_path: Path, *, controlled: bool) -> dict[str, str]:
+    return w.vbc_env(inst, tmp_path, **({"VBC_CONTROLLED_TEST": "1"} if controlled else {}))
+
+
+def boot(inst: Any, tmp_path: Path, name: str = "a", *, controlled: bool = False,
+         env: dict[str, str] | None = None, **kw: Any) -> Booted:
+    """A CP-O child on `inst`: origins checked, RUNNING, then the control socket exists (the
+    first CP-O witness of most rows)."""
+    env = env_for(inst, tmp_path, controlled=controlled) if env is None else env
+    sv = cpo_serve(env, tmp_path, name, argv=CONTROLLED_ARGV if controlled else (), **kw)
+    assert_child_origin(sv)
+    la = sv.running()
+    return Booted(inst, env, sv, la, socket_ready(sv))
+
+
+def encode(obj: Any) -> bytes:
+    return json.dumps(obj, separators=(",", ":")).encode() + b"\n"
+
+
+def req(sock: Path, obj: Any, *, timeout: float = 10) -> dict[str, Any]:
+    """One request (an object, or exact bytes) -> its one reply line."""
+    data = obj if isinstance(obj, bytes) else encode(obj)
+    return reply_of(raw_request(sock, data, timeout=timeout))
+
+
+def status(sock: Path) -> dict[str, Any]:
+    return req(sock, {"cmd": "status"})
+
+
+def latches(sock: Path) -> dict[str, Any]:
+    st = status(sock)
+    assert st.get("mode") == "controlled", st
+    return dict(st["latches"])
+
+
+IDLE_LATCHES: Final = {"a7_armed": False, "attribution_closed": False, "book_held": False,
+                       "a6b_pending": False, "a6b_result": None}
+
+
+def snapshot(inst: Any) -> dict[str, list[str]]:
+    """Every row of the tables a control command could change (whole rows, as jsonb text)."""
+    import el4_support as e4
+
+    return {t: sorted(str(r[0]) for r in e4.q(inst, "SELECT to_jsonb(x)::text FROM {s}."
+                                                    + t + " AS x")) for t in SNAP_TABLES}
+
+
+def cli_msg(run: CliRun) -> str:
+    return f"rc={run.rc} stdout={run.stdout[-600:]!r} stderr={run.stderr[-1500:]!r}"
+
+
+def seed_unresolved(inst: Any) -> tuple[str, str, str]:
+    """W11's seed (FIXTURE, superuser, replica role): a PENDING_STAFF session with one
+    UNRESOLVED op of a foreign worker and its OPEN item; the simulator holds no appointment for
+    it (a reconcile finds 0 matches). Run after `e4.first_start`. Returns (op, item, session)."""
+    from datetime import UTC, datetime
+
+    t0 = datetime.now(UTC)
+    sid, stmt = w.vb1_session(inst, t0, "PENDING_STAFF", terminal=True)
+    op, op_stmts = w.vb1_op(sid, t0, "UNRESOLVED", lease_until=None)
+    item = str(uuid.uuid4())
+    w.admin_tx(inst, [stmt, *op_stmts,
+                      ("UPDATE {s}.m05_vb_call_sessions SET last_op_id = %s WHERE session_id = %s",
+                       (op, sid)),
+                      ("INSERT INTO {s}.m05_vb_items (item_id, clinic_id, session_id, reason,"
+                       " discriminator, op_id, created_at) VALUES (%s,%s,%s,"
+                       "'write_unconfirmed_ambiguous','',%s,%s)", (item, w.CLINIC, sid, op, t0))])
+    return op, item, sid
+
+
+def sim_reads(sv: w.Serve) -> list[Event]:
+    return [e for e in mtrace(sv) if e.name.startswith("sim.read ")]
+
+
+def items_of(inst: Any, op: str) -> list[tuple[Any, ...]]:
+    import el4_support as e4
+
+    return e4.q(inst, "SELECT t.item_id::text, t.reason, to_jsonb(t)::text"
+                      " FROM {s}.m05_vb_items AS t WHERE t.op_id = %s", (op,))
+
+
+def a7_unresolved(b: Booted) -> tuple[str, str]:
+    """O3 steps 1-2 through `vbc_ops` and the real listener, each asserted at its own step:
+    arm-a7; a book over HTTP is held by the attribution latch -> the caller hears
+    UNRESOLVED_TEXT, the op is UNRESOLVED with its item, the session PENDING_STAFF, exactly one
+    simulator write and NO inner read; then release-attribution. Returns (op, call_id)."""
+    import el4_support as e4
+
+    run = ops_cli(b.env, "arm-a7")
+    assert run.rc == 0, cli_msg(run)
+    assert run.json_line() == {"armed": "attribution_hold"}, cli_msg(run)
+    assert latches(b.sock)["a7_armed"] is True
+    call_id = str(uuid.uuid4())
+    w.drive_to_offers(b.sv.port, b.inst, call_id)
+    reads_before = len(sim_reads(b.sv))
+    code, reply = w.post(b.sv.port, w.tool_calls(call_id, ("tc-book", "book", {"option": 1})))
+    assert code == 200, (code, reply)
+    assert w.result_text(reply, "tc-book") == w.UNRESOLVED_TEXT, reply
+    [(op, state, _ref, _origin)] = w.ops(b.inst)
+    assert state == "UNRESOLVED", w.ops(b.inst)
+    assert len(items_of(b.inst, op)) == 1, items_of(b.inst, op)
+    [(_, _, _, _, sid)] = w.calls(b.inst, call_id)
+    assert e4.q(b.inst, "SELECT status FROM {s}.m05_vb_call_sessions WHERE session_id = %s",
+                (sid,)) == [("PENDING_STAFF",)]
+    assert b.sv.trace().count("sim.book") == 1
+    assert len(sim_reads(b.sv)) == reads_before, sim_reads(b.sv)[reads_before:]
+    assert latches(b.sock) == {**IDLE_LATCHES, "attribution_closed": True}
+    run = ops_cli(b.env, "release-attribution")
+    assert run.rc == 0, cli_msg(run)
+    assert run.json_line() == {"released": "attribution_hold"}, cli_msg(run)
+    assert latches(b.sock) == IDLE_LATCHES
+    return str(op), call_id
+
+
+def reconciliations(inst: Any) -> list[tuple[Any, ...]]:
+    import el4_support as e4
+
+    return e4.q(inst, "SELECT op_id::text, item_id::text, appointment_ref, probe_record_id"
+                      " FROM {s}.m05_vbc_reconciliations")
+
+
 class StatementLog:
     """Row-local PostgreSQL statement logging (CPO-D3)."""
 

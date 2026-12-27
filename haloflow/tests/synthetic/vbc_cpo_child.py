@@ -29,6 +29,11 @@ CP-O config (`cfg["cpo"]`):
   `voice.ops.pending` empty; O6d);
 - `cancel_conn`: true -> when `<bar>/cancel_conn` exists, every connection task of the control
   host that is awaiting a command is cancelled from the server side (O6b3).
+- `start_gate`: a path -> `vbc_serve.main` (so `plan_launch` and the lock) waits until it exists
+  (O1 competing starts);
+Always on (observational): `sim.read <method>` for every simulator read; `<bar>/sim_dup.json`
+(`{"clinic_id","slot_ref","patient_ref"}`) -> one `external_book` on the live simulator, noted
+`sim.external_book` (O3's two-match fixture: another appointment in the same slot).
 """
 
 from __future__ import annotations
@@ -210,13 +215,50 @@ def main() -> None:
 
         vbc_controlled.ControlledGateways.call = call  # type: ignore[method-assign]
 
+    sims: list[Any] = []
+
+    def wrap_sim() -> None:
+        """Observational: every simulator READ is noted (`sim.read <name>`), and the instance is
+        kept for the `sim_dup` trigger."""
+        from haloflow.synthetic.vb_scheduler_sim import VbSchedulerSim
+
+        original_sim_init = VbSchedulerSim.__init__
+
+        def sim_init(self: Any, *a: Any, **k: Any) -> None:
+            original_sim_init(self, *a, **k)
+            sims.append(self)
+
+        VbSchedulerSim.__init__ = sim_init  # type: ignore[method-assign]
+        for name in ("get_appointment", "list_patient_appointments", "read_slot"):
+            original = getattr(VbSchedulerSim, name)
+
+            async def read(self: Any, *a: Any, _o: Any = original, _n: str = name,
+                           **k: Any) -> Any:
+                note(f"sim.read {_n}")
+                return await _o(self, *a, **k)
+
+            setattr(VbSchedulerSim, name, read)
+
+    wrap_sim()
+
     def watcher() -> None:
         blocked = cancelled = False
+        dup_done = False
         while True:
             time.sleep(0.02)
             if not loops:
                 continue
             loop = loops[0]
+            dup = bar / "sim_dup.json"
+            if not dup_done and dup.exists() and sims:
+                dup_done = True
+                spec = json.loads(dup.read_text())
+
+                def external(spec: dict[str, Any] = spec) -> None:
+                    appt = sims[0].external_book(spec["clinic_id"], spec["slot_ref"],
+                                                 spec["patient_ref"])
+                    note("sim.external_book", appointment_ref=appt.appointment_ref)
+                loop.call_soon_threadsafe(external)
             if cpo.get("loop_block") and not blocked and (bar / "block").exists():
                 blocked = True
                 loop.call_soon_threadsafe(spin_until, bar / "unblock", "loopblock")
@@ -253,6 +295,8 @@ def main() -> None:
         wrap_gateway()
         threading.Thread(target=watcher, daemon=True).start()
         note("child.main", argv=argv)
+        if cpo.get("start_gate"):                    # O1: competing starts released together
+            spin_until(Path(cpo["start_gate"]), "startgate")
         return int(original_main(argv, environ=environ, **kw))
 
     vbc_serve.main = main_wrapped  # type: ignore[assignment]

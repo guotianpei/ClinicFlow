@@ -7,6 +7,25 @@ SKELETON below (`NotImplementedError("VBC CP-O skeleton")`); the stop client con
 v1r3 section 1.4 (one monotonic deadline; exits NOT_RUNNING 0, STOPPED 0, STOP_TIMEOUT 4,
 STOPPED_UNCONFIRMED 5, UNREACHABLE 6; vbc_ops never sends a signal).
 
+Socket subcommands (CP-O green contract; VBC_RUN_DIR names the run dir, its lock and socket):
+- Request mapping: status -> `{"cmd":"status"}`; stop -> `{"cmd":"stop"}`; arm-a7 ->
+  `{"cmd":"arm_a7"}`; arm-a6b --call-id X -> `{"cmd":"arm_a6b","call_id":X}`;
+  release-attribution -> `{"cmd":"release","latch":"attribution_hold"}`; reconcile --op-id X
+  --probe-record-id Y -> `{"cmd":"reconcile","op_id":X,"probe_record_id":Y}`. Wrong arguments:
+  `{"error":"USAGE",...}`, exit 2, nothing sent.
+- Every subcommand except stop: lock free at entry -> `{"error":"NOT_RUNNING","detail":[]}`, exit
+  2, nothing sent; socket missing or not a uid-owned socket, connect (CONNECT_S), send (SEND_S),
+  or no complete reply line within REPLY_S -> `{"error":"UNREACHABLE","detail":[<phase>]}`, exit
+  6 (detail `starting_or_wedged` when the lock is held and the socket is missing). The reply
+  bound is REPLY_S for status and COMMAND_REPLY_S for the effectful subcommands (a reconcile is
+  held across a stop for up to D3 + T_HTTP). Otherwise the server's reply line is printed
+  unchanged: exit 0, or 2 when it is `{"error": ...}`.
+- stop: ONE JSON line `{"result": R, "reply": P, "detail": [...], "elapsed_s": <float>}`, R in
+  NOT_RUNNING (0), STOPPED (0), STOP_TIMEOUT (4), STOPPED_UNCONFIRMED (5), UNREACHABLE (6); P is
+  `null` when nothing was sent, else "stopping", "none", "eof" or "malformed"; `elapsed_s` is
+  the client's own monotonic time from its start to the result. The probes use
+  HALOFLOW_SYNTHETIC_ADMIN_DSN and the lifespan read from the lock content at entry.
+
 `health`:
 1. Configuration first, with NO I/O: HALOFLOW_SYNTHETIC_ADMIN_DSN, HALOFLOW_SYNTHETIC_STATE,
    HALOFLOW_SYNTHETIC_DISPOSABLE and VBC_VAPI_ORG_ID must be present and non-empty (otherwise
@@ -51,6 +70,7 @@ SOCKET_SUBCOMMANDS: Final = ("status", "stop", "arm-a7", "arm-a6b", "release-att
 CONNECT_S: Final = 2.0
 SEND_S: Final = 1.0
 REPLY_S: Final = 5.0
+COMMAND_REPLY_S: Final = 30.0
 LOCK_WAIT_S: Final = 63.0          # start + 63 s: STOP_TIMEOUT (probes not run)
 STOP_DEADLINE_S: Final = 75.0      # the overall bound of the success path, probes included
 PROBE_CONNECT_S: Final = 5
