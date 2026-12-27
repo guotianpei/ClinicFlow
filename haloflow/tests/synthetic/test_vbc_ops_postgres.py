@@ -1,0 +1,520 @@
+"""vbc G-WIRE/G-OPS CP-O: `vbc_ops` operator rows on PostgreSQL 17 (A7, A6b, health, stop-client
+edges, runbook, end to end). SYNTHETIC ONLY. RED BY DESIGN (tests first; the production names
+are the CP-O skeleton `haloflow.m05.vbc_control` and the `vbc_ops` socket subcommands).
+
+Governing: plan claude_vbc-gwire-gops-plan-v1r3-2026-12-24.md sections 1.4, 6 and 7 (CP-O
+table: O3, O4, O5, O6h, O7, E1); design claude_vbc-gwire-cpo-red-design-v1-2026-12-27.md as
+revised by Codex 35ab5015 (finding-response map in the red packet). Children and the CLI as in
+test_vbc_control.py (`vbc_cpo_support`: `python -B -P`, PYTHONPATH = this worktree's source).
+
+Rows -> plan item:
+- cpo_o3_a7_reconcile_linked ......................... O3 (A7 through vbc_ops, LINKED)
+- cpo_o3_zero_matches_unknown ........................ O3 (0 matches -> UNKNOWN)
+- cpo_o3_two_matches_unknown ......................... O3 (2 matches -> UNKNOWN)
+- cpo_o4_a6b_held_until_end_recorded ................. O4
+- cpo_o4_a6b_deadline_inconclusive ................... O4 deadline
+- cpo_o4_a6b_lease_loss_fence_zero_writes ............ O4 lease loss
+- cpo_o5_health_with_server[running|sigstopped|stopped]  O5 (inherited CP-H behaviour; passes
+  at red, declared; the three server states are new evidence)
+- cpo_o6h_client_edges[*] ............................ O6h (fake servers, test lock holder)
+- cpo_o7_runbook_exec_blocks ......................... O7 (runbook missing at red)
+- cpo_e1_end_to_end .................................. E1
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import b2_support as s  # noqa: E402
+import el4_support as e4  # noqa: E402
+import pytest  # noqa: E402
+import test_vbc_profile_postgres as hp  # noqa: E402
+import test_vbc_wire_postgres as w  # noqa: E402
+import vbc_cpo_support as c  # noqa: E402
+
+from haloflow.m05 import vbc_control as vc  # noqa: E402
+from haloflow.m05 import vbc_ops as vo  # noqa: E402
+
+pytestmark = pytest.mark.postgres
+
+pg = w.pg
+_seams_reset = w._seams_reset
+_haloflow_loggers_enabled = w._haloflow_loggers_enabled
+
+COUNTS = ("ending_aged", "ending_since_unknown", "recovery_pending_aged")
+
+
+def _session_of(inst: Any, call_id: str) -> str:
+    [(_, _, _, _, sid)] = w.calls(inst, call_id)
+    return str(sid)
+
+
+def _offer_slot(inst: Any, op: str) -> str:
+    (slot,), = e4.q(inst, "SELECT slot_ref FROM {s}.m05_vb_offers WHERE consumed_by_op = %s",
+                    (op,))
+    return str(slot)
+
+
+# ======================================================================================== O3
+
+def test_cpo_o3_a7_reconcile_linked(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O3 (plan; Codex trace: an unresolved caller result and an OPEN staff obligation after
+    evidence linkage). Through `vbc_ops` on the real controlled service: arm-a7; the book is
+    held by the attribution latch (UNRESOLVED, item, PENDING_STAFF, UNRESOLVED_TEXT, no inner
+    read: `vbc_cpo_support.a7_unresolved`); reconcile is refused ATTRIBUTION_CLOSED while the
+    latch is closed; release; reconcile -> LINKED: exactly one evidence row (this op, the
+    simulator's appointment, the probe id), the independent list read happened after the
+    release, still one simulator write, the op, item and session rows unchanged (item OPEN,
+    caller result unresolved) and the stored caller reply unchanged."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    run = c.ops_cli(b.env, "arm-a7")
+    assert run.rc == 0 and run.json_line() == {"armed": vc.ATTRIBUTION_LATCH}, c.cli_msg(run)
+    call_id = str(uuid.uuid4())
+    w.drive_to_offers(b.sv.port, inst, call_id)
+    reads0 = len(c.sim_reads(b.sv))
+    code, reply = w.post(b.sv.port, w.tool_calls(call_id, ("tc-book", "book", {"option": 1})))
+    assert code == 200 and w.result_text(reply, "tc-book") == w.UNRESOLVED_TEXT, reply
+    [(op, state, _ref, _o)] = w.ops(inst)
+    assert state == "UNRESOLVED"
+    assert len(c.sim_reads(b.sv)) == reads0, c.sim_reads(b.sv)[reads0:]
+    [(item, _reason, _row)] = c.items_of(inst, op)
+    sid = _session_of(inst, call_id)
+    obligation = w.w11_obligation(inst, op, item, sid)
+    run = c.ops_cli(b.env, "reconcile", "--op-id", op, "--probe-record-id", "cpo-o3-early")
+    assert run.rc == vo.EXIT_REFUSED and run.json_line() == {"error": vc.ATTRIBUTION_CLOSED}, \
+        c.cli_msg(run)
+    assert c.reconciliations(inst) == []
+    run = c.ops_cli(b.env, "release-attribution")
+    assert run.rc == 0 and run.json_line() == {"released": vc.ATTRIBUTION_LATCH}, c.cli_msg(run)
+    released = time.monotonic()
+    run = c.ops_cli(b.env, "reconcile", "--op-id", op, "--probe-record-id", "cpo-o3")
+    assert run.rc == 0 and run.json_line() == {"result": "LINKED"}, c.cli_msg(run)
+    rows = c.reconciliations(inst)
+    assert len(rows) == 1 and (rows[0][0], rows[0][1], rows[0][3]) == (op, item, "cpo-o3"), rows
+    assert rows[0][2], rows
+    lists = [e for e in c.sim_reads(b.sv) if e.name == "sim.read list_patient_appointments"]
+    assert lists and all(e.mono > released for e in lists), lists
+    assert b.sv.trace().count("sim.book") == 1
+    assert w.w11_obligation(inst, op, item, sid) == obligation
+    assert w.ledger_reply(inst, call_id, "tc-book") == w.UNRESOLVED_TEXT
+    w.signal_stop(b.sv)
+
+
+def test_cpo_o3_zero_matches_unknown(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O3, 0 matches: a seeded UNRESOLVED op the simulator holds no appointment for. reconcile
+    -> UNKNOWN; no evidence row; op 2 (m05_vbc_reconcile) never issued; the obligation rows
+    unchanged."""
+    inst = w.vbc_install(pg, tmp_path)
+    e4.first_start(inst, w.VOICE_VBC)
+    op, item, sid = c.seed_unresolved(inst)
+    obligation = w.w11_obligation(inst, op, item, sid)
+    b = c.boot(inst, tmp_path, controlled=True)
+    run = c.ops_cli(b.env, "reconcile", "--op-id", op, "--probe-record-id", "cpo-o3-zero")
+    assert run.rc == 0 and run.json_line() == {"result": "UNKNOWN"}, c.cli_msg(run)
+    assert c.reconciliations(inst) == []
+    assert "m05_vbc_reconcile" not in [e.info.get("gateway") for e in c.events(b.sv, "gw.issue")]
+    assert w.w11_obligation(inst, op, item, sid) == obligation
+    w.signal_stop(b.sv)
+
+
+def test_cpo_o3_two_matches_unknown(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O3, 2 matches: after the A7 op, another appointment for the same patient in the same slot
+    is written into the live simulator (child seam `sim_dup`, an external booking). reconcile
+    -> UNKNOWN; no evidence row; op 2 never issued."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    op, _call = c.a7_unresolved(b)
+    (b.sv.bar / "sim_dup.json").write_text(json.dumps(
+        {"clinic_id": w.CLINIC, "slot_ref": _offer_slot(inst, op), "patient_ref": w.PATIENT}))
+    c.wait_event(b.sv, "sim.external_book", 10)
+    run = c.ops_cli(b.env, "reconcile", "--op-id", op, "--probe-record-id", "cpo-o3-two")
+    assert run.rc == 0 and run.json_line() == {"result": "UNKNOWN"}, c.cli_msg(run)
+    assert c.reconciliations(inst) == []
+    assert "m05_vbc_reconcile" not in [e.info.get("gateway") for e in c.events(b.sv, "gw.issue")]
+    w.signal_stop(b.sv)
+
+
+# ======================================================================================== O4
+
+def _a6b_armed(b: c.Booted) -> tuple[str, dict[str, Any], threading.Thread]:
+    """A call driven to offers, arm-a6b for it through vbc_ops, then the book posted in a thread
+    and observed HELD (latch book_held, no simulator write)."""
+    call_id = str(uuid.uuid4())
+    w.drive_to_offers(b.sv.port, b.inst, call_id)
+    run = c.ops_cli(b.env, "arm-a6b", "--call-id", call_id)
+    assert run.rc == 0 and run.json_line() == {"armed": "book_hold", "call_id": call_id}, \
+        c.cli_msg(run)
+    box: dict[str, Any] = {}
+    th = w.bg_post(box, "book", b.sv.port, w.tool_calls(call_id, ("tc-book", "book",
+                                                                  {"option": 1})))
+    w.until(lambda: c.latches(b.sock)["book_held"], 30, "A6b hold in force")
+    time.sleep(0.5)
+    assert "book" not in box and b.sv.trace().count("sim.book") == 0, box
+    return call_id, box, th
+
+
+def test_cpo_o4_a6b_held_until_end_recorded(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O4. The book is held until the call's binding is committed ENDED/END_RECORDED (a signed
+    status-update `ended` over HTTP): then a6b_result END_RECORDED, exactly one simulator write
+    after the end, the op VERIFIED and the caller hears the booking sentence."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    call_id, box, th = _a6b_armed(b)
+    code, _r = w.post(b.sv.port, w.message("status-update", call_id, status="ended"))
+    assert code == 200
+    th.join(30)
+    assert box.get("book", ("missing",))[:2] == ("reply", 200), box
+    assert c.latches(b.sock)["a6b_result"] == "END_RECORDED"
+    assert b.sv.trace().count("sim.book") == 1
+    [(_op, state, _ref, _o)] = w.ops(inst)
+    assert state == "VERIFIED", w.ops(inst)
+    assert w.result_text(box["book"][2], "tc-book").startswith(w.BOOKED_PREFIX), box
+    w.signal_stop(b.sv)
+
+
+def test_cpo_o4_a6b_deadline_inconclusive(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O4 deadline: no end signal; the hold lasts A6B_DEADLINE_S (10 s, the service clock is the
+    real clock in vbc_serve) and then releases with a6b_result INCONCLUSIVE; the booking
+    completes (one write, VERIFIED)."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    t_hold = time.monotonic()
+    _call, box, th = _a6b_armed(b)
+    th.join(60)
+    assert time.monotonic() - t_hold >= 10 - 1, time.monotonic() - t_hold
+    assert box.get("book", ("missing",))[:2] == ("reply", 200), box
+    assert c.latches(b.sock)["a6b_result"] == "INCONCLUSIVE"
+    assert b.sv.trace().count("sim.book") == 1
+    [(_op, state, _ref, _o)] = w.ops(inst)
+    assert state == "VERIFIED", w.ops(inst)
+    w.signal_stop(b.sv)
+
+
+def test_cpo_o4_a6b_lease_loss_fence_zero_writes(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O4 lease loss: during the hold the voice kv backend is terminated (K_V lost); the
+    server stops (lease lost). When the hold ends, the inner book meets the fence: zero
+    simulator writes, no op WRITTEN or VERIFIED, and the server exits non-zero."""
+    inst = w.vbc_install(pg, tmp_path)
+    b = c.boot(inst, tmp_path, controlled=True)
+    _call, box, th = _a6b_armed(b)
+    w.terminate(inst, f"{w.APP}/v{b.lifespan}/kv")
+    rc = b.sv.wait(120)
+    th.join(30)
+    assert rc != 0, (rc, b.sv.out()[-2000:])
+    assert "RUNTIME_LEASE_LOST" in b.sv.out(), b.sv.out()[-2000:]
+    assert b.sv.trace().count("sim.book") == 0, b.sv.trace()
+    assert [r[1] for r in w.ops(inst) if r[1] in ("WRITTEN", "VERIFIED")] == [], w.ops(inst)
+
+
+# ======================================================================================== O5
+
+def _unreachable_env(env: dict[str, str], pg: s.PgCluster) -> dict[str, str]:
+    import psycopg
+
+    parts = psycopg.conninfo.conninfo_to_dict(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"])
+    parts["port"] = str(w.free_port())
+    return {**env, "HALOFLOW_SYNTHETIC_ADMIN_DSN": psycopg.conninfo.make_conninfo(**parts)}
+
+
+def _health(env: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    run = c.ops_cli(env, "health", timeout=180)
+    return run.rc, run.json_line()
+
+
+@pytest.mark.parametrize("state", ["running", "sigstopped", "stopped"])
+def test_cpo_o5_health_with_server(pg: s.PgCluster, tmp_path: Path, state: str) -> None:
+    """O5 (inherited CP-H health; the server states are new evidence). With a vbc_serve child
+    RUNNING, SIGSTOPped, or stopped: health exits 0 with all counts 0; after one aged ENDING
+    call, one ENDING call without ending_since and one aged RECOVERY_PENDING row, it exits 3
+    with each count exactly 1; refused (malformed org) and unreachable (closed port) each exit
+    2; every result is ONE JSON line. SIGCONT is also sent in bounded cleanup."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    sv = c.cpo_serve(env, tmp_path, "a")
+    sv.running()
+    stopped = False
+    if state == "stopped":
+        w.signal_stop(sv)
+    elif state == "sigstopped":
+        os.kill(sv.proc.pid, signal.SIGSTOP)
+        stopped = True
+    try:
+        rc, value = _health(env)
+        assert rc == 0 and tuple(value[k] for k in COUNTS) == (0, 0, 0), (rc, value)
+        hp.call(inst, "ENDING", 700, org=w.ORG)
+        hp.call(inst, "ENDING", 5, org=w.ORG, replica=True)
+        hp.pending_tool(inst, 700, org=w.ORG)
+        rc, value = _health(env)
+        assert {k: value[k] for k in COUNTS} == dict.fromkeys(COUNTS, 1), value
+        assert rc == vo.EXIT_ADVISED, (rc, value)
+        rc, value = _health({**env, "VBC_VAPI_ORG_ID": "org-1"})
+        assert rc == vo.EXIT_REFUSED and value["error"] == "CONFIG_INVALID", (rc, value)
+        rc, value = _health(_unreachable_env(env, pg))
+        assert rc == vo.EXIT_REFUSED and "error" in value, (rc, value)
+    finally:
+        if stopped:
+            os.kill(sv.proc.pid, signal.SIGCONT)
+    if state != "stopped":
+        w.signal_stop(sv)
+
+
+# ======================================================================================= O6h
+
+class _FakeServer:
+    """A test AF_UNIX server at the control socket path: records every request it receives and
+    answers per `mode` ("malformed" -> a non-JSON line, "eof" -> closes without a reply,
+    "stopping" -> `{"stopping": true}`), then closes."""
+
+    def __init__(self, path: Path, mode: str, on_request: Any = None) -> None:
+        self.requests: list[bytes] = []
+        self.connections = 0
+        self._sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sk.bind(str(path))
+        self._sk.listen(4)
+        self._sk.settimeout(0.2)
+        self._mode = mode
+        self._on_request = on_request
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sk.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            with conn:
+                conn.settimeout(5)
+                data = b""
+                with contextlib.suppress(OSError):
+                    while not data.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                self.requests.append(data)
+                if self._mode == "malformed":
+                    conn.sendall(b"not json\n")
+                elif self._mode == "stopping":
+                    conn.sendall(b'{"stopping":true}\n')
+            if self._on_request is not None:
+                self._on_request()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sk.close()
+        self._th.join(5)
+
+
+class _LockHolder:
+    """A test process-side `flock LOCK_EX` on the run-dir lock, with stale-looking content of a
+    fake lifespan; `release_later(s)` frees it after `s` seconds."""
+
+    def __init__(self, rd: Path, lifespan: str) -> None:
+        self._fh = (rd / w.LOCK).open("a+")
+        os.chmod(rd / w.LOCK, 0o600)
+        fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._fh.truncate(0)
+        self._fh.write(json.dumps({"lifespan": lifespan, "pid": os.getpid(), "mode": "normal"}))
+        self._fh.flush()
+
+    def release(self) -> None:
+        if not self._fh.closed:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+
+    def release_later(self, delay: float) -> None:
+        threading.Timer(delay, self.release).start()
+
+
+@contextlib.contextmanager
+def _k_v_held(inst: Any) -> Iterator[None]:
+    k = s.mod("vb_runtime").K_V_CLASS
+    with inst.c.connect("postgres") as a:
+        (oid,), = a.execute("SELECT oid::int FROM pg_database WHERE datname = %s",
+                            (s.TARGET_DB,)).fetchall()
+        a.execute("SELECT pg_advisory_lock(%s, %s)", (k, oid))
+        yield
+
+
+@contextlib.contextmanager
+def _named_backend(inst: Any, name: str) -> Iterator[None]:
+    with inst.c.connect("postgres") as a:
+        a.execute("SELECT set_config('application_name', %s, false)", (name,))
+        yield
+
+
+O6H_CASES = ["socket_missing", "connect_refused", "malformed_then_free", "eof_then_free",
+             "db_down_at_probe", "k_v_held_at_probe", "backend_left_at_probe",
+             "lock_free_at_entry"]
+
+
+@pytest.mark.parametrize("case", O6H_CASES)
+def test_cpo_o6h_client_edges(pg: s.PgCluster, tmp_path: Path, case: str) -> None:
+    """O6h (plan; client against fakes, no vbc_serve). The run dir is valid; a test holder
+    holds the lock with the content of lifespan `fake` unless the case says otherwise.
+    - socket_missing: UNREACHABLE (6), reply null, detail starting_or_wedged;
+    - connect_refused: a socket file nobody listens on -> UNREACHABLE (6), reply null;
+    - malformed_then_free / eof_then_free: the fake receives exactly `{"cmd":"stop"}` + newline,
+      answers a malformed line / closes; the holder frees the lock 1 s later -> STOPPED, exit 0,
+      reply "malformed" / "eof";
+    - db_down_at_probe: reply stopping, lock freed, admin DSN on a closed port ->
+      STOPPED_UNCONFIRMED (5);
+    - k_v_held_at_probe / backend_left_at_probe: reply stopping, lock freed, but a test session
+      holds K_V / a backend named `vbc-serve/vfake/x` exists -> STOPPED_UNCONFIRMED (5);
+    - lock_free_at_entry: NOT_RUNNING (0), reply null, and the fake server (listening) records
+      no connection."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    rd = Path(env["VBC_RUN_DIR"])
+    path = c.socket_path(rd)
+    holder = None if case == "lock_free_at_entry" else _LockHolder(rd, "fake")
+    fake = None
+    stack = contextlib.ExitStack()
+    try:
+        if case == "connect_refused":
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+                sk.bind(str(path))
+        elif case != "socket_missing":
+            mode = {"malformed_then_free": "malformed", "eof_then_free": "eof"}.get(case,
+                                                                                    "stopping")
+            fake = _FakeServer(path, mode,
+                               on_request=(lambda: holder.release_later(1.0)) if holder else None)
+        if case == "db_down_at_probe":
+            env = _unreachable_env(env, pg)
+        elif case == "k_v_held_at_probe":
+            stack.enter_context(_k_v_held(inst))
+        elif case == "backend_left_at_probe":
+            stack.enter_context(_named_backend(inst, f"{w.APP}/vfake/x"))
+        run = c.ops_cli(env, "stop", timeout=120)
+    finally:
+        stack.close()
+        if fake is not None:
+            fake.close()
+        if holder is not None:
+            holder.release()
+    out = run.json_line() if run.stdout.strip() else {}
+    expected = {
+        "socket_missing": (vo.EXIT_UNREACHABLE, "UNREACHABLE", None),
+        "connect_refused": (vo.EXIT_UNREACHABLE, "UNREACHABLE", None),
+        "malformed_then_free": (vo.EXIT_STOPPED, "STOPPED", "malformed"),
+        "eof_then_free": (vo.EXIT_STOPPED, "STOPPED", "eof"),
+        "db_down_at_probe": (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED", "stopping"),
+        "k_v_held_at_probe": (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED", "stopping"),
+        "backend_left_at_probe": (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED",
+                                  "stopping"),
+        "lock_free_at_entry": (vo.EXIT_NOT_RUNNING, "NOT_RUNNING", None),
+    }[case]
+    assert (run.rc, out.get("result"), out.get("reply")) == expected, c.cli_msg(run)
+    if case == "socket_missing":
+        assert "starting_or_wedged" in out["detail"], out
+    if fake is not None:
+        if case == "lock_free_at_entry":
+            assert fake.connections == 0 and fake.requests == [], fake.requests
+        else:
+            assert fake.requests == [b'{"cmd":"stop"}\n'], fake.requests
+
+
+# ======================================================================================== O7
+
+RUNBOOK = s.SRC.parent.parent / "documentation" / "vbc-runbook.md"
+_FENCE = re.compile(r"^```(vbc-exec|vbc-manual)[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
+
+
+def test_cpo_o7_runbook_exec_blocks(pg: s.PgCluster, tmp_path: Path) -> None:
+    """O7. `documentation/vbc-runbook.md` exists; its fenced blocks are tagged `vbc-exec` or
+    `vbc-manual` (at least one of each). Every `vbc-exec` block runs, in document order, with
+    `bash -euo pipefail` from `haloflow/` on a synthetic voice-vbc install (the install's
+    variables and the vbc variables in the environment, VBC_RUN_DIR a fresh 0700 dir) and exits
+    0. The exec sequence starts a server (the run-dir lock is held after some block), asks
+    health and status through vbc_ops, and stops it: at the end the lock is free, K_V is free
+    and no named backend remains. `vbc-manual` blocks (the Vapi detach, the manual escalation)
+    are never given to the executor: the executed texts are exactly the exec blocks."""
+    assert RUNBOOK.is_file(), f"runbook missing: {RUNBOOK}"
+    text = RUNBOOK.read_text()
+    blocks = [(m.group(1), m.group(2)) for m in _FENCE.finditer(text)]
+    kinds = {k for k, _ in blocks}
+    assert kinds == {"vbc-exec", "vbc-manual"}, kinds
+    inst = w.vbc_install(pg, tmp_path)
+    env = {**w.vbc_env(inst, tmp_path), **c.src_env()}
+    rd = Path(env["VBC_RUN_DIR"])
+    executed: list[str] = []
+    lock_held_seen = False
+    for kind, body in blocks:
+        if kind != "vbc-exec":
+            continue
+        executed.append(body)
+        p = subprocess.run(["bash", "-euo", "pipefail", "-c", body], cwd=str(s.SRC.parent),
+                           env=env, capture_output=True, text=True, timeout=300)
+        assert p.returncode == 0, (body, p.returncode, p.stdout[-1500:], p.stderr[-1500:])
+        lock_held_seen = lock_held_seen or not w.lock_free(rd)
+    assert executed == [b for k, b in blocks if k == "vbc-exec"]
+    assert not {b for k, b in blocks if k == "vbc-manual"} & set(executed)
+    assert lock_held_seen, "no vbc-exec block started a server"
+    assert any("vbc_ops health" in b for b in executed)
+    assert any("vbc_ops status" in b for b in executed)
+    assert any("vbc_ops stop" in b for b in executed)
+    w.until(lambda: w.lock_free(rd), 30, "lock free after the runbook")
+    assert w.k_v_free(inst)
+    assert w.named_backends(inst) == [], w.named_backends(inst)
+
+
+# ======================================================================================== E1
+
+def test_cpo_e1_end_to_end(pg: s.PgCluster, tmp_path: Path) -> None:
+    """E1. provision (voice-vbc install), start, book (one write, VERIFIED), health 0; the booked
+    call made ENDING with ending_since 700 s ago (FIXTURE, superuser, replica role) -> health 3
+    (ending_aged 1); `vbc_ops stop` -> STOPPED; restart; recovery (the vbc_end sweep ends the
+    aged ENDING call) -> health 0 within 120 s; `vbc_ops stop` -> STOPPED; nothing left."""
+    inst = w.vbc_install(pg, tmp_path)
+    env = w.vbc_env(inst, tmp_path)
+    b = c.boot(inst, tmp_path, env=env)
+    call_id = str(uuid.uuid4())
+    w.drive_to_offers(b.sv.port, inst, call_id)
+    code, reply = w.post(b.sv.port, w.tool_calls(call_id, ("tc-book", "book", {"option": 1})))
+    assert code == 200 and w.result_text(reply, "tc-book").startswith(w.BOOKED_PREFIX), reply
+    [(_op, state, _ref, _o)] = w.ops(inst)
+    assert state == "VERIFIED"
+    rc, value = _health(env)
+    assert rc == 0, (rc, value)
+    hp.admin_session(inst, [(
+        "UPDATE {s}.m05_vbc_calls SET state = 'ENDING', end_kind = 'disconnect',"
+        " ending_since = clock_timestamp() - interval '700 seconds',"
+        " last_event_at = clock_timestamp() - interval '700 seconds',"
+        " updated_at = clock_timestamp() - interval '700 seconds'"
+        " WHERE call_id = %s", (call_id,))], replica=True)
+    rc, value = _health(env)
+    assert rc == vo.EXIT_ADVISED and value["ending_aged"] == 1, (rc, value)
+    run = c.ops_cli(env, "stop")
+    assert run.rc == 0 and run.json_line()["result"] == "STOPPED", c.cli_msg(run)
+    assert b.sv.wait(60) == 0
+    again = c.boot(inst, tmp_path, "restart", env=env)
+    w.until(lambda: _health(env)[0] == 0, 120, "health 0 after recovery")
+    assert w.calls(inst, call_id)[0][0] == "ENDED", w.calls(inst, call_id)
+    run = c.ops_cli(env, "stop")
+    assert run.rc == 0 and run.json_line()["result"] == "STOPPED", c.cli_msg(run)
+    assert again.sv.wait(60) == 0
+    w.stopped_cleanly(inst, again.sv)
