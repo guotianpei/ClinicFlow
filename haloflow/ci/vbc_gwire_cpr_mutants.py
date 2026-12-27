@@ -308,7 +308,7 @@ CONTROL_ROWS: Final = (W5_CAT,)
 #: its own verdict, never as KILLED. S7-ctl-pooled: the kept `/ctl` connection is an owned
 #: backend, so D6 quiescence refuses the stop (W10 pins `/ctl` among the owned names).
 TERMINAL_WITNESS: Final = {"S7-ctl-pooled": "fatal: POOL_NOT_QUIESCENT quiesce",
-                           # R-G1 reverts (pinned from discovery run 2 at d1c44d3): the start
+                           # R-G1 reverts (pinned from discovery run 2 at 7264738): the start
                            # failure leaves the lifecycle RUNNING with no lifespan stop, so the
                            # later stop cannot drain the pool; green W9c never goes terminal
                            "RG1-write-before-try": "fatal: POOL_NOT_QUIESCENT pool",
