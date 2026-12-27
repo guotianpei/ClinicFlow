@@ -91,6 +91,7 @@ import contextlib
 import json
 import os
 import stat
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -241,21 +242,34 @@ class _Framing(Exception):
 
 
 async def _read_line(reader: asyncio.StreamReader) -> bytes:
-    """The request line without its newline (at most MAX_REQUEST bytes with it)."""
+    """The request line without its newline (at most MAX_REQUEST bytes with it).
+
+    The deadline is measured on time.monotonic(): the loop's timer may fire early (uvloop's
+    libuv clock is cached at millisecond granularity, observed 0.4 ms early on CI run
+    52141811627), so an early wake-up re-arms for the remainder and READ_TIMEOUT is never
+    raised before READ_DEADLINE_S has elapsed. A cancelled read leaves unread bytes in the
+    StreamReader buffer, so re-arming loses nothing."""
     buf = b""
-    async with asyncio.timeout(READ_DEADLINE_S):
-        while True:
-            chunk = await reader.read(MAX_REQUEST + 1 - len(buf))
-            if not chunk:
-                raise _Framing(MALFORMED)
-            buf += chunk
-            end = buf.find(b"\n")
-            if end >= 0:
-                if end + 1 > MAX_REQUEST:
-                    raise _Framing(TOO_LARGE)
-                return buf[:end]
-            if len(buf) >= MAX_REQUEST:
+    deadline = time.monotonic() + READ_DEADLINE_S
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        try:
+            async with asyncio.timeout(left):
+                chunk = await reader.read(MAX_REQUEST + 1 - len(buf))
+        except TimeoutError:
+            continue
+        if not chunk:
+            raise _Framing(MALFORMED)
+        buf += chunk
+        end = buf.find(b"\n")
+        if end >= 0:
+            if end + 1 > MAX_REQUEST:
                 raise _Framing(TOO_LARGE)
+            return buf[:end]
+        if len(buf) >= MAX_REQUEST:
+            raise _Framing(TOO_LARGE)
 
 
 class ControlHost:

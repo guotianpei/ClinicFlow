@@ -100,8 +100,8 @@ MUTANTS: Final = (
        CTL, [("object_pairs_hook=_no_duplicates, ", "")], [O2_DUP, O2_DUP_ARM],
        witness=[(O2_DUP, FC + "435"), (O2_DUP_ARM, FC + "435")]),
     _m("CO-read-deadline-extended", "protocol", "the request line deadline is 4x READ_DEADLINE_S",
-       CTL, [("    async with asyncio.timeout(READ_DEADLINE_S):\n",
-              "    async with asyncio.timeout(READ_DEADLINE_S * 4):        # MUTANT\n")],
+       CTL, [("    deadline = time.monotonic() + READ_DEADLINE_S\n",
+              "    deadline = time.monotonic() + READ_DEADLINE_S * 4        # MUTANT\n")],
        [O2_DEADLINE], witness=[(O2_DEADLINE, FC + "461")]),
     # --- admission and ownership (plan 7 and v1r3 additions)
     _m("CO-not-counted", "admission", "an effectful command never calls http_enter", CTL,
