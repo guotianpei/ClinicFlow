@@ -49,6 +49,11 @@ for a in "$@"; do
 done
 if [ -d "$d" ]; then e=yes; else e=no; fi
 echo "$* exists=$e" >> "$CF_PGCTL_LOG"
+case "${CF_PGCTL_FAIL:-}" in
+    rc) exit 1 ;;                 # stop refused: the postmaster.pid stays
+    timeout) sleep 30 ;;          # stop hangs past the runner's bound
+    stale) exit 0 ;;              # reports success but the postmaster.pid stays
+esac
 rm -f "$d/postmaster.pid"
 '''
 
@@ -151,6 +156,51 @@ def test_rc03_no_leftover_child_process_after_timeout(cpr: ModuleType, scratch: 
     pgid = r["pgid"]
     with pytest.raises(ProcessLookupError):
         os.killpg(pgid, 0)
+
+
+@pytest.mark.parametrize("fail", ["rc", "timeout", "stale"])
+def test_rc05_failed_stop_keeps_basetemp_and_reports(cpr: ModuleType, scratch: SimpleNamespace,
+                                                     monkeypatch: pytest.MonkeyPatch,
+                                                     fail: str) -> None:
+    """Codex CPR-F1: a cluster stop that fails, times out or leaves its postmaster.pid must not
+    delete the discovery paths. basetemp is kept, the run reports the failed data directory,
+    and run_rows reports the same (both runners go through bounded_run)."""
+    cph = cpr.cph
+    monkeypatch.setenv("CF_CHILD_MODE", "crash")
+    monkeypatch.setenv("CF_PGCTL_FAIL", fail)
+    monkeypatch.setattr(cph, "MUTANT_TIMEOUT_S", 15)
+    monkeypatch.setattr(cph, "STOP_TIMEOUT_S", 3, raising=False)
+    scratch.out.mkdir()
+    cph.venv_for(scratch.src, scratch.out, _base_python())
+    base = Path("/tmp/vbct") / ("gd" + hashlib.sha256(str(scratch.out).encode()).hexdigest()[:8])
+    try:
+        r = cpr.run_direct(scratch.src, SimpleNamespace(rows=("tests/test_child.py",)),
+                           scratch.out, scratch.pg_bin)
+        assert r["exit"] == 3, r
+        # the discovery paths survive a failed stop (the defect: they were deleted anyway)
+        assert base.exists() and any(base.rglob("postmaster.pid")), base
+        cleanup = r["cleanup"]
+        assert cleanup["ok"] is False, cleanup
+        assert cleanup["base_kept"] is True, cleanup
+        assert [Path(p).name for p in cleanup["failed"]] == ["data"], cleanup
+        assert "cleanup FAILED" in (scratch.out / "direct.log").read_text()
+    finally:
+        cph.shutil.rmtree(base, ignore_errors=True)
+
+
+def test_rc06_successful_stop_reports_ok(cpr: ModuleType, scratch: SimpleNamespace,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control for rc05: a stop that works reports ok and removes basetemp."""
+    cph = cpr.cph
+    monkeypatch.setenv("CF_CHILD_MODE", "crash")
+    monkeypatch.setattr(cph, "MUTANT_TIMEOUT_S", 15)
+    scratch.out.mkdir()
+    cph.venv_for(scratch.src, scratch.out, _base_python())
+    base = Path("/tmp/vbct") / ("gd" + hashlib.sha256(str(scratch.out).encode()).hexdigest()[:8])
+    r = cpr.run_direct(scratch.src, SimpleNamespace(rows=("tests/test_child.py",)), scratch.out,
+                       scratch.pg_bin)
+    assert r["cleanup"] == {"ok": True, "stopped": 1, "failed": [], "base_kept": False}, r
+    assert not base.exists()
 
 
 def test_rc04_run_direct_keeps_a_captured_fatal_line(cpr: ModuleType, scratch: SimpleNamespace,
