@@ -1,8 +1,11 @@
 """`python -m haloflow.m05.vbc_ops` - the vbc operator CLI (plan v1r3 section 6). SYNTHETIC ONLY.
 
 CP-H allocation (Codex ALIGN 2dab45a3 item 3, frozen at 0db11fb): the `health` subcommand and its
-exit contract. The socket subcommands (status, stop, arm-a7, arm-a6b, release-attribution,
-reconcile) are CP-O and do not exist yet.
+exit contract. The socket subcommands (status, stop, arm-a7, arm-a6b --call-id,
+release-attribution, reconcile --op-id --probe-record-id) are CP-O: at CP-O red they are the
+SKELETON below (`NotImplementedError("VBC CP-O skeleton")`); the stop client contract is plan
+v1r3 section 1.4 (one monotonic deadline; exits NOT_RUNNING 0, STOPPED 0, STOP_TIMEOUT 4,
+STOPPED_UNCONFIRMED 5, UNREACHABLE 6; vbc_ops never sends a signal).
 
 `health`:
 1. Configuration first, with NO I/O: HALOFLOW_SYNTHETIC_ADMIN_DSN, HALOFLOW_SYNTHETIC_STATE,
@@ -40,6 +43,28 @@ HEALTH_KEYS: Final = frozenset((*COUNT_KEYS, "threshold_s", "as_of"))
 THRESHOLD_S: Final = 600
 SYN_VBC_OPS_WORKLOAD: Final = "00000000-0000-4000-8000-00000005b0c2"
 _ORG_ID: Final = re.compile(r"[0-9a-f-]{36}")
+
+# CP-O socket client (plan v1r3 section 1.4)
+SKELETON: Final = "VBC CP-O skeleton"
+SOCKET_SUBCOMMANDS: Final = ("status", "stop", "arm-a7", "arm-a6b", "release-attribution",
+                             "reconcile")
+CONNECT_S: Final = 2.0
+SEND_S: Final = 1.0
+REPLY_S: Final = 5.0
+LOCK_WAIT_S: Final = 63.0          # start + 63 s: STOP_TIMEOUT (probes not run)
+STOP_DEADLINE_S: Final = 75.0      # the overall bound of the success path, probes included
+PROBE_CONNECT_S: Final = 5
+PROBE_STATEMENT_S: Final = 2
+EXIT_NOT_RUNNING: Final = 0
+EXIT_STOPPED: Final = 0
+EXIT_STOP_TIMEOUT: Final = 4
+EXIT_STOPPED_UNCONFIRMED: Final = 5
+EXIT_UNREACHABLE: Final = 6
+
+
+def socket_command(sub: str, args: Sequence[str], environ: Mapping[str, str]) -> int:
+    """One socket subcommand (CP-O)."""
+    raise NotImplementedError(SKELETON)
 
 
 class OpsRefused(Exception):
@@ -169,6 +194,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     env = dict(os.environ) if environ is None else dict(environ)
     if args == ["health"]:
         return health(env)
+    if args and args[0] in SOCKET_SUBCOMMANDS:
+        return socket_command(args[0], args[1:], env)
     _emit({"error": "USAGE", "detail": ["health"]})
     return EXIT_REFUSED
 
