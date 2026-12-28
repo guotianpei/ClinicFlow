@@ -23,6 +23,9 @@ Rows -> plan item:
 - cpo_o7_runbook_exec_blocks ......................... O7 (runbook missing at red; JSON outcomes,
   row-owned process-group cleanup)
 - cpo_e1_end_to_end .................................. E1
+- cpo_g1r_* (additive, Codex REVISE cb067711 CPO-G1) .. the stop client's absolute probe budget
+  on the real invocation: prompt confirmation through the proxy (control), stalled response,
+  late lock with a slow probe, retry near exhaustion
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -646,3 +650,261 @@ def test_cpo_e1_end_to_end(pg: s.PgCluster, tmp_path: Path) -> None:
     assert run.rc == 0 and run.json_line()["result"] == "STOPPED", c.cli_msg(run)
     assert again.sv.wait(60) == 0
     w.stopped_cleanly(inst, again.sv)
+
+
+# ================================================================ G1R (Codex REVISE cb067711)
+# The stop client's absolute probe budget, measured on the real client invocation: the probes
+# end by min(start + 74, lock-free + 12) (plan 1.4); a confirmation that cannot finish in that
+# budget is STOPPED_UNCONFIRMED (5) with `probe_deadline`, never a late STOPPED; the client's
+# own database connection does not outlive it. The client reaches PostgreSQL through a test
+# proxy on a Unix socket (a directory the test owns, as the admin DSN rules require) that
+# forwards every byte, optionally delaying the connection start and each query message, or
+# stalling at the first query message (no byte forwarded either way after it, both sockets
+# kept open). Network delay is not bounded by the server-side statement_timeout, which is the
+# fault G1 names. Deterministic boundary controls: tests/m05/test_vbc_ops_stop_deadline.py.
+
+G1_PROBE_END_FROM_START_S = 74.0   # plan 1.4: start + 75 - 1, pinned independently
+G1_PROBE_WINDOW_S = 12.0           # plan 1.4: lock-free + 12
+G1_SLACK_S = 1.5                   # process exit and the test's own scheduling
+
+
+class _PgProxy:
+    """Unix-socket proxy in front of the cluster's socket. `mode`: "pass"; "stall" (the first
+    query message and everything after it is never forwarded); "slow" (connection start delayed
+    `connect_s`, each Parse/Query message delayed `query_s`) from monotonic time `slow_from`
+    on (connections opened earlier stay fast)."""
+
+    def __init__(self, env: dict[str, str], mode: str, *, connect_s: float = 0.0,
+                 query_s: float = 0.0, slow_from: float = 0.0) -> None:
+        import psycopg
+
+        parts = psycopg.conninfo.conninfo_to_dict(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"])
+        self.target = f"{parts['host']}/.s.PGSQL.{parts['port']}"
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="g1px-", dir="/tmp"))
+        self.path = f"{self.dir}/.s.PGSQL.{parts['port']}"
+        self.env = {**env, "HALOFLOW_SYNTHETIC_ADMIN_DSN":
+                    psycopg.conninfo.make_conninfo(**{**parts, "host": self.dir})}
+        self.mode, self.connect_s, self.query_s, self.slow_from = (mode, connect_s, query_s,
+                                                                   slow_from)
+        self.connections = 0
+        self.open = 0
+        self.stalled = 0
+        self.client_closed: list[float] = []
+        self._lock = threading.Lock()
+        self._socks: list[socket.socket] = []
+        self._sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sk.bind(self.path)
+        self._sk.listen(16)
+        self._sk.settimeout(0.2)
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._accept, daemon=True)
+        self._th.start()
+
+    def _accept(self) -> None:
+        while not self._stop.is_set():
+            try:
+                cl, _ = self._sk.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            up.connect(self.target)
+            slow = self.mode == "slow" and time.monotonic() >= self.slow_from
+            with self._lock:
+                self.connections += 1
+                self.open += 1
+                self._socks += [cl, up]
+            state = {"stalled": False}
+            threading.Thread(target=self._c2s, args=(cl, up, slow, state), daemon=True).start()
+            threading.Thread(target=self._s2c, args=(up, cl, state), daemon=True).start()
+
+    @staticmethod
+    def _read(sk: socket.socket, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            chunk = sk.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return buf
+
+    def _c2s(self, cl: socket.socket, up: socket.socket, slow: bool,
+             state: dict[str, bool]) -> None:
+        try:
+            startup = True
+            while True:
+                if startup:
+                    head = self._read(cl, 8)
+                    body = self._read(cl, int.from_bytes(head[:4], "big") - 8)
+                    code = int.from_bytes(head[4:8], "big")
+                    if slow:
+                        time.sleep(self.connect_s)
+                    up.sendall(head + body)
+                    startup = code in (80877103, 80877104)       # SSL / GSSENC request
+                    continue
+                head = self._read(cl, 5)
+                body = self._read(cl, int.from_bytes(head[1:5], "big") - 4)
+                if head[:1] in (b"P", b"Q"):
+                    if self.mode == "stall":
+                        state["stalled"] = True
+                        with self._lock:
+                            self.stalled += 1
+                        while True:                              # hold; forward nothing
+                            if not cl.recv(4096):
+                                raise EOFError
+                    if slow:
+                        time.sleep(self.query_s)
+                up.sendall(head + body)
+        except (EOFError, OSError):
+            pass
+        finally:
+            with self._lock:
+                self.open -= 1
+                self.client_closed.append(time.monotonic())
+            for sk in (cl, up):
+                with contextlib.suppress(OSError):
+                    sk.close()
+
+    @staticmethod
+    def _s2c(up: socket.socket, cl: socket.socket, state: dict[str, bool]) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                chunk = up.recv(65536)
+                if not chunk:
+                    return
+                if not state["stalled"]:
+                    cl.sendall(chunk)
+
+    def close(self) -> None:
+        self._stop.set()
+        with contextlib.suppress(OSError):
+            self._sk.close()
+        with self._lock:
+            socks = list(self._socks)
+        for sk in socks:
+            with contextlib.suppress(OSError):
+                sk.close()
+        self._th.join(5)
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+        with contextlib.suppress(OSError):
+            os.rmdir(self.dir)
+
+
+def _ops_backends(inst: Any) -> int:
+    with inst.c.connect("postgres") as a:
+        (n,), = a.execute("SELECT count(*)::int FROM pg_stat_activity"
+                          " WHERE application_name = %s", (vo.APPLICATION_NAME,)).fetchall()
+    return int(n)
+
+
+def _g1_stop(pg: s.PgCluster, tmp_path: Path, mode: str, *, release_after: float,
+             cli_timeout: float, kv_until: float | None = None, **proxy: float
+             ) -> tuple[c.CliRun, dict[str, Any], _PgProxy, float, Any]:
+    """A test lock holder (lifespan `fake`) and a fake control socket answering stopping; the
+    holder frees the lock `release_after` s after the request; optional K_V held by a test
+    session until `kv_until` s after the request; `slow_from` in `proxy` is relative to the
+    request too. Returns (run, json, proxy, monotonic time the lock was freed, inst)."""
+    inst = w.vbc_install(pg, tmp_path)
+    base = w.vbc_env(inst, tmp_path)
+    rd = Path(base["VBC_RUN_DIR"])
+    holder = _LockHolder(rd, "fake")
+    freed: list[float] = []
+    kv_conn: list[Any] = []
+    px = _PgProxy(base, mode, connect_s=proxy.get("connect_s", 0.0),
+                  query_s=proxy.get("query_s", 0.0), slow_from=float("inf"))
+
+    def free() -> None:
+        holder.release()
+        freed.append(time.monotonic())
+
+    def on_request() -> None:
+        t = time.monotonic()
+        px.slow_from = t + proxy.get("slow_from", 0.0)
+        threading.Timer(release_after, free).start()
+        if kv_conn and kv_until is not None:
+            threading.Timer(kv_until, kv_conn[0].close).start()
+
+    if kv_until is not None:
+        k = s.mod("vb_runtime").K_V_CLASS
+        a = inst.c.connect("postgres")
+        (oid,), = a.execute("SELECT oid::int FROM pg_database WHERE datname = %s",
+                            (s.TARGET_DB,)).fetchall()
+        a.execute("SELECT pg_advisory_lock(%s, %s)", (k, oid))
+        kv_conn.append(a)
+    fake = _FakeServer(c.socket_path(rd), "stopping", on_request=on_request)
+    try:
+        run = c.ops_cli(px.env, "stop", timeout=cli_timeout)
+        out = run.json_line()
+        w.until(lambda: px.open == 0, 10, "the client's proxied connections closed")
+        w.until(lambda: _ops_backends(inst) == 0, 10, "no vbc-ops backend left")
+    finally:
+        fake.close()
+        holder.release()
+        for a in kv_conn:
+            with contextlib.suppress(Exception):
+                a.close()
+        px.close()
+    assert freed, "lock never freed"
+    return run, out, px, freed[0], inst
+
+
+def test_cpo_g1r_prompt_confirmation_through_proxy(pg: s.PgCluster, tmp_path: Path) -> None:
+    """G1R control: the same proxy in "pass" mode, lock freed 1 s after the request ->
+    STOPPED (0), detail [], at least one proxied probe connection, ended well inside the
+    budget, the client's connection closed and no vbc-ops backend left."""
+    run, out, px, freed, _ = _g1_stop(pg, tmp_path, "pass", release_after=1.0, cli_timeout=60)
+    assert (run.rc, out["result"], out["detail"]) == (vo.EXIT_STOPPED, "STOPPED", []), \
+        c.cli_msg(run)
+    assert px.connections >= 1, px.connections
+    assert run.t1 <= freed + G1_PROBE_WINDOW_S, (run.t1 - freed)
+
+
+def test_cpo_g1r_stalled_probe_unconfirmed_by_deadline(pg: s.PgCluster,
+                                                      tmp_path: Path) -> None:
+    """G1R stalled response: lock freed 1 s after the request; the proxy stalls at the first
+    query (no reply ever). The client must end by lock-free + 12 (+ slack) with
+    STOPPED_UNCONFIRMED (5) and `probe_deadline`, measured by the test around the real
+    invocation; its proxied connection is closed after it exits and no vbc-ops backend
+    remains. At 748b433 the client waits forever (the invocation times out)."""
+    run, out, px, freed, _ = _g1_stop(pg, tmp_path, "stall", release_after=1.0, cli_timeout=45)
+    assert (run.rc, out["result"]) == (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED"), \
+        c.cli_msg(run)
+    assert "probe_deadline" in out["detail"], out
+    assert px.stalled >= 1, "the probe never reached the stalled query"
+    assert run.t1 <= freed + G1_PROBE_WINDOW_S + G1_SLACK_S, (run.t1 - freed)
+    assert run.main_t1 is not None and run.main_t1 <= freed + G1_PROBE_WINDOW_S + 0.5, \
+        (run.main_t1 - freed if run.main_t1 is not None else None)
+
+
+def test_cpo_g1r_late_lock_slow_probe_within_75(pg: s.PgCluster, tmp_path: Path) -> None:
+    """G1R late lock release plus a slow first probe: lock freed 61 s after the request; every
+    probe connection opened after the request is slow (start delayed 2 s, each query 3 s: one
+    attempt takes ~14 s, more than the 13 s left). The client must not report a late STOPPED:
+    STOPPED_UNCONFIRMED (5) with `probe_deadline`, and the real invocation measured by the test
+    ends within start + 74 (+ 0.5) and under the 75 s bound. At 748b433 it reports STOPPED
+    after ~75 s."""
+    run, out, _px, _freed, _ = _g1_stop(pg, tmp_path, "slow", release_after=61.0,
+                                        cli_timeout=120, connect_s=2.0, query_s=3.0)
+    assert (run.rc, out["result"]) == (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED"), \
+        c.cli_msg(run)
+    assert "probe_deadline" in out["detail"], out
+    assert run.main_t0 is not None and run.main_t1 is not None, run.stderr[-1500:]
+    assert run.main_elapsed <= G1_PROBE_END_FROM_START_S + 0.5, run.main_elapsed
+    assert run.main_elapsed < c.STOP_OVERALL_S, run.main_elapsed
+
+
+def test_cpo_g1r_retry_near_exhaustion_bounded(pg: s.PgCluster, tmp_path: Path) -> None:
+    """G1R retry near budget exhaustion: lock freed 1 s after the request; a test session holds
+    K_V until 10 s after the request (probes fail fast, `k_v_held`, and are retried); probe
+    connections opened from 10 s on are slow (2 s start, 3 s per query). The client must end
+    by lock-free + 12 (+ slack) with STOPPED_UNCONFIRMED (5) and `probe_deadline`, never a late
+    STOPPED. At 748b433 the retry at ~10 s starts and reports STOPPED at ~24 s."""
+    run, out, _px, freed, _ = _g1_stop(pg, tmp_path, "slow", release_after=1.0, cli_timeout=90,
+                                       kv_until=10.0, slow_from=10.0, connect_s=2.0,
+                                       query_s=3.0)
+    assert (run.rc, out["result"]) == (vo.EXIT_STOPPED_UNCONFIRMED, "STOPPED_UNCONFIRMED"), \
+        c.cli_msg(run)
+    assert "probe_deadline" in out["detail"], out
+    assert run.t1 <= freed + G1_PROBE_WINDOW_S + G1_SLACK_S, (run.t1 - freed)
