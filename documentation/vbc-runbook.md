@@ -47,13 +47,16 @@ PY="${VBC_PYTHON:-python}"
 
 `vbc_serve` binds 127.0.0.1 only. It takes the run-dir lock, starts the lifecycle and, once it
 is RUNNING, opens the control socket (mode 0600). The block starts it in the background with its
-output in the run directory, then waits up to 180 s until `vbc_ops status` answers.
+output in the run directory, then polls `vbc_ops status` until it answers. A new poll starts
+only while less than 180 s have elapsed (shell `SECONDS`), so the block gives up at most one
+status call (8 s: connect 2, send 1, reply 5) after 180 s.
 
 ```vbc-exec
 PY="${VBC_PYTHON:-python}"
 PORT="${VBC_PORT:-$("$PY" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
 nohup "$PY" -P -m haloflow.m05.vbc_serve --port "$PORT" > "$VBC_RUN_DIR/vbc_serve.out" 2>&1 < /dev/null &
-for _ in $(seq 1 360); do
+GIVE_UP=$((SECONDS + 180))
+while [ "$SECONDS" -lt "$GIVE_UP" ]; do
   if "$PY" -P -m haloflow.m05.vbc_ops status > /dev/null 2>&1; then
     exit 0
   fi
@@ -95,7 +98,7 @@ Outcomes (one JSON line `{"result", "reply", "detail", "elapsed_s"}`):
 | `NOT_RUNNING` | 0 | the lock was free: nothing to stop | nothing |
 | `STOPPED` | 0 | the server stopped and both database checks passed | nothing |
 | `STOP_TIMEOUT` | 4 | the lock was still held 63 s after the request | section 5 |
-| `STOPPED_UNCONFIRMED` | 5 | the server stopped, but the database could not be checked or a check failed (`detail`) | run `vbc_ops health`; if the database is reachable, run `vbc_ops stop` again after a minute (it answers `NOT_RUNNING` and does not repeat the checks), then check that no `vbc-serve/v<lifespan>` backend is left |
+| `STOPPED_UNCONFIRMED` | 5 | the server stopped, but the database could not be checked or a check failed (`detail`; `probe_deadline` = the checks did not finish within the 75 s bound) | run `vbc_ops health`; if the database is reachable, run `vbc_ops stop` again after a minute (it answers `NOT_RUNNING` and does not repeat the checks), then check that no `vbc-serve/v<lifespan>` backend is left |
 | `UNREACHABLE` | 6 | the socket is missing (`starting_or_wedged`), not a socket you own, or connect/send failed; nothing was sent | if the server is still starting, wait and retry; otherwise section 5 |
 
 The server's own last line is `vbc_serve: stopped: drained RUNTIME_STOPPED OPERATOR_STOP`
@@ -112,7 +115,7 @@ names its pid), then:
 cat "$VBC_RUN_DIR/vbc_serve.lock"            # {"lifespan": ..., "mode": ..., "pid": N}
 ps -o pid,stat,etime,command -p N            # stat T = suspended (SIGSTOP)
 kill -CONT N                                 # a suspended process resumes and processes the stop
-python -P -m haloflow.m05.vbc_ops stop       # again; expect STOPPED within 75 s
+"${VBC_PYTHON:-python}" -P -m haloflow.m05.vbc_ops stop   # again; expect STOPPED within 75 s
 kill -TERM N                                 # if still running: the signal requests a stop
 kill -KILL N                                 # last resort, if it has not exited 60 s later
 ```

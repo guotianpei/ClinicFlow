@@ -63,6 +63,8 @@ O6B3_KILL = c("test_cpo_o6b3_disconnect_keeps_command_and_count[client_sigkill]"
 O6B3_CANCEL = c("test_cpo_o6b3_disconnect_keeps_command_and_count[server_cancel]")
 O6B4 = c("test_cpo_o6b4_partial_reader_cancelled_at_d2")
 O6B5 = c("test_cpo_o6b5_busy_then_stopping_then_idempotent_stop")
+O6D_TERMINAL = c("test_cpo_o6d_late_ctl_backend_holds_d6[terminal]")
+O6D_LATE = c("test_cpo_o6d_late_ctl_backend_holds_d6[late_completion]")
 O6E = c("test_cpo_o6e_armed_wedge_watchdog")
 O6F = c("test_cpo_o6f_pre_stop_wedge_stop_timeout")
 O6G = c("test_cpo_o6g_sigstop_stop_timeout")
@@ -78,6 +80,13 @@ _AUTH = "test_cpo_o6h_client_socket_authority"
 AUTH_OTHER = o(f"{_AUTH}[other_owner_injected]")
 AUTH_SYMLINK = o(f"{_AUTH}[symlink_to_live_socket]")
 AUTH_FILE = o(f"{_AUTH}[regular_file]")
+G1R_STALL = o("test_cpo_g1r_stalled_probe_unconfirmed_by_deadline")
+G1R_LATE = o("test_cpo_g1r_late_lock_slow_probe_within_75")
+DEADLINE_FILE: Final = "tests/m05/test_vbc_ops_stop_deadline.py"
+FD: Final = "test_vbc_ops_stop_deadline.py:"
+G1D_LATE = f"{DEADLINE_FILE}::test_g1d_late_lock_slow_first_probe_is_unconfirmed"
+G1D_EARLY = f"{DEADLINE_FILE}::test_g1d_retry_window_after_early_release_is_bounded"
+G1D_RETRY = f"{DEADLINE_FILE}::test_g1d_retry_near_exhaustion_starts_no_late_attempt"
 
 _SHIELD = "            result = await asyncio.shield(admitted)\n"
 _CREATE = "        task = asyncio.get_running_loop().create_task(self._run(request))\n"
@@ -152,6 +161,14 @@ MUTANTS: Final = (
     _m("CO-close-task-missing", "ownership", "vbc_control_close is not in voice.tasks", RTM,
        [("        loops[CONTROL_CLOSE_TASK] = (self.control_close, CONTROL_CLOSE_S)\n", "")],
        [O6B1, O6B4], witness=[(O6B1, FC + "674"), (O6B4, FC + "821")]),
+    # plan v1r3 7: "owned_suffixes dropped, killed by O6d" (Codex REVISE cb067711 CPO-G2): D6
+    # no longer owns the /ctl backend, so K_V is released while it exists although
+    # ops.pending == 0 (asserted at :947 before the witness)
+    _m("CO-owned-suffix-dropped", "ownership", "the /ctl suffix is not owned at D6", RTM,
+       [("OWNED_SUFFIXES: Final = (\"ctl\",)\n",
+         "OWNED_SUFFIXES: Final = ()                               # MUTANT\n")],
+       [O6D_TERMINAL, O6D_LATE],
+       witness=[(O6D_TERMINAL, FC + "950"), (O6D_LATE, FC + "950")]),
     # --- start order (plan 7: "the socket served before RUNNING", "unlinked without the lock")
     _m("CO-served-before-running", "start", "the control host starts before lc.start()", RTM,
        [("            lock.acquire()\n            try:\n                await lc.start()\n",
@@ -205,6 +222,22 @@ MUTANTS: Final = (
               "    failed = [] if True else _probe(environ, lifespan,  # MUTANT\n")],
        [O6H_KV, O6H_DB, O6H_BACKEND],
        witness=[(r, FO + "442") for r in (O6H_KV, O6H_DB, O6H_BACKEND)]),
+    # --- G1 (Codex REVISE cb067711 CPO-G1): one absolute probe budget
+    _m("G1-probe-join-unbounded", "stop", "the caller waits for the probe worker without the"
+       " budget", OPS,
+       [("    worker.join(max(0.0, deadline - time.monotonic()))\n",
+         "    worker.join()                                          # MUTANT\n")],
+       [G1R_STALL, G1R_LATE],
+       witness=[(G1R_STALL, FO + "838"), (G1R_LATE, FO + "894")]),
+    _m("G1-late-success-accepted", "stop", "a confirmation completed after the budget is"
+       " STOPPED", OPS,
+       [("    if not failed and time.monotonic() > deadline:\n"
+         "        return [\"probe_deadline\"]\n", "")],
+       [G1D_LATE, G1D_EARLY],
+       witness=[(G1D_LATE, FD + "151"), (G1D_EARLY, FD + "187")]),
+    _m("G1-attempt-without-budget", "stop", "a probe attempt starts with any budget left", OPS,
+       [("PROBE_MIN_ATTEMPT_S: Final = 2.0\n", "PROBE_MIN_ATTEMPT_S: Final = 0.0\n")],
+       [G1D_RETRY], witness=[(G1D_RETRY, FD + "172")]),
     # --- R1 timing: the stop reply must leave before a wedge (O6e)
     _m("R1-stop-reply-deferred", "timing", "the stop reply goes through transport.write only",
        CTL, [("        _write_now(writer, _line({\"stopping\": True}))\n",

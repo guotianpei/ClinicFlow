@@ -8,8 +8,11 @@ red tests, Codex ACCEPT b64dae00 at 26c386c); the stop client contract is plan v
 UNREACHABLE 6; vbc_ops never sends a signal). Green details: a missing or relative VBC_RUN_DIR
 is `{"error":"CONFIG_INVALID","detail":["VBC_RUN_DIR"]}`, exit 2, nothing sent; the probes are
 retried within PROBE_WINDOW_S (bounded by the 75 s deadline) because a backend's exit after its
-client closed is asynchronous; a reply line that is not JSON is UNREACHABLE `reply_malformed`
-(stop: reply "malformed").
+client closed is asynchronous; that budget is absolute over connection, statements and retries
+(Codex CPO-G1): confirmation that does not finish by min(start + 74, lock-free + 12) is
+STOPPED_UNCONFIRMED (5) with detail `probe_deadline`, never a late STOPPED, and no attempt
+starts with less than PROBE_MIN_ATTEMPT_S left; a reply line that is not JSON is UNREACHABLE
+`reply_malformed` (stop: reply "malformed").
 
 Socket subcommands (CP-O green contract; VBC_RUN_DIR names the run dir, its lock and socket):
 - Request mapping: status -> `{"cmd":"status"}`; stop -> `{"cmd":"stop"}`; arm-a7 ->
@@ -58,6 +61,7 @@ import re
 import socket
 import stat
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -104,6 +108,9 @@ _COMMAND: Final = {"status": "status", "stop": "stop", "arm-a7": "arm_a7", "arm-
 #: the lock poll of the stop client's lock wait, and the probes' retry (pacing only)
 _POLL_S: Final = 0.02
 _PROBE_RETRY_S: Final = 0.2
+#: no probe attempt starts with less of the budget left (libpq's smallest connect
+#: timeout is 2 s); the budget then ends with `probe_deadline`
+PROBE_MIN_ATTEMPT_S: Final = 2.0
 #: the probes' share of the 75 s bound (plan 1.4: 12 s)
 PROBE_WINDOW_S: Final = 12.0
 #: the application name prefix of every vbc_serve backend (vbc_runtime.APP_NAME)
@@ -217,26 +224,21 @@ def _exchange(path: str, line: bytes, reply_s: float) -> tuple[str, bytes | None
                 return "reply", buf[:end]
 
 
-def _probe(environ: Mapping[str, str], lifespan: str | None, deadline: float) -> list[str]:
-    """Plan 1.4 probes on database `postgres` (connect PROBE_CONNECT_S, statement_timeout
-    PROBE_STATEMENT_S): K_V can be taken (and is released at once) and no backend whose
-    application name starts with `<app>/v<L>` remains. Retried until both pass or `deadline`
-    (a backend's exit after its client closed is asynchronous). [] when both pass, else the
-    failure details."""
+def _probe_attempts(endpoint: Any, prefix: str, deadline: float, box: dict[str, Any]) -> None:
+    """The probe attempts of `_probe`, run in its worker thread. Stores each attempt's failures
+    in box["last"] and the final ones in box["failed"]. An attempt starts only with at least
+    PROBE_MIN_ATTEMPT_S of the budget left (libpq's smallest connect timeout). The per-operation
+    timeouts stay PROBE_CONNECT_S / PROBE_STATEMENT_S; they do not bound the total (a stalled
+    response is not covered by the server-side statement_timeout), the caller's join does."""
     import psycopg
 
-    from haloflow.synthetic.dsn import parse_admin_dsn
-    from haloflow.synthetic.errors import SyntheticRefused
     from haloflow.synthetic.vb_runtime import K_V_CLASS
 
-    if lifespan is None:
-        return ["lifespan_unknown"]
-    try:
-        endpoint = parse_admin_dsn(environ.get("HALOFLOW_SYNTHETIC_ADMIN_DSN", ""), environ)
-    except SyntheticRefused:
-        return ["database_unavailable"]
-    prefix = f"{SERVE_APP}/v{lifespan}"
     while True:
+        left = deadline - time.monotonic()
+        if left < PROBE_MIN_ATTEMPT_S:
+            box["failed"] = [*box.get("last", []), "probe_deadline"]
+            return
         failed: list[str] = []
         try:
             with psycopg.connect(endpoint.conninfo("postgres"), autocommit=True,
@@ -256,16 +258,56 @@ def _probe(environ: Mapping[str, str], lifespan: str | None, deadline: float) ->
                                      (K_V_CLASS, row[0]))
                     else:
                         failed.append("k_v_held")
-                left = conn.execute(
+                count = conn.execute(
                     "SELECT count(*)::int FROM pg_catalog.pg_stat_activity"
                     " WHERE starts_with(application_name, %s)", (prefix,)).fetchone()
-                if left is None or left[0] != 0:
+                if count is None or count[0] != 0:
                     failed.append("backend_left")
         except psycopg.Error:
-            return ["database_unavailable"]
-        if not failed or time.monotonic() + _PROBE_RETRY_S >= deadline:
-            return failed
+            failed = ["database_unavailable"]
+        box["last"] = failed
+        if not failed:
+            box["failed"] = []
+            return
+        if failed == ["database_unavailable"] or time.monotonic() + _PROBE_RETRY_S >= deadline:
+            box["failed"] = failed
+            return
         time.sleep(_PROBE_RETRY_S)
+
+
+def _probe(environ: Mapping[str, str], lifespan: str | None, deadline: float) -> list[str]:
+    """Plan 1.4 probes on database `postgres` (connect PROBE_CONNECT_S, statement_timeout
+    PROBE_STATEMENT_S): K_V can be taken (and is released at once) and no backend whose
+    application name starts with `<app>/v<L>` remains. Retried until both pass or the budget
+    ends (a backend's exit after its client closed is asynchronous). [] when both pass, else
+    the failure details.
+
+    `deadline` is ONE absolute monotonic budget over connection, statements and retries (Codex
+    CPO-G1): the attempts run in a daemon worker thread and the caller waits for it only until
+    `deadline`. A worker still running then is abandoned (its connection ends with this
+    process) and the result is the last failures plus `probe_deadline`; a success that
+    completes after `deadline` is `probe_deadline` too - never a late STOPPED."""
+    from haloflow.synthetic.dsn import parse_admin_dsn
+    from haloflow.synthetic.errors import SyntheticRefused
+
+    if lifespan is None:
+        return ["lifespan_unknown"]
+    try:
+        endpoint = parse_admin_dsn(environ.get("HALOFLOW_SYNTHETIC_ADMIN_DSN", ""), environ)
+    except SyntheticRefused:
+        return ["database_unavailable"]
+    box: dict[str, Any] = {}
+    worker = threading.Thread(target=_probe_attempts,
+                              args=(endpoint, f"{SERVE_APP}/v{lifespan}", deadline, box),
+                              name="vbc-ops-probe", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return [*box.get("last", []), "probe_deadline"]
+    failed = list(box.get("failed", ["probe_deadline"]))
+    if not failed and time.monotonic() > deadline:
+        return ["probe_deadline"]
+    return failed
 
 
 def _stop(run_dir: str, environ: Mapping[str, str], start: float) -> int:
