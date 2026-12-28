@@ -162,13 +162,14 @@ MUTANTS: Final = (
        [("        loops[CONTROL_CLOSE_TASK] = (self.control_close, CONTROL_CLOSE_S)\n", "")],
        [O6B1, O6B4], witness=[(O6B1, FC + "674"), (O6B4, FC + "821")]),
     # plan v1r3 7: "owned_suffixes dropped, killed by O6d" (Codex REVISE cb067711 CPO-G2): D6
-    # no longer owns the /ctl backend, so K_V is released while it exists although
-    # ops.pending == 0 (asserted at :947 before the witness)
+    # no longer owns the /ctl backend, so the stop does not wait for it; r3 at d54fdf5: with
+    # ops.pending == 0 asserted at :947, the /ctl backend is already gone 0.3 s into D6 (the
+    # stop went on and its process ended the deferred connection), the backend assertion :949
     _m("CO-owned-suffix-dropped", "ownership", "the /ctl suffix is not owned at D6", RTM,
        [("OWNED_SUFFIXES: Final = (\"ctl\",)\n",
          "OWNED_SUFFIXES: Final = ()                               # MUTANT\n")],
        [O6D_TERMINAL, O6D_LATE],
-       witness=[(O6D_TERMINAL, FC + "950"), (O6D_LATE, FC + "950")]),
+       witness=[(O6D_TERMINAL, FC + "949"), (O6D_LATE, FC + "949")]),
     # --- start order (plan 7: "the socket served before RUNNING", "unlinked without the lock")
     _m("CO-served-before-running", "start", "the control host starts before lc.start()", RTM,
        [("            lock.acquire()\n            try:\n                await lc.start()\n",
@@ -212,16 +213,16 @@ MUTANTS: Final = (
     # --- R3 socket authority, client side
     _m("R3-client-owner-unchecked", "authority", "the client connects to another uid's socket",
        OPS, [(_CLIENT_AUTH, "    if not stat.S_ISSOCK(st.st_mode):                   # MUTANT\n")],
-       [AUTH_OTHER], witness=[(AUTH_OTHER, FO + "532")]),
+       [AUTH_OTHER], witness=[(AUTH_OTHER, FO + "536")]),
     _m("R3-client-follows-symlink", "authority", "the client examines the path with os.stat",
        OPS, [(_CLIENT_LSTAT, _CLIENT_LSTAT.replace("os.lstat(path)", "os.stat(path)  # MUTANT"))],
-       [AUTH_SYMLINK, AUTH_FILE], witness=[(AUTH_SYMLINK, FO + "532")]),
+       [AUTH_SYMLINK, AUTH_FILE], witness=[(AUTH_SYMLINK, FO + "536")]),
     # --- stop outcome (plan 7: "stop reporting STOPPED without the K_V probe")
     _m("CO-stopped-without-probe", "stop", "STOPPED reported without the K_V/backend probes",
        OPS, [("    failed = _probe(environ, lifespan,\n",
               "    failed = [] if True else _probe(environ, lifespan,  # MUTANT\n")],
        [O6H_KV, O6H_DB, O6H_BACKEND],
-       witness=[(r, FO + "442") for r in (O6H_KV, O6H_DB, O6H_BACKEND)]),
+       witness=[(r, FO + "446") for r in (O6H_KV, O6H_DB, O6H_BACKEND)]),
     # --- G1 (Codex REVISE cb067711 CPO-G1): one absolute probe budget
     _m("G1-probe-join-unbounded", "stop", "the caller waits for the probe worker without the"
        " budget", OPS,
@@ -237,7 +238,10 @@ MUTANTS: Final = (
        witness=[(G1D_LATE, FD + "151"), (G1D_EARLY, FD + "187")]),
     _m("G1-attempt-without-budget", "stop", "a probe attempt starts with any budget left", OPS,
        [("PROBE_MIN_ATTEMPT_S: Final = 2.0\n", "PROBE_MIN_ATTEMPT_S: Final = 0.0\n")],
-       [G1D_RETRY], witness=[(G1D_RETRY, FD + "172")]),
+       # r3 at d54fdf5: without the rule an attempt starts at 73.48 with 0.52 s left; in this
+       # model it happens to finish at 73.52 (STOPPED), so the row fails at its result
+       # assertion :169 before the no-late-attempt assertion :172
+       [G1D_RETRY], witness=[(G1D_RETRY, FD + "169")]),
     # --- R1 timing: the stop reply must leave before a wedge (O6e)
     _m("R1-stop-reply-deferred", "timing", "the stop reply goes through transport.write only",
        CTL, [("        _write_now(writer, _line({\"stopping\": True}))\n",
