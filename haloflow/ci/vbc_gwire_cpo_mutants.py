@@ -229,7 +229,7 @@ MUTANTS: Final = (
        [("    worker.join(max(0.0, deadline - time.monotonic()))\n",
          "    worker.join()                                          # MUTANT\n")],
        [G1R_STALL, G1R_LATE],
-       witness=[(G1R_STALL, FO + "838"), (G1R_LATE, FO + "894")]),
+       witness=[(G1R_STALL, FO + "846"), (G1R_LATE, FO + "902")]),
     _m("G1-late-success-accepted", "stop", "a confirmation completed after the budget is"
        " STOPPED", OPS,
        [("    if not failed and time.monotonic() > deadline:\n"

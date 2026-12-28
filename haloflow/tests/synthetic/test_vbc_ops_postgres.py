@@ -763,8 +763,17 @@ class _PgProxy:
                 self.open -= 1
                 self.client_closed.append(time.monotonic())
             for sk in (cl, up):
-                with contextlib.suppress(OSError):
-                    sk.close()
+                self._end(sk)
+
+    @staticmethod
+    def _end(sk: socket.socket) -> None:
+        """shutdown, then close: on Linux a close() while the other proxy thread is blocked in
+        recv() on the same socket does not end the connection (CI 52223266290: the backend
+        never saw EOF and stayed), so the peer is told explicitly."""
+        with contextlib.suppress(OSError):
+            sk.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sk.close()
 
     @staticmethod
     def _s2c(up: socket.socket, cl: socket.socket, state: dict[str, bool]) -> None:
@@ -783,8 +792,7 @@ class _PgProxy:
         with self._lock:
             socks = list(self._socks)
         for sk in socks:
-            with contextlib.suppress(OSError):
-                sk.close()
+            self._end(sk)
         self._th.join(5)
         with contextlib.suppress(OSError):
             os.unlink(self.path)
