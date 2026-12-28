@@ -47,4 +47,14 @@ def build_service(*, vb1_gateways: GatewayPort, vbc_gateways: Any, adapter: Sche
     return VbcService(vb1, translator)
 
 
-__all__ = ["VbcService", "build_service"]
+def compose_normal(voice: Any, *, vbc_gateways: Any, settings: Any, display_map: dict[str, Any],
+                   pause: Any = None) -> VbcService:
+    """vbc G-WIRE CP-R (plan v1r3 5): the normal service over the EXISTING voice composition:
+    `voice.service` (the VB1 service the voice runtime built over its adapter) and a Translator
+    on the voice clock. `build_service` is unchanged (S6)."""
+    translator = Translator(vbc_gateways, voice.service, settings=settings,
+                            display_map=display_map, clock=voice.clock, pause=pause)
+    return VbcService(voice.service, translator)
+
+
+__all__ = ["VbcService", "build_service", "compose_normal"]

@@ -29,6 +29,16 @@
 #   full  all four, in this order (the default)
 # Every run is still the resolved, unchanged gate command; C10 and C11 run in both parts.
 #
+# Amendment P2 (2026-12-26, Codex REVISE e0e1e902; run 51930131314 hit the 6 h limit in
+# test-make b): --part a1|a2|b1|b2, only with --rows test-make, ONE full Make run each:
+#   a1    the clean baseline
+#   a2    the m02 specimen run, then the bounded same-environment recovery (P2-R)
+#   b1    the m01 specimen run, then the bounded same-environment recovery (P2-R)
+#   b2    an independent clean control (NOT a post-run: it does not follow b1)
+# P2-R runs the real Make target over RECOVERY_PATHS only; it replaces the same-job full
+# post-run of part b with a bounded observation (see RECOVERY_PATHS) whose pass predicate is
+# ci/ci_recovery_check.py (v1r2, P2-R3). a, b and full are unchanged; test-ci keeps a/b/full.
+#
 # Command resolution fails closed (2A-C10). Each gate `run:` line in the
 # workflow must be preceded by exactly one marker comment:
 #     # gate-reachability: lint | type | test
@@ -74,8 +84,15 @@ case "$ROWS" in
     *) echo "gate-reachability: unknown --rows $ROWS" >&2; exit 2 ;;
 esac
 case "$PART" in
-    full|a|b) ;;
+    full|a|b|a1|a2|b1|b2) ;;
     *) echo "gate-reachability: unknown --part $PART" >&2; exit 2 ;;
+esac
+case "$PART" in
+    a1|a2|b1|b2)
+        if [ "$ROWS" != "test-make" ]; then
+            echo "gate-reachability: --part $PART needs --rows test-make" >&2
+            exit 2
+        fi ;;
 esac
 if [ "$PART" != "full" ] && [ "$ROWS" != "test-ci" ] && [ "$ROWS" != "test-make" ]; then
     echo "gate-reachability: --part $PART needs --rows test-ci or test-make" >&2
@@ -220,7 +237,9 @@ if [ "$MODE" = "selftest" ]; then
     # non-C09 row, is refused (exit 2) with its own message before anything runs; a
     # generic "unknown argument" refusal does not count.
     for args in "--rows test-ci --part a" "--rows test-ci --part b" \
-        "--rows test-make --part a" "--rows test-make --part b"; do
+        "--rows test-make --part a" "--rows test-make --part b" \
+        "--rows test-make --part a1" "--rows test-make --part a2" \
+        "--rows test-make --part b1" "--rows test-make --part b2"; do
         rm -rf "$tmp/part-ok"
         # shellcheck disable=SC2086
         "$0" $args --resolve-only --venv "$VENV_DIR" --workflow "$WORKFLOW" \
@@ -234,7 +253,11 @@ if [ "$MODE" = "selftest" ]; then
     for case in "--rows test-ci --part c|unknown --part c" \
         "--rows test-unit --part a|--part a needs --rows test-ci or test-make" \
         "--rows lint-type --part b|--part b needs --rows test-ci or test-make" \
-        "--rows all --part a|--part a needs --rows test-ci or test-make"; do
+        "--rows all --part a|--part a needs --rows test-ci or test-make" \
+        "--rows test-unit --part a1|--part a1 needs --rows test-make" \
+        "--rows test-ci --part a2|--part a2 needs --rows test-make" \
+        "--rows test-ci --part b2|--part b2 needs --rows test-make" \
+        "--rows test-make --part b3|unknown --part b3"; do
         args="${case%%|*}"; want_msg="${case#*|}"
         # shellcheck disable=SC2086
         msg=$("$0" $args --venv "$VENV_DIR" --workflow "$WORKFLOW" \
@@ -245,6 +268,143 @@ if [ "$MODE" = "selftest" ]; then
         printf '%s' "$msg" | grep -qF -- "$want_msg" \
             || die "selftest P1 '$args': refused without the part message"
         log "selftest P1 '$args': refused (exit 2, '$want_msg')"
+    done
+    # P2 phase selection (PS) and cleanup (CL) (amendment P2 v1r1, Codex REVISE e0e1e902).
+    # A bounded execution fixture: a PATH shim `make` records every invocation as
+    # "<target> <kind>" (kind: clean, m02, m01, or recovery-<specimen present> when TEST_PATHS
+    # is overridden), prints `FAILED <node>` and exits 1 while a C09 specimen exists, else
+    # prints "3 passed" and exits 0. With TEST_PATHS overridden (the P2-R recovery) the shim
+    # honours the recovery invocation's own reporting (amendment P2 v1r2, Codex REVISE ec276723
+    # P2-R3): PYTEST_ADDOPTS=--collect-only prints node lines and the pytest count line (kind
+    # collect-<specimen present>); PYTEST_ADDOPTS=--junitxml=<file> writes that JUnit file
+    # (kind recovery-<specimen present>). SHIM_MODE: ok; miss (specimen run passes); recfail
+    # (recovery exits 1); recempty (exit 0, nothing collected or run); recskip (exit 0, the
+    # database node skipped); recsubset (exit 0, a collected node not executed); recnom02
+    # (exit 0, only the M01 harness node); nodb (ok, but HALOFLOW_TEST_DATABASE_URL unset).
+    # No real suite runs here.
+    mkdir -p "$tmp/bin"
+    cat > "$tmp/bin/make" <<'SHIM'
+#!/usr/bin/env bash
+target=""; rec=0
+for a in "$@"; do
+    case "$a" in VENV=*) ;; TEST_PATHS=*) rec=1 ;; *) target="$a" ;; esac
+done
+spec=none
+[ -e tests/m02/test_c09_specimen.py ] && spec=m02
+[ -e tests/m01/test_c09_twin.py ] && spec=m01
+mode="${SHIM_MODE:-ok}"
+if [ "$rec" = "1" ]; then
+    case "${PYTEST_ADDOPTS:-}" in
+        *--collect-only*) kind="collect-$spec" ;;
+        *) kind="recovery-$spec" ;;
+    esac
+elif [ "$spec" = "none" ]; then kind=clean
+else kind="$spec"; fi
+printf '%s %s\n' "$target" "$kind" >> "$SHIM_LOG"
+if [ "$spec" != "none" ] && [ "$rec" = "0" ]; then
+    if [ "$mode" = "miss" ]; then echo "3 passed"; exit 0; fi
+    node=tests/m02/test_c09_specimen.py
+    [ "$spec" = "m01" ] && node=tests/m01/test_c09_twin.py
+    echo "FAILED $node::test_specimen - assert 1 == 2"; exit 1
+fi
+if [ "$rec" = "1" ]; then
+    n1=tests/m01/test_gateway_postgres.py::test_db
+    n2=tests/m02/test_m02_db.py::test_db
+    n3=tests/m02/test_m02_db.py::test_more
+    case "$kind" in
+        collect-*)
+            case "$mode" in
+                recempty) echo "no tests collected in 0.01s" ;;
+                recsubset) printf '%s\n' "$n1" "$n2" "$n3" "" "3 tests collected in 0.01s" ;;
+                recnom02) printf '%s\n' "$n1" "" "1 test collected in 0.01s" ;;
+                *) printf '%s\n' "$n1" "$n2" "" "2 tests collected in 0.01s" ;;
+            esac
+            exit 0 ;;
+    esac
+    if [ "$mode" = "recfail" ]; then
+        echo "FAILED $n2 - injected"; exit 1
+    fi
+    xml="${PYTEST_ADDOPTS#*--junitxml=}"; xml="${xml%% *}"
+    c1='<testcase classname="tests.m01.test_gateway_postgres" name="test_db"/>'
+    c2='<testcase classname="tests.m02.test_m02_db" name="test_db"/>'
+    c2s='<testcase classname="tests.m02.test_m02_db" name="test_db"><skipped message="db"/></testcase>'
+    case "$mode" in
+        recempty) cases="" ;;
+        recskip) cases="$c1$c2s" ;;
+        recnom02) cases="$c1" ;;
+        *) cases="$c1$c2" ;;
+    esac
+    printf '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">%s</testsuite></testsuites>\n' \
+        "$cases" > "$xml"
+    echo "shim recovery ($mode)"; exit 0
+fi
+echo "3 passed"; exit 0
+SHIM
+    chmod +x "$tmp/bin/make"
+    # ps_run <part> <mode> -> sets PS_RC, PS_SEQ (invocations joined by ';'), PS_OUT
+    ps_run() {
+        local db=(HALOFLOW_TEST_DATABASE_URL="postgresql://shim@127.0.0.1:1/haloflow_test_shim")
+        [ "$2" = "nodb" ] && db=(-u HALOFLOW_TEST_DATABASE_URL)
+        rm -rf "$tmp/ps" "$tmp/ps.log"; : > "$tmp/ps.log"
+        PS_OUT=$(env -u HALOFLOW_TEST_WORKERS "${db[@]}" PATH="$tmp/bin:$PATH" \
+            SHIM_LOG="$tmp/ps.log" SHIM_MODE="$2" "$0" --rows test-make --part "$1" \
+            --venv "$VENV_DIR" --workflow "$WORKFLOW" --evidence "$tmp/ps" 2>&1)
+        PS_RC=$?
+        PS_SEQ=$(paste -sd ';' "$tmp/ps.log")
+        printf '%s\n' "$PS_OUT" >> "$LOG"
+    }
+    for case in "a1|test clean" "a2|test m02;test collect-none;test recovery-none" \
+        "b1|test m01;test collect-none;test recovery-none" "b2|test clean" \
+        "a|test clean;test m02" "b|test m01;test clean" \
+        "full|test clean;test m02;test m01;test clean"; do
+        part="${case%%|*}"; want_seq="${case#*|}"
+        ps_run "$part" ok
+        [ "$PS_RC" = "0" ] || die "selftest PS '$part': harness exited $PS_RC"
+        [ "$PS_SEQ" = "$want_seq" ] \
+            || die "selftest PS '$part': invocations '$PS_SEQ', expected '$want_seq'"
+        grep -qx "PASS (test-make, part $part)" "$tmp/ps/gate-reachability.log" \
+            || die "selftest PS '$part': no PASS line"
+        case "$part" in
+            a2|b1) grep -q "recovery clean (collected 2, passed 2, skipped 0" \
+                       "$tmp/ps/gate-reachability.log" \
+                       || die "selftest PS '$part': no recovery node record in the log" ;;
+        esac
+        [ -z "$(git status --porcelain)" ] || die "selftest PS '$part': tree not clean"
+        log "selftest PS '$part': invocations '$PS_SEQ' (positive control)"
+    done
+    for case in "a2|miss|specimen not detected|test m02" \
+        "b1|miss|specimen not detected|test m01" \
+        "a2|recfail|recovery run exited|test m02;test collect-none;test recovery-none" \
+        "b1|recfail|recovery run exited|test m01;test collect-none;test recovery-none" \
+        "a2|recempty|no node|test m02;test collect-none;test recovery-none" \
+        "b1|recempty|no node|test m01;test collect-none;test recovery-none" \
+        "a2|recskip|skipped|test m02;test collect-none;test recovery-none" \
+        "b1|recskip|skipped|test m01;test collect-none;test recovery-none" \
+        "a2|recsubset|not executed|test m02;test collect-none;test recovery-none" \
+        "b1|recnom02|tests/m02/|test m01;test collect-none;test recovery-none" \
+        "a2|nodb|HALOFLOW_TEST_DATABASE_URL|test m02;test collect-none;test recovery-none"; do
+        IFS='|' read -r part mode want_msg want_seq <<< "$case"
+        ps_run "$part" "$mode"
+        [ "$PS_RC" != "0" ] || die "selftest PS '$part' $mode: fault accepted"
+        grep -q "FAIL: .*$want_msg" "$tmp/ps/gate-reachability.log" \
+            || die "selftest PS '$part' $mode: no '$want_msg' failure"
+        [ "$PS_SEQ" = "$want_seq" ] \
+            || die "selftest PS '$part' $mode: invocations '$PS_SEQ', expected '$want_seq'"
+        [ -z "$(git status --porcelain)" ] || die "selftest CL '$part' $mode: tree not clean"
+        log "selftest PS/CL '$part' $mode: refused at '$want_msg', tree clean (negative control)"
+    done
+    for part in a2 b1; do
+        rm -rf "$tmp/cl"
+        env -u HALOFLOW_TEST_WORKERS PATH="$tmp/bin:$PATH" SHIM_LOG="$tmp/cl.log" \
+            GATE_HARNESS_INJECT_FAILURE=after-first-specimen "$0" --rows test-make \
+            --part "$part" --venv "$VENV_DIR" --workflow "$WORKFLOW" \
+            --evidence "$tmp/cl" >>"$LOG" 2>&1
+        rc=$?
+        [ "$rc" != "0" ] || die "selftest CL '$part': injected failure did not fail"
+        grep -q "injected failure after writing" "$tmp/cl/gate-reachability.log" \
+            || die "selftest CL '$part': the injected failure was not reached"
+        [ -z "$(git status --porcelain)" ] || die "selftest CL '$part': specimen left behind"
+        log "selftest CL '$part': injected failure exited $rc; specimen removed; tree clean"
     done
     # C12 agreement (PT). A parallel copy of the workflow's test line (`-n 2` added when
     # the line has none) and a serial copy (any `-n <N>` removed). Each case runs the real
@@ -326,9 +486,10 @@ status=$(git status --porcelain)
 # run_capture <label> <command...>; sets OUT and RC, never swallows the status.
 run_capture() {
     local label="$1"; shift
+    local t0=$SECONDS
     OUT=$("$@" 2>&1)
     RC=$?
-    printf '%s\n' "--- $label (exit $RC) ---" "$OUT" >> "$LOG"
+    printf '%s\n' "--- $label (exit $RC, $((SECONDS - t0))s) ---" "$OUT" >> "$LOG"
 }
 
 write_specimen() {
@@ -369,6 +530,41 @@ expect_test_failure() {
         die "$label: a collection error, not an assertion failure"
     fi
     log "$label: '$node' failed on its assertion (exit $RC)"
+}
+
+# P2-R (amendment P2, parts a2/b1): after the specimen run and its removal, the same Make
+# recipe runs in the SAME job, on the same service, over the bounded path set below (only the
+# path list is narrowed, through Make's command-line override). It is NOT the full-suite
+# post-run: a leftover only a test outside this set would see is not caught, and the M01/M02
+# fixtures reset the schemas/tenants they own before testing, so state they reset is not
+# observed either. Pass predicate (v1r2, Codex REVISE ec276723 P2-R3): the recovery
+# invocation's own reporting, through PYTEST_ADDOPTS only (the specimen gate command is
+# unchanged), is checked by ci/ci_recovery_check.py: collected == executed node set, zero
+# skipped/failed/errored, passing nodes in the M01 gateway harness and in tests/m02, and the
+# database binding set (reported without credentials). The node record stays in the evidence.
+RECOVERY_PATHS="tests/m01/test_gateway_postgres.py tests/m02"
+RECOVERY_REQUIRE=(--require tests/m01/test_gateway_postgres.py --require tests/m02/)
+
+expect_recovery() {
+    local label="$1" spec="$2" target="$3" paths="$4" rdir msg t0
+    [ ! -e "$spec" ] || die "$label: specimen $spec still present before recovery"
+    rdir="$EVIDENCE/recovery-${spec//\//_}"
+    mkdir -p "$rdir" || die "$label: cannot create $rdir"
+    t0=$SECONDS
+    run_capture "$label collect" env PYTEST_ADDOPTS="--collect-only" \
+        make VENV="$VENV" "$target" TEST_PATHS="$paths"
+    printf '%s\n' "$OUT" > "$rdir/collected.txt"
+    [ "$RC" = "0" ] || die "$label: recovery collection exited $RC"
+    run_capture "$label" env PYTEST_ADDOPTS="--junitxml=$rdir/junit.xml" \
+        make VENV="$VENV" "$target" TEST_PATHS="$paths"
+    [ "$RC" = "0" ] || die "$label: recovery run exited $RC"
+    msg=$(python3 -I ci/ci_recovery_check.py --junit "$rdir/junit.xml" \
+        --collected "$rdir/collected.txt" "${RECOVERY_REQUIRE[@]}" \
+        --binding-env HALOFLOW_TEST_DATABASE_URL --out "$rdir/record.json" 2>&1)
+    local rc=$?
+    printf '%s\n' "--- $label check (exit $rc) ---" "$msg" >> "$LOG"
+    [ "$rc" = "0" ] || die "$label: recovery check refused: $(printf '%s' "$msg" | tr '\n' ' ')"
+    log "$label: recovery clean ($msg; $((SECONDS - t0))s)"
 }
 
 ci() { bash -c "$1"; }
@@ -419,17 +615,24 @@ for path in ci:"$TEST_CMD" mk:test mu:test-unit; do
     runner=( ci "$target" ); [ "$kind" != "ci" ] && runner=( mk "$target" )
     row="2A-C09${kind}"
     case "$PART" in
-        a) specs=( tests/m02/test_c09_specimen.py ) ;;
-        b) specs=( tests/m01/test_c09_twin.py ) ;;
+        a|a2) specs=( tests/m02/test_c09_specimen.py ) ;;
+        b|b1) specs=( tests/m01/test_c09_twin.py ) ;;
+        a1|b2) specs=() ;;
         *) specs=( tests/m02/test_c09_specimen.py tests/m01/test_c09_twin.py ) ;;
     esac
-    [ "$PART" = "b" ] || expect_clean "$row baseline" "${runner[@]}"
-    for spec in "${specs[@]}"; do
+    case "$PART" in full|a|a1) expect_clean "$row baseline" "${runner[@]}" ;; esac
+    for spec in ${specs[@]+"${specs[@]}"}; do
         write_specimen "$spec" "$TEST_SPECIMEN"
         expect_test_failure "$row $spec" "$spec::test_specimen" "${runner[@]}"
         remove_specimen "$spec"
+        case "$PART" in
+            a2|b1) expect_recovery "$row $spec recovery" "$spec" "$target" "$RECOVERY_PATHS" ;;
+        esac
     done
-    [ "$PART" = "a" ] || expect_clean "$row post-run" "${runner[@]}"
+    case "$PART" in
+        full|b) expect_clean "$row post-run" "${runner[@]}" ;;
+        b2) expect_clean "$row independent clean control" "${runner[@]}" ;;
+    esac
 done
 
 # --- 2A-F03 (via the C07 path lists): tests/conftest.py is in both lint scopes

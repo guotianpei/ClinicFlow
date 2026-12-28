@@ -12,7 +12,8 @@ Run twice by default; the two traces must be identical (determinism), else nothi
         # --check: compare with the pinned module; --profile (E4): the eligibility install
         # profile (target 126) generates installed_profile_eligibility.py; FX3a: --profile fax
         # generates installed_profile_fax.py; VB1 CP7b: --profile voice generates
-        # installed_profile_voice.py
+        # installed_profile_voice.py; vbc CP-H: --profile voice-vbc generates
+        # installed_profile_voice_vbc.py
 
 Requires HALOFLOW_SYNTHETIC_PG_BIN (PostgreSQL 17 binaries).
 """
@@ -43,7 +44,10 @@ TARGETS = {"default": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_p
            # FX-IN FX3a: the fax install profile (target 144)
            "fax": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_fax.py",
            # VB1 CP7b: the voice install profile (target 238)
-           "voice": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_voice.py"}
+           "voice": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_voice.py",
+           # vbc G-WIRE/G-OPS CP-H: the voice-vbc install profile (target 254)
+           "voice-vbc": HALOFLOW / "src" / "haloflow" / "synthetic"
+           / "installed_profile_voice_vbc.py"}
 from haloflow.synthetic.profiles import TARGETS as REGISTRY_TARGET  # noqa: E402
 PROFILE = ["default"]
 COMPLETION_POINTS = {

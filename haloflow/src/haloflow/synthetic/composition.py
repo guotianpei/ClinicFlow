@@ -219,7 +219,7 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
                             include_d3a: bool = False, include_d3b: bool = False,
                             include_d3c: bool = False, include_d3c2: bool = False,
                             include_d3c3: bool = False, include_vb1: bool = False,
-                            include_vbc: bool = False) -> Any:
+                            include_vbc: bool = False, include_vbc_ops: bool = False) -> Any:
     """The synthetic statement catalogue: the S-I TEST catalogue plus (by default) the three
     B5 keys. `include_b5=False` is the S-I TEST catalogue alone, as the M05 S-I/S-J test
     harness uses it (`tests/m05/si_support.si_catalog`). Pinned by B1-E2 / B5-E2.
@@ -264,6 +264,8 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         raise ValueError("voice booking VB1 composes on D3c-3 (and HX1 in the registry)")
     if include_vbc and not include_vb1:  # vbc adds no statement key (its gateways are direct)
         raise ValueError("connected booking vbc composes on voice booking VB1")
+    if include_vbc_ops and not include_vbc:  # G-OPS CP-H: the health read key (t254)
+        raise ValueError("vbc operations compose on connected booking vbc")
     # FX1/FX2 add no statement key: their gateways are reached by test rows and, from FX3, by
     # the fax services (FX3's five keys, below).
     extra: tuple[StatementDefinitions, ...] = (B5_STATEMENTS,) if include_b5 else ()
@@ -333,8 +335,19 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         from haloflow.m05.vb_statements import VB1_STATEMENTS
 
         extra = (*extra, VB1_STATEMENTS)
+    protected = _protected()
+    if include_vbc_ops:                   # G-OPS CP-H: the vbc health read (READ, unprotected)
+        from haloflow.m05.vbc_statements import (
+            VBC_HEALTH_STATEMENTS,
+            VBC_RUNTIME_PROTECTED,
+            VBC_RUNTIME_STATEMENTS,
+        )
+
+        # G-WIRE CP-R (plan v1r3 4): the 11 runtime keys, WRITE, activation-protected
+        extra = (*extra, VBC_RUNTIME_STATEMENTS, VBC_HEALTH_STATEMENTS)
+        protected = protected | VBC_RUNTIME_PROTECTED
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
-                                   activation_protected=_protected())
+                                   activation_protected=protected)
 
 
 def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = False,
@@ -348,7 +361,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_d3b3: bool | None = None,
                              include_d3c: bool = False, include_d3c2: bool = False,
                              include_d3c3: bool = False, include_hx1: bool = False,
-                             include_vb1: bool = False, include_vbc: bool = False) -> Any:
+                             include_vb1: bool = False, include_vbc: bool = False,
+                             include_vbc_ops: bool = False) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -391,6 +405,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         raise ValueError("voice booking VB1 composes on HX1")
     if include_vbc and not include_vb1:
         raise ValueError("connected booking vbc composes on voice booking VB1")
+    if include_vbc_ops and not include_vbc:
+        raise ValueError("vbc operations compose on connected booking vbc")
     from haloflow.m05.eligibility_doc_units import (
         EL5_INSTALLED_STATE_PROFILES,
         EL5_TENANT_MIGRATIONS,
@@ -516,6 +532,14 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
 
         fx1_units = (*fx1_units, VBC_TENANT_MIGRATIONS)
         fx1_profiles.update(VBC_INSTALLED_STATE_PROFILES)
+    if include_vbc_ops:  # G-OPS CP-H: t253..t254 (ending_since, health; target 254)
+        from haloflow.m05.vbc_units import (
+            VBC_OPS_INSTALLED_STATE_PROFILES,
+            VBC_OPS_TENANT_MIGRATIONS,
+        )
+
+        fx1_units = (*fx1_units, VBC_OPS_TENANT_MIGRATIONS)
+        fx1_profiles.update(VBC_OPS_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()

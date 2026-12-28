@@ -42,10 +42,10 @@ def _parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="provision the synthetic clinic (resumable)")
     init.add_argument("--i-attest-disposable-cluster", dest="attest", action="store_true",
                       help="attest that the target cluster is dedicated and disposable")
-    init.add_argument("--profile", choices=("default", "eligibility", "voice"),
+    init.add_argument("--profile", choices=("default", "eligibility", "voice", "voice-vbc"),
                       default="default",
                       help="install profile (E4): default (target 97) or eligibility (127);"
-                           " VB1 CP7b: voice (238)")
+                           " VB1 CP7b: voice (238); vbc: voice-vbc (254)")
     commands.add_parser("status", help="read-only status of the synthetic install")
     serve = commands.add_parser("serve", help="run the synthetic app (loopback only)")
     serve.add_argument("--host", default=DEFAULT_HOST)

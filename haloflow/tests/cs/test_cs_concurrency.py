@@ -38,10 +38,11 @@ def test_cs_cg00_expressions_in_subset() -> None:
         gh_expr.evaluate(conc["cancel-in-progress"], ctx())
 
 
-def test_cs_cg01_nine_distinct_groups_in_one_full_run() -> None:
+def test_cs_cg01_eleven_distinct_groups_in_one_full_run() -> None:
+    # amendment P2 (2026-12-26): eleven FULL entries (was nine)
     groups = full_groups()
-    assert len(groups) == 9
-    assert len({g for g, _ in groups.values()}) == 9
+    assert len(groups) == 11
+    assert len({g for g, _ in groups.values()}) == 11
     assert all(g for g, _ in groups.values())
 
 
@@ -76,7 +77,7 @@ def test_cs_cg05_cg07_unique_non_cancelling(event: str, attempt: str) -> None:
         assert a[key][0] != b[key][0], key
         assert a[key][1] is False and b[key][1] is False
         assert a[key][0] not in pr_groups
-    assert len({g for g, _ in a.values()}) == 9
+    assert len({g for g, _ in a.values()}) == 11  # amendment P2 (was 9)
 
 
 def test_cs_cg07b_rerun_attempts_distinct() -> None:

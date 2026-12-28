@@ -400,8 +400,11 @@ class SyntheticLifecycle:
                  application_name: str | None = None,
                  profile: str = "default",
                  clearinghouse_factory: Callable[[], Any] | None = None,
-                 voice_clock: Callable[[], Any] | None = None) -> None:
+                 voice_clock: Callable[[], Any] | None = None,
+                 voice_extension: Any = None) -> None:
         self._environ = dict(environ)
+        # vbc G-WIRE CP-R (plan v1r3 5): passed only by vbc_serve; handed to VbRuntime.start
+        self._voice_extension = voice_extension
         # VB1 CP7b (voice profile): the voice runtime, registered before any acquisition
         # (design v1r4 3.1); `voice_clock` is the EffectiveClock base (tests freeze it).
         self.voice: Any = None
@@ -530,14 +533,14 @@ class SyntheticLifecycle:
         from haloflow.synthetic.runtime import SyntheticRuntime
 
         env = self._environ
-        if self.profile == profiles.VOICE:          # VB1 CP7b: voice budgets, before any I/O
+        if profiles.has_voice(self.profile):        # VB1 CP7b / vbc P2: voice budgets, before I/O
             check_voice_budget(self.config)
         check_a0(env, attest_flag=True)                                    # A0: no I/O
         endpoint = parse_admin_dsn(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"], env)
         state_dir = env["HALOFLOW_SYNTHETIC_STATE"]
         # VB1 CP7b F1: voice starts may race (K_V decides); a bounded wait on the read lock only
         with StateDir(state_dir).locked(
-                wait_s=STATE_WAIT_S if self.profile == profiles.VOICE else 0.0) as st:
+                wait_s=STATE_WAIT_S if profiles.has_voice(self.profile) else 0.0) as st:  # P3
             state = st.read()
         if state is None:
             raise SyntheticRefused("STATE_MISSING")
@@ -554,7 +557,7 @@ class SyntheticLifecycle:
         self.note_keys_names = tuple(sorted(state["note_keys"]))
         fire("b3.start.a0", {})
         runtime_app = self.application_name
-        if installed == profiles.VOICE:       # VB1 CP7b 3.1: registered, holding nothing
+        if profiles.has_voice(installed):     # VB1 CP7b 3.1 / vbc P4: registered, holding nothing
             from haloflow.synthetic.vb_runtime import VbRuntime
 
             self.voice = VbRuntime(application_name=self.application_name)
@@ -613,7 +616,8 @@ class SyntheticLifecycle:
             await self.voice.start(
                 endpoint=endpoint, expected=str(runtime.expected), schema=state["schema_key"],
                 target_oid=int(state["target_oid"]), tenant_id=state["tenant_id"], rt=rt,
-                base=self._voice_clock, request_stop=self.request_stop, fire=fire)
+                base=self._voice_clock, request_stop=self.request_stop, fire=fire,
+                extension=self._voice_extension)
         self.services = wiring.build_services(
             rt, self.note_keys, state, profile=installed,
             fax=None if self.fax is None else self.fax.service)

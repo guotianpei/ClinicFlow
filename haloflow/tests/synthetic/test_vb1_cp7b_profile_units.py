@@ -38,8 +38,10 @@ def _m(name: str) -> ModuleType:
 def test_cp7b_u_profile_voice_registered() -> None:
     p = _m("profiles")
     assert p.VOICE == "voice"
-    assert p.PROFILES == ("default", "eligibility", "fax", "voice")
-    assert p.TARGETS == {"default": 97, "eligibility": 135, "fax": 153, "voice": 238}
+    # vbc CP-H (plan v1r3 3.1 P1, additive; declared amendment): the set gains voice-vbc (254)
+    assert p.PROFILES == ("default", "eligibility", "fax", "voice", "voice-vbc")
+    assert p.TARGETS == {"default": 97, "eligibility": 135, "fax": 153, "voice": 238,
+                         "voice-vbc": 254}
     assert p.valid("voice") == "voice"
     assert p.has_eligibility("voice") is True
     assert p.schedulers("voice") == p.schedulers("eligibility")

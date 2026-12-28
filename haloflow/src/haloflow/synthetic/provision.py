@@ -83,6 +83,7 @@ from haloflow.synthetic.seal_scope import (
     RUNTIME_MUTABLE_TABLES,
     VB_INSTALL_SEALED_TABLES,
     VB_RUNTIME_MUTABLE_TABLES,
+    VBC_RUNTIME_MUTABLE_TABLES,
     generic_table,
     is_runtime_mutable,
     reduced_baseline,
@@ -111,6 +112,8 @@ def profile_module(profile: str) -> ModuleType:
             return importlib.import_module("haloflow.synthetic.installed_profile_fax")
         if profile == profiles.VOICE:                                       # VB1 CP7b
             return importlib.import_module("haloflow.synthetic.installed_profile_voice")
+        if profile == profiles.VOICE_VBC:                                   # vbc P6
+            return importlib.import_module("haloflow.synthetic.installed_profile_voice_vbc")
         return importlib.import_module("haloflow.synthetic.installed_profile")
     except ModuleNotFoundError:
         raise SyntheticRefused("STATE_DIVERGED", ("profile",)) from None
@@ -184,6 +187,11 @@ def inventory(profile: str) -> frozenset[str]:
         return (INSTALL_SEALED_TABLES | RUNTIME_MUTABLE_TABLES | EL_INSTALL_SEALED_TABLES
                 | EL_RUNTIME_MUTABLE_TABLES | D3_INSTALL_SEALED_TABLES
                 | VB_INSTALL_SEALED_TABLES | VB_RUNTIME_MUTABLE_TABLES)
+    if profile == profiles.VOICE_VBC:                                       # vbc P7
+        return (INSTALL_SEALED_TABLES | RUNTIME_MUTABLE_TABLES | EL_INSTALL_SEALED_TABLES
+                | EL_RUNTIME_MUTABLE_TABLES | D3_INSTALL_SEALED_TABLES
+                | VB_INSTALL_SEALED_TABLES | VB_RUNTIME_MUTABLE_TABLES
+                | VBC_RUNTIME_MUTABLE_TABLES)
     return INSTALL_SEALED_TABLES | RUNTIME_MUTABLE_TABLES
 LOGIN_GROUPS: Final = {"runtime": RUNTIME_ROLE, "migrator": MIGRATOR_ROLE,
                        "provisioner": PROVISIONER_ROLE, "audit_projector": AUDIT_PROJECTOR_ROLE,
@@ -453,7 +461,7 @@ def _run_settings(ctx: _Ctx) -> None:
             from haloflow.synthetic.fax_wiring import SYN_FAX_LINE
 
             install_line(c, str(ctx.state["tenant_id"]), SYN_FAX_LINE)
-        if _ACTIVE.get() == profiles.VOICE:            # VB1 CP7b: binding + line, no credential
+        if profiles.has_voice(_ACTIVE.get()):          # VB1 CP7b / vbc P8: binding + line only
             from haloflow.synthetic import vb_fixtures
 
             row = vb_fixtures.binding()

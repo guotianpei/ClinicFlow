@@ -28,12 +28,16 @@ FULL = [
     ("verify-m01-reach", "lint-type", "full"),
     ("verify-m01-reach", "test-ci", "a"),
     ("verify-m01-reach", "test-ci", "b"),
-    ("verify-m01-reach", "test-make", "a"),
-    ("verify-m01-reach", "test-make", "b"),
+    # amendment P2 (2026-12-26): four single-run Make parts replace test-make a/b
+    ("verify-m01-reach", "test-make", "a1"),
+    ("verify-m01-reach", "test-make", "a2"),
+    ("verify-m01-reach", "test-make", "b1"),
+    ("verify-m01-reach", "test-make", "b2"),
     ("verify-m01-reach", "test-unit", "full"),
     ("verify-m01-mutation", None, None),
     ("verify-m01-b2-mutation", None, None),
 ]
+MAKE_PARTS = [("verify-m01-reach", "test-make", p) for p in ("a1", "a2", "b1", "b2")]
 RESULTS = {
     "resolve": "success",
     "verify-m01": "success",
@@ -130,7 +134,7 @@ def test_cs_id01_all_match_resolve_pass(tmp_path: Path) -> None:
 )
 def test_cs_id02_id04_one_job_differs_fails(tmp_path: Path, field: str, value: str) -> None:
     for j, r, p in FULL:
-        over = {field: value} if (j, r, p) == ("verify-m01-reach", "test-make", "b") else {}
+        over = {field: value} if (j, r, p) == ("verify-m01-reach", "test-make", "b1") else {}
         put(tmp_path, record(j, r, p, **over))
     problems = check(tmp_path)
     assert problems and any("test-make" in x and field in x for x in problems), problems
@@ -297,7 +301,7 @@ def test_cs_id22_future_attempt_fails(tmp_path: Path) -> None:
 
 
 def test_cs_id24_retained_advisory_history_excluded_by_pattern(tmp_path: Path) -> None:
-    """The run holds an attempt-1 advisory artifact and nine attempt-2 FULL artifacts; only
+    """The run holds an attempt-1 advisory artifact and eleven attempt-2 FULL artifacts; only
     names matching the workflow's actual download pattern reach the checker."""
     from fnmatch import fnmatchcase
 
@@ -315,8 +319,56 @@ def test_cs_id24_retained_advisory_history_excluded_by_pattern(tmp_path: Path) -
         if fnmatchcase(sub.name, pattern):
             sub.rename(chosen / sub.name)
     assert not any("advisory" in s.name for s in chosen.iterdir())
-    assert len(list(chosen.iterdir())) == 9
+    assert len(list(chosen.iterdir())) == 11
     assert check(chosen, attempt=2) == []
+
+
+# --- amendment P2: single-run Make parts (ID31p-ID35p) ----------------------------------------
+
+
+@pytest.mark.parametrize("omit", MAKE_PARTS, ids=lambda e: e[2])
+def test_cs_id31p_each_make_part_omitted_fails(tmp_path: Path, omit: tuple[str, ...]) -> None:
+    for j, r, p in FULL:
+        if (j, r, p) != omit:
+            put(tmp_path, record(j, r, p))
+    problems = check(tmp_path)
+    assert any("test-make" in x and omit[2] in x for x in problems), problems
+
+
+def test_cs_id32p_old_make_a_b_cannot_replace_parts(tmp_path: Path) -> None:
+    """Records for the retired test-make a/b entries (well-formed, right tuple, right run) do
+    not satisfy the four new parts: they are unknown entries and the parts are missing."""
+    for j, r, p in FULL:
+        if (j, r, p) not in MAKE_PARTS:
+            put(tmp_path, record(j, r, p))
+    put(tmp_path, record("verify-m01-reach", "test-make", "a"))
+    put(tmp_path, record("verify-m01-reach", "test-make", "b"))
+    problems = check(tmp_path)
+    for part in ("a1", "a2", "b1", "b2"):
+        assert any("test-make" in x and part in x for x in problems), (part, problems)
+
+
+@pytest.mark.parametrize("target", MAKE_PARTS, ids=lambda e: e[2])
+@pytest.mark.parametrize("field", ["tested_sha", "head_sha", "base_sha"])
+def test_cs_id33p_make_part_wrong_tuple_fails(
+    tmp_path: Path, target: tuple[str, ...], field: str
+) -> None:
+    for j, r, p in FULL:
+        put(tmp_path, record(j, r, p, **({field: "e" * 40} if (j, r, p) == target else {})))
+    problems = check(tmp_path)
+    assert any(target[2] in x and field in x for x in problems), problems
+
+
+@pytest.mark.parametrize(
+    ("claimed", "named"), [("a1", "a2"), ("a2", "b1"), ("b1", "b2"), ("b2", "a1")]
+)
+def test_cs_id34p_make_part_misattributed_fails(tmp_path: Path, claimed: str, named: str) -> None:
+    for j, r, p in FULL:
+        if (r, p) == ("test-make", named):
+            put(tmp_path, record(j, r, claimed), ident().artifact_name("full", j, r, p, RUN, "1"))
+        else:
+            put(tmp_path, record(j, r, p))
+    assert check(tmp_path)
 
 
 def test_cs_id25_unselected_older_record_not_tuple_bound(tmp_path: Path) -> None:
@@ -567,6 +619,11 @@ def test_cs_id23_advisory_stage_positive(merge_repo: dict[str, Any], tmp_path: P
         ("full", "verify-m01-reach", "test-ci", "c"),
         ("full", "verify-m01", "test-ci", "a"),
         ("other", "verify-m01", "-", "-"),
+        # amendment P2: the retired Make parts and the new part names on other rows
+        ("full", "verify-m01-reach", "test-make", "a"),
+        ("full", "verify-m01-reach", "test-make", "b"),
+        ("full", "verify-m01-reach", "test-ci", "a1"),
+        ("full", "verify-m01-reach", "test-unit", "b2"),
     ],
 )
 def test_cs_id30_invalid_kind_job_combination_refused(
@@ -611,3 +668,33 @@ def test_cs_id30b_reach_entry_stage_positive(merge_repo: dict[str, Any], tmp_pat
     )
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert (rec["rows"], rec["part"]) == ("test-ci", "b")
+
+
+@pytest.mark.parametrize("part", ["a1", "a2", "b1", "b2"])
+def test_cs_id35p_make_part_stage_positive(
+    merge_repo: dict[str, Any], tmp_path: Path, part: str
+) -> None:
+    """Amendment P2: each new single-run Make part stages and records its own part."""
+    r = merge_repo
+    out = tmp_path / "identity.json"
+    assert (
+        stage(
+            r["src"],
+            out,
+            job="verify-m01-reach",
+            rows="test-make",
+            part=part,
+            tested=r["M"],
+            head=r["H"],
+            base=r["B"],
+            parents=[r["B"], r["H"]],
+        )
+        == 0
+    )
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    assert (rec["kind"], rec["job"], rec["rows"], rec["part"]) == (
+        "full",
+        "verify-m01-reach",
+        "test-make",
+        part,
+    )

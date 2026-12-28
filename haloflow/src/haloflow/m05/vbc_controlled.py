@@ -32,6 +32,10 @@ Green-prep details (where the design is silent):
   same clinic scope as the op). A read_canonical answer that is not an UNRESOLVED op with its
   staff item, an unparsable canonical, or an unknown / failed inner list is "UNKNOWN" with no
   reconcile call. A reconcile refusal from the gateway propagates (it is not "UNKNOWN").
+- vbc G-OPS CP-O: a read_canonical refused P0002 `VBC_NOT_FOUND` (no such op in this clinic) is
+  "UNKNOWN" with no reconcile call; any other read error propagates. `between_ops` (optional) is
+  awaited right after read_canonical returned, before the inner list (the control host's
+  `reconcile.between_ops` pause).
 - A7: when the inner `book` raises, the staged `book` still discards it, closes the attribution
   latch and returns `BookRaw(TIMEOUT)` (`book_error` records it: the attempt is inconclusive,
   C4s).
@@ -86,6 +90,12 @@ ATTR_DIGEST_KEYS: Final = ("appointment_ref", "department_id", "end_utc", "locat
 #: the wall-time poll of a held latch (pacing only; no deadline is decided by the wall clock)
 _POLL_S: Final = 0.01
 _STAGED: Final = "staged"
+#: G-WIRE CP-R (plan v1r3 5 "Controlled identity"): the controlled role, the two statements it
+#: may run (no catalogue key), the backend suffix (`<app>/v<L>/ctl`) and the per-op budget
+CONTROLLED_ROLE: Final = "haloflow_vbc_controlled"
+CONTROLLED_STATEMENTS: Final = ("m05_vbc_read_canonical", "m05_vbc_reconcile")
+CTL_SUFFIX: Final = "ctl"
+CTL_OP_S: Final = 5.0
 _Z: Final = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -110,6 +120,11 @@ class StagedAdapter:
         self._a7_armed = True
 
     @property
+    def a7_armed(self) -> bool:
+        """True while `arm_a7` waits for the next `book` (vbc G-OPS CP-O status latch)."""
+        return self._a7_armed
+
+    @property
     def attribution_closed(self) -> bool:
         return self._attribution_closed
 
@@ -124,6 +139,11 @@ class StagedAdapter:
     def book_held(self) -> bool:
         """True while an A6b hold is in force."""
         return self._book_held
+
+    @property
+    def book_pending(self) -> bool:
+        """True while an A6b hold is armed and the next `book` has not consumed it (CP-O)."""
+        return self._book_gate is not None
 
     # --- the staged methods ----------------------------------------------------------------------
 
@@ -289,9 +309,19 @@ class ControlledTestService(VbcService):
     def _now(self) -> str:
         return self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-    async def reconcile(self, *, clinic_id: str, op_id: str, probe_record_id: str) -> str:
-        read = await self.control_gateways.call("m05_vbc_read_canonical", {
-            "clinic_id": clinic_id, "op_id": op_id, "now": self._now()})
+    async def reconcile(self, *, clinic_id: str, op_id: str, probe_record_id: str,
+                        between_ops: Callable[[], Awaitable[None]] | None = None) -> str:
+        from haloflow.synthetic.vb_runtime import GatewayError
+
+        try:
+            read = await self.control_gateways.call("m05_vbc_read_canonical", {
+                "clinic_id": clinic_id, "op_id": op_id, "now": self._now()})
+        except GatewayError as error:
+            if (error.sqlstate, error.message) == ("P0002", "VBC_NOT_FOUND"):
+                return "UNKNOWN"          # no such op of this clinic: no evidence (CP-O)
+            raise
+        if between_ops is not None:
+            await between_ops()
         canon = _canonical_of(read.get("canonical"))
         binding = _binding_of(clinic_id, read.get("binding"))
         item_id = read.get("item_id")
@@ -327,6 +357,75 @@ class ControlledTestService(VbcService):
         return "LINKED" if out.get("outcome") == "LINKED" else "UNKNOWN"
 
 
+class ControlledGateways:
+    """vbc G-WIRE CP-R red skeleton (plan v1r3 5, "Controlled identity"). Each call is one `/ctl`
+    op (`voice.ops`): a fresh login as the install's migrator, BEGIN, the guard,
+    `SET LOCAL ROLE haloflow_vbc_controlled`, `set_config('app.tenant_id')`, a check that
+    `current_user` is the controlled role (appended to `roles`), the ONE fixed statement
+    (`m05_vbc_read_canonical` or `m05_vbc_reconcile` only), COMMIT, close. Never pooled, never a
+    fallback; any failure closes the connection. A database error is
+    `vb_runtime.GatewayError(sqlstate, message)` (a body refusal keeps its SQLSTATE and primary
+    message, e.g. P0001 VBC_COMMAND_MALFORMED); `roles` records the live `current_user` read
+    inside the transaction, never a constant."""
+
+    def __init__(self, voice: Any, *, endpoint: Any, schema: str, tenant_id: str,
+                 expected: str, login: Mapping[str, str], budget: float = CTL_OP_S) -> None:
+        import dataclasses
+
+        self.roles: list[str] = []
+        self._voice = voice
+        self._schema = schema
+        self._tenant_id = tenant_id
+        self._expected = expected
+        self._budget = budget
+        # the install's migrator login (member of the controlled role with SET, no INHERIT)
+        self._endpoint = dataclasses.replace(endpoint, user=login["role"],
+                                             password=login["password"])
+
+    async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
+        if gateway not in CONTROLLED_STATEMENTS:
+            raise KeyError(gateway)
+        import psycopg
+        from psycopg import sql
+        from psycopg.types.json import Jsonb
+
+        from haloflow.synthetic.guard import guard_async
+        from haloflow.synthetic.vb_admin import Op, admin_op_connect
+        from haloflow.synthetic.vb_runtime import GatewayError
+
+        async def body(op: Op) -> Any:
+            conn = await admin_op_connect(self._endpoint, self._budget, read_only=False,
+                                          application_name=self._voice.name(CTL_SUFFIX))
+            try:
+                if op.abandoned:
+                    return None
+                await conn.set_autocommit(False)
+                await guard_async(conn, self._expected, shared=True)
+                await conn.execute(sql.SQL("SET LOCAL ROLE {}").format(
+                    sql.Identifier(CONTROLLED_ROLE)))
+                await conn.execute("SELECT pg_catalog.set_config('app.tenant_id', %s, true)",
+                                   (self._tenant_id,))
+                cur = await conn.execute("SELECT current_user")
+                row = await cur.fetchone()
+                # the live observation of this transaction, recorded before the statement runs
+                self.roles.append(str(row[0]) if row is not None else "")
+                if row is None or row[0] != CONTROLLED_ROLE:
+                    raise PermissionError("controlled role not in effect")
+                cur = await conn.execute(sql.SQL("SELECT {}.{}(%s)").format(
+                    sql.Identifier(self._schema), sql.Identifier(gateway)), (Jsonb(command),))
+                out = await cur.fetchone()
+                await conn.commit()
+                return None if out is None else out[0]
+            finally:
+                await conn.close()
+
+        try:
+            value = await self._voice.ops.run(CTL_SUFFIX, body, self._budget)
+        except psycopg.Error as error:
+            raise GatewayError(error.sqlstate, error.diag.message_primary) from None
+        return value if isinstance(value, dict) else {"value": value}
+
+
 def build_controlled_test_service(*, vb1_gateways: GatewayPort, vbc_gateways: Any,
                                   control_gateways: Any, inner: SchedulingAdapter,
                                   settings: Any, display_map: dict[str, Any], clock: Clock,
@@ -348,5 +447,27 @@ def build_controlled_test_service(*, vb1_gateways: GatewayPort, vbc_gateways: An
     return service
 
 
-__all__ = ["A6B_DEADLINE_S", "ATTR_DIGEST_KEYS", "CONTROLLED_ENV", "ControlledTestService",
-           "StagedAdapter", "attr_digest", "build_controlled_test_service"]
+def compose_controlled(voice: Any, staged: StagedAdapter, *, vbc_gateways: Any,
+                       control_gateways: Any, settings: Any, display_map: dict[str, Any],
+                       environ: Mapping[str, str] | None = None,
+                       pause: Any = None) -> ControlledTestService:
+    """vbc G-WIRE CP-R (plan v1r3 5): the controlled-test service over the EXISTING voice
+    composition (`voice.service` already runs over `staged`, the extension's `wrap_adapter`).
+    Refuses unless `environ` (default `os.environ`) has `VBC_CONTROLLED_TEST=1`.
+    `build_controlled_test_service` is unchanged (S6)."""
+    env = os.environ if environ is None else environ
+    if env.get(CONTROLLED_ENV) != "1":
+        raise PermissionError(f"the controlled-test service requires {CONTROLLED_ENV}=1")
+    observed = _EndObserver(vbc_gateways)
+    translator = Translator(observed, voice.service, settings=settings, display_map=display_map,
+                            clock=voice.clock, pause=pause)
+    service = ControlledTestService(voice.service, translator, staged, control_gateways,
+                                    voice.clock)
+    observed.on_end_done = service.note_end_done
+    return service
+
+
+__all__ = ["A6B_DEADLINE_S", "ATTR_DIGEST_KEYS", "CONTROLLED_ENV", "CONTROLLED_ROLE",
+           "CONTROLLED_STATEMENTS", "CTL_OP_S", "CTL_SUFFIX", "ControlledGateways",
+           "ControlledTestService", "StagedAdapter", "attr_digest",
+           "build_controlled_test_service", "compose_controlled"]
