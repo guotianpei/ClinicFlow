@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sys
 import threading
 import time
@@ -71,7 +72,12 @@ def main() -> None:
                "vbc_ops": vbc_ops.__file__, "vbc_serve": vbc_serve.__file__,
                "executable": sys.executable, "flags_safe_path": bool(sys.flags.safe_path),
                "flags_isolated": bool(sys.flags.isolated)}
-    (bar / "origins.json").write_text(json.dumps(origins))
+    # Atomic publish (write a temp file, then os.replace): the parent's child_origins() polls
+    # for existence and then parses, so a plain write_text could be observed empty (CI
+    # 52421705656, test_cpo_o4_a6b_deadline_inconclusive: JSONDecodeError at char 0).
+    tmp = bar / "origins.json.tmp"
+    tmp.write_text(json.dumps(origins))
+    os.replace(tmp, bar / "origins.json")
     if not str(Path(haloflow.__file__).resolve()).startswith(str(Path(src).resolve())):
         raise SystemExit(f"CP-O child: haloflow imported from outside {src}: {haloflow.__file__}")
 
@@ -232,8 +238,6 @@ def main() -> None:
     if cpo.get("socket_owner_inject"):
         # CPO-R3: INJECTED ownership input for the control socket path only: os.lstat of
         # `<run dir>/vbc-control.sock` reports another uid; every other path and field is real.
-        import os
-
         rd_sock = str(Path(json.loads(sys.argv[1])["environ"]["VBC_RUN_DIR"])
                       / vbc_control.SOCKET_NAME)
         real_lstat = os.lstat
