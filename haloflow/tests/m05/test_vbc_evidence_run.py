@@ -923,8 +923,10 @@ def test_r2_14_run_key_is_never_written_and_changes_the_tokens(
     ("GET", f"https://{SPEC_HOST}/v1/195977/appointments/booked"),
     ("DELETE", f"https://{SPEC_HOST}/v1/195977/appointments/A-1"),
     ("DELETE", f"https://{SPEC_HOST}/v1/195977/appointments/A-1/cancel"),
+    ("GET", f"https://{SPEC_HOST}/v1/195977/appointments/A.1"),
+    ("GET", f"https://{SPEC_HOST}:8443/v1/195977/appointments/A-1"),
 ], ids=["other-host", "http", "other-practice", "openslots", "booked", "delete",
-        "delete-cancel"])
+        "delete-cancel", "bad-id", "port"])
 def test_r2_15_requests_outside_the_route_table_never_leave_the_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, target: str
 ) -> None:
@@ -1753,6 +1755,8 @@ def test_r2_25_publication_failure_stages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     res = _cap1_run(tmp_path)
+    clean = do_build(tmp_path, res, not_probed(), name="clean.json")  # unfaulted reference
+    assert clean.code == 0, clean.err
     real_fsync, real_link, real_unlink = os.fsync, os.link, os.unlink
     evidence = tmp_path / "evidence.json"
 
@@ -1789,6 +1793,17 @@ def test_r2_25_publication_failure_stages(
     assert bool(temps) is expected[2]
     if stage == "P2-concurrent":
         assert evidence.read_text() == "competitor"
+    if stage in ("P3-unlink", "P4-dirsync"):
+        # A2-RED-4: what was published is the complete verified file, byte for byte
+        kept = evidence.read_bytes()
+        assert kept == clean.record
+        loaded = vbc_evidence.load_evidence(
+            kept, res.record, trusted=vbc_evidence.TrustedRun(res.run_id, sha(res.record),
+                                                              sha(kept)),
+            practice_id=PRACTICE, export_index={})
+        assert loaded.mode == "fixture"
+    if stage == "P3-unlink":
+        assert [t.read_bytes() for t in temps] == [clean.record]
 
 
 def test_r2_25_redacted_proof_refused(tmp_path: Path) -> None:
@@ -1966,3 +1981,270 @@ def test_r2_28_result_of_a_book_that_raised_is_refused_without_request(tmp_path:
     assert "refused: RESULT_UNKNOWN" in res2.err
     # RESULT_OF: the referenced book raised; the read-back step sends nothing and ends the run
     assert [r.method for r in fake2.seen] == ["GET", "PUT"]
+
+
+# =============================================================================================
+# v1r1 corrections (Codex 9c3acba3): A2-RED-1 .. A2-RED-4 and CLI entry coverage
+# =============================================================================================
+
+
+def _with_note(base: object, note: str) -> bytes:
+    """A JSON reply text: `base` (a one-row list) with a raw `"note": <note>` member appended."""
+    text = json.dumps(base)
+    assert text.endswith("}]")
+    return (text[:-2] + f', "note": {note}}}]').encode()
+
+
+BODY_CASES = {  # name -> (raw JSON member text, expected recorded value or None for body null)
+    "overflow": ("1e999", None),
+    "lone-surrogate": ('"\\ud800"', None),
+    "finite": ("1e3", 1000.0),
+    "unicode": ('"\\u00e9t\\u00e9"', "été"),
+}
+
+
+@pytest.mark.parametrize("case", list(BODY_CASES))
+def test_a2_red_1_get_body_boundary_keeps_the_exchange(tmp_path: Path, case: str) -> None:
+    raw, value = BODY_CASES[case]
+    fake = Fake()
+    fake.override = lambda r: httpx.Response(200, content=_with_note([row("A-1")], raw)) \
+        if r.url.path.endswith("/appointments/A-1") else None
+    res = go(cfg(tmp_path), steps(read_step("A-1")), fake)
+    assert res.code == 0, res.err
+    assert len(fake.seen) == 1 and len(res.obs) == 1
+    obs = res.obs[0]
+    assert (obs["seq"], obs["operation"], obs["request"]["appointment_id"], obs["outcome"],
+            obs["status"]) == (2, "read_appointment", "A-1", "RESPONSE", 200)
+    if value is None:
+        assert obs["body"] is None
+    else:
+        assert obs["body"] == [{**row("A-1", ptok(P1)), "note": value}]
+    assert res.lines[-1]["observations"] == 1
+    assert do_build(tmp_path, res, not_probed()).code == 0
+
+
+@pytest.mark.parametrize("case", list(BODY_CASES))
+def test_a2_red_1_put_body_boundary_keeps_the_exchange_after_booked(
+    tmp_path: Path, case: str
+) -> None:
+    raw, value = BODY_CASES[case]
+    fake = Fake()
+    fake.book_replies.append(lambda r: httpx.Response(200, content=_with_note([row(SLOT)], raw)))
+    c = cfg(tmp_path)
+    res = go(c, steps(book_step()), fake)
+    assert res.code == 0, res.err
+    assert [r.method for r in fake.seen] == ["PUT"] and len(res.obs) == 1
+    obs = res.obs[0]
+    assert (obs["seq"], obs["operation"], obs["request"]["slot_id"], obs["outcome"],
+            obs["status"]) == (2, "book", SLOT, "RESPONSE", 200)
+    assert obs["request"]["form"] == {"patientid": ptok(P1), "departmentid": "D1",
+                                      "appointmenttypeid": "AT2"}
+    if value is None:
+        assert obs["body"] is None
+    else:
+        assert obs["body"] == [{**row(SLOT, ptok(P1)), "note": value}]
+    assert res.lines[-1]["observations"] == 1
+    assert ProvenanceLedger(c.ledger_path).outcome("op-1") == "BOOKED"
+    assert do_build(tmp_path, res, not_probed()).code == 0
+
+
+def test_a2_red_2_read_back_uses_the_returned_appointment_of_the_referenced_booking(
+    tmp_path: Path
+) -> None:
+    fake = Fake()
+    fake.book_replies.extend([lambda r: httpx.Response(200, json=[row("A-900")]),
+                              lambda r: httpx.Response(200, json=[row("A-901")])])
+    fake.appointments["A-900"] = [row("A-900")]
+    fake.appointments["A-901"] = [row("A-901")]
+    res = go(cfg(tmp_path), steps(book_step("op-1", slot="S-100"), book_step("op-2", slot="S-200"),
+                                  read_step({"result_of": 1}), read_step({"result_of": 0})), fake)
+    assert res.code == 0, res.err
+    assert fake.paths() == [("PUT", f"/v1/{PRACTICE}/appointments/S-100"),
+                            ("PUT", f"/v1/{PRACTICE}/appointments/S-200"),
+                            ("GET", f"/v1/{PRACTICE}/appointments/A-901"),
+                            ("GET", f"/v1/{PRACTICE}/appointments/A-900")]
+    assert [o["request"]["appointment_id"] for o in res.obs[2:]] == ["A-901", "A-900"]
+
+
+def test_a2_red_2_unresolved_result_of_ends_the_run(tmp_path: Path) -> None:
+    fake = Fake()
+    fake.book_replies.append(lambda r: httpx.Response(500, json={"error": "x"}))
+    res = go(cfg(tmp_path), steps(book_step(), read_step({"result_of": 0}),
+                                  {"op": "read_patient", "patient_id": P1},
+                                  read_step("A-1")), fake)
+    assert res.code == 2
+    assert res.err.splitlines()[-1] == "refused: RESULT_UNKNOWN"
+    assert "skipped" not in res.err
+    assert [r.method for r in fake.seen] == ["PUT"]  # nothing after the unresolved reference
+    assert [o["operation"] for o in res.obs] == ["book"]
+    assert res.lines[-1]["observations"] == 1
+
+
+def _lost_put(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("synthetic lost reply", request=request)
+
+
+@pytest.mark.parametrize("reason", ["RESULT_UNKNOWN", "CANCEL_UNKNOWN", "LEDGER"])
+def test_a2_red_2_each_uncertain_write_continues_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    fake = Fake()
+    fake.appointments["A-7"] = [row("A-7")]
+    prefix: list[dict[str, object]] = [book_step()]
+    if reason == "RESULT_UNKNOWN":
+        fake.book_replies.append(_lost_put)
+    elif reason == "CANCEL_UNKNOWN":
+        fake.override = lambda r: _lost_put(r) if r.url.path.endswith("/cancel") else None
+        prefix.append({"op": "cancel", "operation_id": "op-1"})
+    else:
+        def fail(self: ProvenanceLedger, *a: object) -> None:
+            raise OSError("synthetic append failure")
+        monkeypatch.setattr(ProvenanceLedger, "append_result", fail)
+    tail: list[dict[str, object]] = [
+        {"op": "read_patient", "patient_id": P1}, book_step("op-9", slot="S-900"),
+        {"op": "cancel", "operation_id": "op-1"}, {"op": "reconcile"}, read_step("A-7")]
+    c = cfg(tmp_path)
+    res = go(c, steps(*prefix, *tail), fake)
+    n = len(prefix)
+    assert res.code == 2
+    assert res.err.splitlines() == [f"skipped: step {n + 1}", f"skipped: step {n + 2}",
+                                    f"skipped: step {n + 3}", f"refused: {reason}"]
+    sent_after = fake.paths()[len(fake.paths()) - 2:]
+    assert sent_after == [("GET", f"/v1/{PRACTICE}/patients/{P1}"),
+                          ("GET", f"/v1/{PRACTICE}/appointments/A-7")]
+    assert [o["operation"] for o in res.obs][-2:] == ["read_patient", "read_appointment"]
+    assert not any("S-900" in r.url.path for r in fake.seen)
+    ledger = ProvenanceLedger(c.ledger_path)
+    assert ledger.find("op-9") is None
+    if reason == "RESULT_UNKNOWN":
+        assert ledger.outcome("op-1") == "RESULT_UNKNOWN"
+    elif reason == "CANCEL_UNKNOWN":
+        assert ledger.cancel_state("op-1") == "CANCEL_UNKNOWN"
+    else:
+        assert ledger.outcome("op-1") is None
+    assert res.lines[-1]["observations"] == len(res.obs)
+
+
+def _padded_steps(size: int) -> bytes:
+    base = b'{"v": 1, "steps": []}'
+    return base[:-1] + b" " * (size - len(base)) + b"}"
+
+
+def test_a2_red_3_steps_byte_limit_exact_and_one_over(tmp_path: Path) -> None:
+    ok, over = tmp_path / "ok", tmp_path / "over"
+    ok.mkdir()
+    over.mkdir()
+    data = _padded_steps(65_536)
+    assert len(data) == 65_536
+    res = go(cfg(ok), data)
+    assert res.code == 0, res.err
+    fake = Fake()
+    c = cfg(over)
+    res2 = go(c, _padded_steps(65_537), fake)
+    assert res2.code == 2 and res2.err.strip() == "refused: STEPS"
+    assert res2.out == "" and not c.record_path.exists() and fake.seen == []
+    assert not c.ledger_path.exists()
+
+
+def test_a2_red_3_step_count_exact_and_one_over(tmp_path: Path) -> None:
+    fake = Fake()
+    read: dict[str, object] = {"op": "read_patient", "patient_id": P1}
+    res = go(cfg(tmp_path), steps(*[read] * 100), fake)
+    assert res.code == 0, res.err
+    assert len(fake.seen) == 100 and len(res.obs) == 100
+
+
+def _no_network(monkeypatch: pytest.MonkeyPatch, module: str, fake: Fake | None = None) -> None:
+    """The CLI builds its own httpx.Client; give it a MockTransport (never the network)."""
+    real = httpx.Client
+    handler = fake if fake is not None else Fake()
+
+    def client(*args: object, **kwargs: Any) -> httpx.Client:
+        kwargs.pop("transport", None)
+        return real(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(f"{module}.httpx.Client", client)
+
+
+def _cli_run_args(d: Path, steps_file: Path) -> list[str]:
+    return ["run", "--practice-id", PRACTICE, "--preview-practice-id", PRACTICE,
+            "--patient", P1, "--ledger", str(d / "ledger.jsonl"),
+            "--runner-record", str(d / "runner.jsonl"), "--record", str(d / "record.jsonl"),
+            "--steps", str(steps_file)]
+
+
+def test_a2_red_3_cli_steps_file_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = Fake()
+    _no_network(monkeypatch, "haloflow.m05.vbc_evidence_run", fake)
+    over = tmp_path / "over"
+    over.mkdir()
+    (over / "steps.json").write_bytes(_padded_steps(65_537))
+    assert vbc_evidence_run.main(_cli_run_args(over, over / "steps.json")) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.strip() == "refused: STEPS"
+    assert not (over / "record.jsonl").exists() and fake.seen == []
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    (ok / "steps.json").write_bytes(_padded_steps(65_536))
+    assert vbc_evidence_run.main(_cli_run_args(ok, ok / "steps.json")) == 0
+    out = capsys.readouterr()
+    record = (ok / "record.jsonl").read_bytes()
+    lines = out.out.splitlines()
+    assert len(lines) == 2 and lines[1] == f"RECORD_SHA256 {sha(record)}"
+    header = json.loads(record.splitlines()[0])
+    assert lines[0] == f"RUN_ID {header['run_id']}"
+    assert fake.seen == []
+
+
+def test_cli_producer_run_and_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = Fake()
+    _no_network(monkeypatch, "haloflow.m05.vbc_evidence_run", fake)
+    (tmp_path / "steps.json").write_bytes(steps({"op": "read_patient", "patient_id": P1}))
+    assert vbc_evidence_run.main(_cli_run_args(tmp_path, tmp_path / "steps.json")) == 0
+    lines = capsys.readouterr().out.splitlines()
+    run_id, digest = lines[0].split(" ")[1], lines[1].split(" ")[1]
+    record = (tmp_path / "record.jsonl").read_bytes()
+    assert digest == sha(record) and len(fake.seen) == 1
+    (tmp_path / "claims.json").write_text(json.dumps(not_probed()))
+    args = ["build", "--record", str(tmp_path / "record.jsonl"), "--claims",
+            str(tmp_path / "claims.json"), "--evidence", str(tmp_path / "evidence.json"),
+            "--run-id", run_id, "--record-sha256", digest, "--practice-id", PRACTICE]
+    assert vbc_evidence_run.main(args) == 0
+    evidence = (tmp_path / "evidence.json").read_bytes()
+    assert capsys.readouterr().out.splitlines() == [f"EVIDENCE_SHA256 {sha(evidence)}"]
+    assert vbc_evidence_run.main(args) == 2  # no clobber through the CLI either
+    assert capsys.readouterr().err.strip() == "refused: EXISTS"
+    with pytest.raises(SystemExit) as exit_info:
+        vbc_evidence_run.main(["build", "--record", str(tmp_path / "record.jsonl")])
+    assert exit_info.value.code == 2
+
+
+def _probe_cli_base(d: Path) -> list[str]:
+    return ["--practice-id", PRACTICE, "--preview-practice-id", PRACTICE, "--patient", P1,
+            "--ledger", str(d / "ledger.jsonl"), "--record", str(d / "record.jsonl")]
+
+
+def test_cli_probe_read_open_slots_and_list_patient_appointments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = Fake()
+    fake.pages = lambda r: {"appointments": [row("A-1")], "next": None}
+    _no_network(monkeypatch, "haloflow.m05.vbc_probe", fake)
+    rc = vbc_probe.main([*_probe_cli_base(tmp_path), "read-open-slots", "D1", "2026-12-21",
+                         "2026-12-22", "--appointment-type-id", "AT2"])
+    assert rc == 0 and capsys.readouterr().out.strip() == "1 open slots recorded"
+    rc = vbc_probe.main([*_probe_cli_base(tmp_path), "list-patient-appointments", P1,
+                         "2026-12-21", "2026-12-22"])
+    assert rc == 0 and capsys.readouterr().out.strip() == "1 patient appointments recorded"
+    assert [(r.url.path, r.url.params.get("appointmenttypeid"), r.url.params.get("showcancelled"))
+            for r in fake.seen] == [(f"/v1/{PRACTICE}/appointments/open", "AT2", None),
+                                    (f"/v1/{PRACTICE}/patients/{P1}/appointments", None, "true")]
+    with pytest.raises(SystemExit) as exit_info:
+        vbc_probe.main([*_probe_cli_base(tmp_path), "read-open-slots", "D1", "2026-12-21",
+                        "2026-12-22"])
+    assert exit_info.value.code == 2
+    assert len(fake.seen) == 2
