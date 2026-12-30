@@ -110,9 +110,16 @@ whether a booked appointment keeps the open-slot id are all unverified. The real
 is gated on P1b evidence (exported reference pages plus read-only probe records) and is frozen
 separately; nothing here may be cited as provider evidence.
 - read_patient:      GET https://{PREVIEW_HOST}/v1/{preview_practice_id}/patients/{patient_id}
-- read_open_slots:   GET https://{PREVIEW_HOST}/v1/{preview_practice_id}/openslots
-        ?departmentid=..&startdate=MM/DD/YYYY&enddate=MM/DD/YYYY&limit=PAGE_SIZE&offset=k*PAGE_SIZE
-        reply {"slots": [row, ...], "next": <non-null while more pages exist>}
+- read_open_slots:   GET https://{PREVIEW_HOST}/v1/{preview_practice_id}/appointments/open
+        ?departmentid=..&appointmenttypeid=..&startdate=MM/DD/YYYY&enddate=MM/DD/YYYY
+        &limit=PAGE_SIZE&offset=k*PAGE_SIZE
+        reply {"appointments": [row, ...], "next": <non-null while more pages exist>}
+        (P1b CP-A2 P-1: path and page key aligned with EV-X1 p1; row fields still unverified)
+- list_patient_appointments (P1b CP-A2 P-2, read-only; path per EV-X1 p5):
+        GET https://{PREVIEW_HOST}/v1/{preview_practice_id}/patients/{patient_id}/appointments
+        ?startdate=..&enddate=..&showcancelled=true&showpast=true&limit=PAGE_SIZE&offset=..
+        reply {"appointments": [row, ...], "next": ...}; a page naming a non-allowlisted patient
+        is refused (`ProbeRefused("PATIENT")`), not recorded, and ends the read
 - read_appointment:  GET https://{PREVIEW_HOST}/v1/{preview_practice_id}/appointments/{appt_id}
         reply [{"appointmentid", "departmentid", "patientid", "providerid", "appointmenttypeid",
         "date" (MM/DD/YYYY), "starttime" (HH:MM), "appointmentstatus"}]; a reply whose patientid
@@ -123,6 +130,17 @@ separately; nothing here may be cited as provider evidence.
 Read-back comparison (`READBACK_KEYS`): host and practice_id against the runner's target;
 expected_start against "{date} {starttime}"; "appointment_id" is the ledger RESULT appointment id
 (from the booking reply) compared against appointmentid. The slot id is not a read-back key.
+
+P1b CP-A2 additions (plan `claude_p1b-cpa2-plan-v1r3-2026-12-29.md` section 3):
+- P-3: an id placed after `appointments/` must not be a word in `RESERVED_PATH_WORDS` (any case):
+  `read_appointment`, the booking slot id and the cancel result id are refused ("ID") before any
+  request; reconciliation skips such a slot.
+- P-4: `ProbeRunner(..., observer=...)`: `_record` calls `observer(response)` FIRST, then writes its
+  own masked line, so the observer sees exactly the responses the runner accepts for recording. An
+  exception the observer raises propagates; for a GET this happens before any ledger append of
+  that call. `observer=None` leaves behaviour unchanged.
+- P-5: `read_patient` refuses ("PATIENT") and does not record a reply naming a non-allowlisted
+  patient, like the appointment reads.
 """
 
 from __future__ import annotations
@@ -163,7 +181,8 @@ WRITE_EXCEPTION_VALUE: Final = "OD-2026-12-18"
 #: must fullmatch this pattern; anything else is refused with reason "ID" before any request.
 ID_PATTERN: Final = re.compile(r"\A[A-Za-z0-9-]{1,64}\Z")
 
-#: CP-A2 red skeleton: P-3 words declared; the checks are not implemented yet.
+#: Words that may not be used as an id after `appointments/` (P-3): `appointments/open` is the
+#: open-slot path and `booked` / `changed` are documented feeds. Compared case-insensitively.
 RESERVED_PATH_WORDS: Final = frozenset({"open", "booked", "changed"})
 
 #: Patient-identifying keys (names, dob, phone, address), matched case-insensitively at any depth.
@@ -431,9 +450,9 @@ class ProbeRunner:
     def __init__(self, config: ProbeConfig, client: httpx.Client, ledger: ProvenanceLedger, *,
                  observer: Callable[[httpx.Response], None] | None = None) -> None:
         self._config = config
-        self._observer = observer  # CP-A2 red skeleton: P-4 not wired
         self._client = client
         self._ledger = ledger
+        self._observer = observer
         #: Operations whose cancellation is uncertain in THIS process (step 7), whatever the
         #: ledger file reads.
         self._uncertain_cancels: set[str] = set()
@@ -458,6 +477,14 @@ class ProbeRunner:
         if not isinstance(value, str) or ID_PATTERN.fullmatch(value) is None:
             raise ProbeRefused("ID")
         return value
+
+    @classmethod
+    def _check_appointment_id(cls, value: object) -> str:
+        """`_check_id` plus P-3: not a reserved path word."""
+        checked = cls._check_id(value)
+        if checked.lower() in RESERVED_PATH_WORDS:
+            raise ProbeRefused("ID")
+        return checked
 
     def _check_patient(self, patient_id: str) -> str:
         self._check_id(patient_id)
@@ -508,6 +535,8 @@ class ProbeRunner:
         return value
 
     def _record(self, method: str, url: str, response: httpx.Response, body: object) -> None:
+        if self._observer is not None:
+            self._observer(response)
         entry = {"method": method, "url": self._mask_string(url), "status": response.status_code,
                  "body": self._mask(body)}
         with open(self._config.record_path, "a", encoding="utf-8") as handle:
@@ -533,71 +562,95 @@ class ProbeRunner:
         url = self._url(practice, "patients", patient_id)
         response = self._get(url)
         _, body = _parse_body(response)
+        self._check_patient_scope(body)
         self._record("GET", url, response, body)
         response.raise_for_status()
         return body
 
+    def _check_patient_scope(self, body: object) -> None:
+        """Refuse ("PATIENT") a reply naming any patient outside the allowlist (any depth)."""
+        allow = self._config.patient_allowlist
+        if any(not isinstance(p, str) or p not in allow for p in _patient_ids_in(body)):
+            raise ProbeRefused("PATIENT")
+
     def read_open_slots(
-        self, department_id: str, start_date: date, end_date: date, *,
-        appointment_type_id: str  # CP-A2 red skeleton: P-1 accepted, not sent
+        self, department_id: str, start_date: date, end_date: date, *, appointment_type_id: str
     ) -> list[Mapping[str, object]]:
-        """Paged GET openslots within the window and page bounds; returns all rows in order."""
+        """Paged GET appointments/open within the window and page bounds (P-1)."""
         practice = self._check_target()
         self._check_id(department_id)
+        self._check_id(appointment_type_id)
+        self._check_window(start_date, end_date)
+        url = self._url(practice, "appointments", "open")
+        return self._paged(url, {
+            "departmentid": department_id,
+            "appointmenttypeid": appointment_type_id,
+            "startdate": start_date.strftime("%m/%d/%Y"),
+            "enddate": end_date.strftime("%m/%d/%Y"),
+        }, patient_scope=False)
+
+    def list_patient_appointments(
+        self, patient_id: str, start_date: date, end_date: date
+    ) -> list[Mapping[str, object]]:
+        """Paged GET patients/{patient_id}/appointments (P-2, read-only); every page is
+        patient-scope checked before it is recorded."""
+        practice = self._check_target()
+        self._check_patient(patient_id)
+        self._check_window(start_date, end_date)
+        url = self._url(practice, "patients", patient_id, "appointments")
+        return self._paged(url, {
+            "startdate": start_date.strftime("%m/%d/%Y"),
+            "enddate": end_date.strftime("%m/%d/%Y"),
+            "showcancelled": "true",
+            "showpast": "true",
+        }, patient_scope=True)
+
+    @staticmethod
+    def _check_window(start_date: date, end_date: date) -> None:
         if start_date > end_date or (end_date - start_date).days > MAX_WINDOW_DAYS:
             raise ProbeRefused("WINDOW")
-        url = self._url(practice, "openslots")
+
+    def _paged(self, url: str, query: Mapping[str, str], *,
+               patient_scope: bool) -> list[Mapping[str, object]]:
         rows: list[Mapping[str, object]] = []
         for page in range(MAX_PAGES):
-            params = {
-                "departmentid": department_id,
-                "startdate": start_date.strftime("%m/%d/%Y"),
-                "enddate": end_date.strftime("%m/%d/%Y"),
-                "limit": str(PAGE_SIZE),
-                "offset": str(page * PAGE_SIZE),
-            }
+            params = {**query, "limit": str(PAGE_SIZE), "offset": str(page * PAGE_SIZE)}
             response = self._get(url, params)
             _, body = _parse_body(response)
+            if patient_scope:
+                self._check_patient_scope(body)
             self._record("GET", str(response.request.url), response, body)
             response.raise_for_status()
-            if not isinstance(body, dict) or not isinstance(body.get("slots"), list):
-                raise ValueError("open-slot page is not {'slots': [...], 'next': ...}")
-            slots: list[object] = body["slots"]
-            if len(slots) > PAGE_SIZE:
+            if not isinstance(body, dict) or not isinstance(body.get("appointments"), list):
+                raise ValueError("page is not {'appointments': [...], 'next': ...}")
+            items: list[object] = body["appointments"]
+            if len(items) > PAGE_SIZE:
                 raise ProbeRefused("PAGE_SIZE")
-            for row in slots:
+            for row in items:
                 if not isinstance(row, dict):
-                    raise ValueError("open-slot row is not an object")
+                    raise ValueError("page row is not an object")
                 rows.append(row)
             # The server "next" value is only a more-pages signal; it is never followed.
             if body.get("next") is None:
                 return rows
         raise ProbeRefused("PAGE_LIMIT")
 
-    def list_patient_appointments(
-        self, patient_id: str, start_date: date, end_date: date
-    ) -> list[Mapping[str, object]]:
-        """P-2 (CP-A2 red skeleton)."""
-        raise NotImplementedError("CP-A2 red skeleton")
-
     def _fetch_appointment(
         self, practice: str, appointment_id: str
     ) -> tuple[httpx.Response, object]:
         """GET appointments/{id}; a reply naming a non-allowlisted patient is refused
         ("PATIENT") and not recorded; anything else is recorded masked."""
-        url = self._url(practice, "appointments", self._check_id(appointment_id))
+        url = self._url(practice, "appointments", self._check_appointment_id(appointment_id))
         response = self._get(url)
         _, body = _parse_body(response)
-        allow = self._config.patient_allowlist
-        if any(not isinstance(p, str) or p not in allow for p in _patient_ids_in(body)):
-            raise ProbeRefused("PATIENT")
+        self._check_patient_scope(body)
         self._record("GET", url, response, body)
         return response, body
 
     def read_appointment(self, appointment_id: str) -> object:
         """GET appointments/{appointment_id}; refuses a reply for a non-allowlisted patient."""
         practice = self._check_target()
-        self._check_id(appointment_id)
+        self._check_appointment_id(appointment_id)
         response, body = self._fetch_appointment(practice, appointment_id)
         response.raise_for_status()
         return body
@@ -647,7 +700,8 @@ class ProbeRunner:
         practice = self._check_target()
         count = 0
         for record in open_records:
-            if ID_PATTERN.fullmatch(record.slot_id) is None:
+            if (ID_PATTERN.fullmatch(record.slot_id) is None
+                    or record.slot_id.lower() in RESERVED_PATH_WORDS):
                 continue
             # C4 capability: the ONLY place slot id == appointment id is assumed.
             try:
@@ -673,7 +727,7 @@ class ProbeRunner:
         self._check_write_gate()
         practice = self._check_target()
         self._check_id(probe.department_id)
-        self._check_id(probe.slot_id)
+        self._check_appointment_id(probe.slot_id)
         self._check_id(probe.appointment_type_id)
         self._check_patient(probe.patient_id)
         if not isinstance(probe.operation_id, str) or not probe.operation_id:
@@ -753,7 +807,7 @@ class ProbeRunner:
         if view.cancel_state(operation_id) is not None:
             # Already conclusively CANCELLED: the record no longer describes a live booking.
             raise ProbeRefused("MISMATCH")
-        self._check_id(appointment_id)
+        self._check_appointment_id(appointment_id)
         # (3) independent read-back of the RESULT appointment id; full match required.
         row = self._read_back(practice, appointment_id)
         if not self._matches(record, appointment_id, row):
