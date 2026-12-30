@@ -1,6 +1,6 @@
 """Connected booking P1b (VBC) Unit A: the `CapabilityEvidence` gate. RED SKELETON.
 
-Governing: `claude_p1b-plan-v1r3-2026-12-29.md` section 3 (CP-A), design v1r3 section C4 and the
+Governing: `claude_p1b-plan-v1r4-2026-12-29.md` section 3 (CP-A), design v1r3 section C4 and the
 efficiency disposition C2 (2026-12-23). Pure: no I/O, no network, no `haloflow.ehr` import.
 
 Inputs (plan 3.2, 3.3, 3.5):

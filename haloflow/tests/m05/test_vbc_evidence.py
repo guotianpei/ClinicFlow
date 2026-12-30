@@ -1,13 +1,16 @@
-"""P1b Unit A (CP-A): the `CapabilityEvidence` gate, rows A-01..A-26.
+"""P1b Unit A (CP-A): the `CapabilityEvidence` gate, rows A-00..A-26.
 
-Governing: `claude_p1b-plan-v1r3-2026-12-29.md` section 3 (3.6 lists the rows; 3.4 is the input
+Governing: `claude_p1b-plan-v1r4-2026-12-29.md` section 3 (3.6 lists the rows; 3.4 is the input
 table); design v1r3 C4; efficiency disposition C2; Codex REVISE 15a49de5 (F1/F2), f83adefc
-(R1-R3) and 9948424e (V2-R1..R3). The required attributes and every numeric limit are written
-here as literals (the specification), never derived from the module under test; A-00 then pins
-the exported constants to them. Fixtures only: no network, no database, no credentials. Every
-record and evidence file is built here from synthetic values with correct digests, so each
-negative reaches its own check. Patient values are synthetic per-run pseudonyms (`ptok:` + 32
-hex), never patient ids.
+(R1-R3), 9948424e (V2-R1..R3) and 31a1b0ae (V3-R1).
+
+The specification is written here as literals, never derived from the module under test: the
+required booking attributes, every numeric limit and the protocol identity (Preview host,
+evidence and record schema tags, producer tag). A-00 then pins the exported constants to them.
+
+Fixtures only: no network, no database, no credentials. Every record and evidence file is built
+here from synthetic values with correct digests, so each negative reaches its own check. Patient
+values are synthetic per-run pseudonyms (`ptok:` + 32 hex), never patient ids.
 """
 
 from __future__ import annotations
@@ -40,10 +43,18 @@ from haloflow.m05.vbc_evidence import (
     MAX_RECORD_LINES as GATE_MAX_RECORD_LINES,
 )
 from haloflow.m05.vbc_evidence import (
-    PREVIEW_HOST,
-    PRODUCER,
-    RECORD_SCHEMA,
-    SCHEMA,
+    PREVIEW_HOST as GATE_PREVIEW_HOST,
+)
+from haloflow.m05.vbc_evidence import (
+    PRODUCER as GATE_PRODUCER,
+)
+from haloflow.m05.vbc_evidence import (
+    RECORD_SCHEMA as GATE_RECORD_SCHEMA,
+)
+from haloflow.m05.vbc_evidence import (
+    SCHEMA as GATE_SCHEMA,
+)
+from haloflow.m05.vbc_evidence import (
     CapabilityEvidence,
     ErrorMapping,
     EvidenceRefused,
@@ -75,6 +86,11 @@ SPEC_EVIDENCE_BYTES = 1_048_576
 SPEC_RECORD_BYTES = 8_388_608
 SPEC_RECORD_LINES = 10_000
 SPEC_MAPPINGS = 64
+#: Protocol identity (plan 3.2-3.4): the only target host and the three format tags.
+SPEC_HOST = "api.preview.platform.athenahealth.com"
+SPEC_SCHEMA = "haloflow.vbc.capability_evidence/3"
+SPEC_RECORD_SCHEMA = "haloflow.vbc.observations/1"
+SPEC_PRODUCER = "haloflow.m05.vbc_evidence_run/1"
 DEFERRED = ("can_send_correlation", "can_read_correlation")
 
 ALL_FALSE = Capabilities(slot_ref_becomes_appointment_ref=False, can_send_correlation=False,
@@ -107,7 +123,7 @@ def obs(operation: str, *, status: int | None = 200, body: Any = None, slot: str
         form: dict[str, Any] | None = None, outcome: str = "RESPONSE",
         **over: Any) -> dict[str, Any]:
     o: dict[str, Any] = {"kind": "observation", "v": 1, "run_id": RUN, "seq": 0,
-                         "operation": operation, "host": PREVIEW_HOST, "practice_id": PRACTICE,
+                         "operation": operation, "host": SPEC_HOST, "practice_id": PRACTICE,
                          "request": {"slot_id": slot, "appointment_id": appt,
                                      "patient": patient, "form": form},
                          "outcome": outcome, "status": status, "body": body}
@@ -154,8 +170,8 @@ def build_record(observations: list[dict[str, Any]] | None = None, *, mode: str 
     if renumber:
         for i, o in enumerate(os_, start=2):
             o["seq"] = i
-    start = {"kind": "run_start", "v": 1, "schema": RECORD_SCHEMA, "run_id": RUN, "mode": mode,
-             "host": PREVIEW_HOST, "practice_id": PRACTICE, "producer": PRODUCER}
+    start = {"kind": "run_start", "v": 1, "schema": SPEC_RECORD_SCHEMA, "run_id": RUN,
+             "mode": mode, "host": SPEC_HOST, "practice_id": PRACTICE, "producer": SPEC_PRODUCER}
     start.update(start_over or {})
     end = {"kind": "run_end", "v": 1, "run_id": RUN, "observations": len(os_)}
     end.update(end_over or {})
@@ -196,8 +212,8 @@ def export_mapping(kind: str, text: str, *, field: str = "error", page: str = EX
 
 def evidence(lines: list[bytes], claims: list[dict[str, Any]] | None = None,
              mappings: list[dict[str, Any]] | None = None, **over: Any) -> dict[str, Any]:
-    d: dict[str, Any] = {"schema": SCHEMA, "run_id": RUN, "record_sha256": sha(join(lines)),
-                         "host": PREVIEW_HOST, "practice_id": PRACTICE,
+    d: dict[str, Any] = {"schema": SPEC_SCHEMA, "run_id": RUN, "record_sha256": sha(join(lines)),
+                         "host": SPEC_HOST, "practice_id": PRACTICE,
                          "capabilities": claims or [], "error_mappings": mappings or []}
     d.update(over)
     return d
@@ -231,6 +247,8 @@ def test_a00_exported_constants_match_the_specification() -> None:
     assert (GATE_MAX_EVIDENCE_BYTES, GATE_MAX_RECORD_BYTES, GATE_MAX_RECORD_LINES,
             GATE_MAX_MAPPINGS) == (SPEC_EVIDENCE_BYTES, SPEC_RECORD_BYTES, SPEC_RECORD_LINES,
                                    SPEC_MAPPINGS)
+    assert (GATE_PREVIEW_HOST, GATE_SCHEMA, GATE_RECORD_SCHEMA, GATE_PRODUCER) == (
+        SPEC_HOST, SPEC_SCHEMA, SPEC_RECORD_SCHEMA, SPEC_PRODUCER)
 
 
 def test_control_valid_empty_evidence_loads_all_false() -> None:
@@ -382,6 +400,41 @@ def test_a07_host_and_practice_refused() -> None:
     ls = build_record()
     refused("HOST", lambda: load(evidence(ls, host="api.platform.athenahealth.com"), ls))
     refused("PRACTICE", lambda: load(evidence(ls), ls, practice="1"))
+
+
+OTHER_HOST = "api.other.example"
+PROTOCOL_CASES: list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = [
+    # label, code, evidence override, record header override, observation override
+    ("evidence host not Preview", "HOST", {"host": OTHER_HOST}, {}, {}),
+    ("evidence schema other version", "SCHEMA",
+     {"schema": "haloflow.vbc.capability_evidence/999"}, {}, {}),
+    ("record schema other version", "RECORD", {}, {"schema": "haloflow.vbc.observations/999"}, {}),
+    ("record producer other", "RECORD", {}, {"producer": "different.producer/999"}, {}),
+    ("record header host not Preview", "TARGET", {}, {"host": OTHER_HOST}, {}),
+    ("proving observation host not Preview", "TARGET", {}, {}, {"host": OTHER_HOST}),
+]
+
+
+@pytest.mark.parametrize("label,code,ev_over,start_over,obs_over", PROTOCOL_CASES,
+                         ids=[c[0] for c in PROTOCOL_CASES])
+def test_a07_protocol_identity_refused_with_otherwise_valid_proof(
+        label: str, code: str, ev_over: dict[str, Any], start_over: dict[str, Any],
+        obs_over: dict[str, Any]) -> None:
+    # Codex V3-R1 shape: a correctly digested CAP-1 proof that is valid except for one protocol
+    # value. The expected values are the SPEC_* literals, so a gate whose own constant drifted
+    # (host, either schema tag, producer) is detected here, not only by A-00.
+    os_ = standard_observations()
+    for i in (0, 1):
+        os_[i].update(obs_over)
+    ls = build_record(os_, start_over=start_over)
+    doc = evidence(ls, [claim(ls, "slot_ref_becomes_appointment_ref")], **ev_over)
+    refused(code, lambda: load(doc, ls))
+
+
+def test_a07_protocol_identity_control_loads_with_spec_values() -> None:
+    ls = build_record()
+    ev = load(evidence(ls, [claim(ls, "slot_ref_becomes_appointment_ref")]), ls)
+    assert ev.capabilities().slot_ref_becomes_appointment_ref is True
 
 
 # ---- A-08: record input table ----------------------------------------------------------------
