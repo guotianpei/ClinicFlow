@@ -1,10 +1,10 @@
 """P1b Unit A (CP-A): the `CapabilityEvidence` gate, rows A-01..A-26.
 
-Governing: `claude_p1b-plan-v1r1-2026-12-29.md` section 3 (3.6 lists the rows); design v1r3 C4;
-efficiency disposition C2; Codex REVISE 15a49de5 F1/F2. Fixtures only: no network, no database, no
-credentials. Every record and evidence file is built here from synthetic values with correct
-digests, so each negative case fails for its semantic reason, not for a hash. Each case asserts at
-its own step.
+Governing: `claude_p1b-plan-v1r2-2026-12-29.md` section 3 (3.6 lists the rows; 3.4 is the input
+table); design v1r3 C4; efficiency disposition C2; Codex REVISE 15a49de5 (F1/F2) and f83adefc
+(R1-R3). Fixtures only: no network, no database, no credentials. Every record and evidence file is
+built here from synthetic values with correct digests, so each negative reaches its own check.
+Patient values are synthetic per-run pseudonyms (`ptok:` + 32 hex), never patient ids.
 """
 
 from __future__ import annotations
@@ -22,11 +22,17 @@ import pytest
 from haloflow.m05.vb_booking import NormalisedKind, normalise_book
 from haloflow.m05.vb_contract import BookRaw, BookRawKind, Capabilities
 from haloflow.m05.vbc_evidence import (
+    ATTRS,
+    MAX_EVIDENCE_BYTES,
+    MAX_MAPPINGS,
+    MAX_RECORD_BYTES,
+    MAX_RECORD_LINES,
     PREVIEW_HOST,
     PRODUCER,
     RECORD_SCHEMA,
     SCHEMA,
     CapabilityEvidence,
+    ErrorMapping,
     EvidenceRefused,
     TrustedRun,
     classify_book_error,
@@ -38,8 +44,11 @@ RUN = "0123456789abcdef0123456789abcdef"
 OTHER_RUN = "fedcba9876543210fedcba9876543210"
 SLOT = "1001"
 OTHER_APPT = "2002"
-CORR = "HF-7f3a"
+P = "ptok:" + "a" * 32
+P2 = "ptok:" + "b" * 32
+PARAM = "bookingnote"
 FIELD = "appointmentnote"
+CORR = "HF-7f3a"
 OCC_TEXT = "The appointment ID is already booked."
 VAL_TEXT = "Invalid appointmenttypeid."
 EXPORT_PAGE = "p10-error-reference"
@@ -63,40 +72,55 @@ def dumps(value: Any) -> bytes:
 
 # ---- record fixtures -------------------------------------------------------------------------
 
+def booked(**over: Any) -> dict[str, Any]:
+    """The booking binding: id, active status and every ATTRS value (plan 3.0 I1)."""
+    row: dict[str, Any] = {"appointmentid": SLOT, "appointmentstatus": "f", "patientid": P,
+                           "departmentid": "21", "providerid": "71", "appointmenttypeid": "82",
+                           "date": "01/05/2027", "starttime": "09:00"}
+    row.update(over)
+    return row
+
+
 def obs(operation: str, *, status: int | None = 200, body: Any = None, slot: str | None = None,
-        appt: str | None = None, corr: str | None = None, outcome: str = "RESPONSE",
+        appt: str | None = None, patient: str | None = None,
+        form: dict[str, Any] | None = None, outcome: str = "RESPONSE",
         **over: Any) -> dict[str, Any]:
     o: dict[str, Any] = {"kind": "observation", "v": 1, "run_id": RUN, "seq": 0,
                          "operation": operation, "host": PREVIEW_HOST, "practice_id": PRACTICE,
                          "request": {"slot_id": slot, "appointment_id": appt,
-                                     "correlation": corr},
+                                     "patient": patient, "form": form},
                          "outcome": outcome, "status": status, "body": body}
     o.update(over)
     return o
 
 
-def appt_row(appt: str, **extra: Any) -> dict[str, Any]:
-    return {"appointmentid": appt, "appointmentstatus": "f", **extra}
+def book_form(**over: Any) -> dict[str, str]:
+    f = {"patientid": P, "departmentid": "21", "reasonid": "5", PARAM: CORR}
+    f.update(over)
+    return f
 
 
 def standard_observations() -> list[dict[str, Any]]:
     """seq 2..9: every proof the four predicates need, in a valid order."""
     return [
-        # 2: book slot S, reply id == S, correlation C sent
-        obs("book", slot=SLOT, corr=CORR, body=[{"appointmentid": SLOT}]),
-        # 3: read-back of S shows S with C in the correlation field
-        obs("read_appointment", appt=SLOT, body=[appt_row(SLOT, **{FIELD: CORR})]),
-        # 4: patient appointments list shows S once, with C
-        obs("list_patient_appointments",
-            body=[appt_row(SLOT, **{FIELD: CORR}), appt_row(OTHER_APPT)]),
-        # 5: second booking of the same slot -> 400 OCCUPIED body
-        obs("book", slot=SLOT, status=400, body={"error": OCC_TEXT}),
-        # 6: read-back after the conflict still shows S
-        obs("read_appointment", appt=SLOT, body=[appt_row(SLOT)]),
+        # 2: book slot S for P, correlation sent; reply id == S with the full binding
+        obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()]),
+        # 3: read-back of S preserves the binding and shows the correlation
+        obs("read_appointment", appt=SLOT, body=[booked(**{FIELD: CORR})]),
+        # 4: P's appointment list shows S once, preserved, with the correlation
+        obs("list_patient_appointments", patient=P,
+            body={"appointments": [booked(**{FIELD: CORR}), booked(appointmentid=OTHER_APPT)],
+                  "totalcount": 2}),
+        # 5: a second booking of S (another patient) -> 400 OCCUPIED body
+        obs("book", slot=SLOT, patient=P2, form=book_form(patientid=P2), status=400,
+            body={"error": OCC_TEXT}),
+        # 6: read-back after the conflict: the first booking survives unchanged
+        obs("read_appointment", appt=SLOT, body=[booked()]),
         # 7: a validation failure
-        obs("book", slot="1002", status=400, body={"error": VAL_TEXT}),
+        obs("book", slot="1002", patient=P, form=book_form(), status=400,
+            body={"error": VAL_TEXT}),
         # 8: an unrelated GET
-        obs("read_open_slots", body={"slots": []}),
+        obs("read_open_slots", body={"appointments": [], "totalcount": 0}),
         # 9: a transport error
         obs("read_appointment", appt=SLOT, status=None, outcome="TRANSPORT_ERROR"),
     ]
@@ -135,10 +159,9 @@ PROOFS: dict[str, list[tuple[str, int]]] = {
 
 def claim(lines: list[bytes], name: str, result: str = "CONFIRMED",
           roles: list[tuple[str, int]] | None = None) -> dict[str, Any]:
+    use = roles if roles is not None else (PROOFS[name] if result != "NOT_PROBED" else [])
     return {"capability": name, "result": result,
-            "observations": [ref(lines, r, s) for r, s in (roles if roles is not None
-                                                           else PROOFS[name])],
-            "limits": "synthetic fixture"}
+            "observations": [ref(lines, r, s) for r, s in use], "limits": "synthetic fixture"}
 
 
 def occupied_probe(lines: list[bytes]) -> dict[str, Any]:
@@ -146,9 +169,9 @@ def occupied_probe(lines: list[bytes]) -> dict[str, Any]:
             "provenance": {"source": "probe", "seq": 5, "line_sha256": sha(lines[4])}}
 
 
-def export_mapping(kind: str, text: str, *, page: str = EXPORT_PAGE,
+def export_mapping(kind: str, text: str, *, field: str = "error", page: str = EXPORT_PAGE,
                    page_sha: str = EXPORT_SHA, status: int = 400) -> dict[str, Any]:
-    return {"kind": kind, "status": status, "field": "error", "equals": text,
+    return {"kind": kind, "status": status, "field": field, "equals": text,
             "provenance": {"source": "export", "page": page, "page_sha256": page_sha}}
 
 
@@ -156,8 +179,8 @@ def evidence(lines: list[bytes], claims: list[dict[str, Any]] | None = None,
              mappings: list[dict[str, Any]] | None = None, **over: Any) -> dict[str, Any]:
     d: dict[str, Any] = {"schema": SCHEMA, "run_id": RUN, "record_sha256": sha(join(lines)),
                          "host": PREVIEW_HOST, "practice_id": PRACTICE,
-                         "correlation_field": FIELD, "capabilities": claims or [],
-                         "error_mappings": mappings or []}
+                         "correlation_param": PARAM, "correlation_field": FIELD,
+                         "capabilities": claims or [], "error_mappings": mappings or []}
     d.update(over)
     return d
 
@@ -185,8 +208,6 @@ def full_claims(lines: list[bytes]) -> list[dict[str, Any]]:
     return [claim(lines, n) for n in ENABLEABLE]
 
 
-# ---- control ---------------------------------------------------------------------------------
-
 def test_control_valid_empty_evidence_loads_all_false() -> None:
     ls = build_record()
     ev = load(evidence(ls), ls)
@@ -195,7 +216,7 @@ def test_control_valid_empty_evidence_loads_all_false() -> None:
     assert ev.capabilities() == ALL_FALSE
 
 
-# ---- A-01..A-08: file, digest, shape, record --------------------------------------------------
+# ---- A-01..A-03 ------------------------------------------------------------------------------
 
 def test_a01_absent_refused() -> None:
     refused("ABSENT", lambda: load(None))
@@ -215,56 +236,120 @@ def test_a03_record_digest_mismatch_refused() -> None:
     refused("RECORD_DIGEST", lambda: load(data, ls, trusted=t))
 
 
+# ---- A-04: evidence input table ---------------------------------------------------------------
+
 def _ls() -> list[bytes]:
     return build_record()
 
 
-MALFORMED_DOCS: list[tuple[str, Callable[[], bytes]]] = [
+def _ev(**over: Any) -> bytes:
+    return dumps(evidence(_ls(), **over))
+
+
+def _claim_with(**over: Any) -> bytes:
+    c = claim(_ls(), "can_send_correlation", "NOT_CONFIRMED", [("book", 2)])
+    c.update(over)
+    return dumps(evidence(_ls(), [c]))
+
+
+def _ref_with(**over: Any) -> bytes:
+    c = claim(_ls(), "can_send_correlation", "NOT_CONFIRMED", [("book", 2)])
+    c["observations"][0].update(over)
+    return dumps(evidence(_ls(), [c]))
+
+
+def _map_with(**over: Any) -> bytes:
+    m = export_mapping("OCCUPIED", OCC_TEXT)
+    m.update(over)
+    return dumps(evidence(_ls(), mappings=[m]))
+
+
+def _prov_with(prov: Any) -> bytes:
+    m = export_mapping("OCCUPIED", OCC_TEXT)
+    m["provenance"] = prov
+    return dumps(evidence(_ls(), mappings=[m]))
+
+
+WRONG = [None, True, 1, 1.5, [], {}]
+EVIDENCE_TABLE: list[tuple[str, Callable[[], bytes]]] = [
     ("non-utf8", lambda: b"\xff\xfe{}"),
     ("not json", lambda: b"{"),
     ("array", lambda: b"[]"),
-    ("dup top key", lambda: dumps(evidence(_ls()))[:-1] + b', "schema": "x"}'),
-    ("dup nested key", lambda: dumps(evidence(_ls(), [claim(_ls(), "can_send_correlation")]))
-     .replace(b'"result": "CONFIRMED"', b'"result": "CONFIRMED", "result": "CONFIRMED"')),
+    ("NaN value", lambda: _ev().replace(b'"limits"', b'"x": NaN, "limits"')
+     if b'"limits"' in _ev() else _ev()[:-1] + b', "x": NaN}'),
+    ("Infinity value", lambda: _ev()[:-1] + b', "y": Infinity}'),
+    ("dup top key", lambda: _ev()[:-1] + b', "schema": "x"}'),
+    ("dup nested key", lambda: _claim_with().replace(b'"result": "NOT_CONFIRMED"',
+                                                     b'"result": "x", "result": "NOT_CONFIRMED"')),
+    ("deep nesting", lambda: _ev()[:-1] + b', "z": ' + b"[" * 100000 + b"]" * 100000 + b"}"),
     ("missing key", lambda: dumps({k: v for k, v in evidence(_ls()).items() if k != "host"})),
-    ("extra key", lambda: dumps(evidence(_ls(), extra=1))),
-    ("run id int", lambda: dumps(evidence(_ls(), run_id=7))),
-    ("run id upper hex", lambda: dumps(evidence(_ls(), run_id=RUN.upper()))),
-    ("record digest short", lambda: dumps(evidence(_ls(), record_sha256="ab"))),
-    ("caps not list", lambda: dumps(evidence(_ls(), capabilities={}))),
-    ("seq bool", lambda: dumps(evidence(_ls(), [
-        {**claim(_ls(), "can_send_correlation"),
-         "observations": [{"role": "book", "seq": True, "line_sha256": sha(_ls()[1])}]}]))),
-    ("seq string", lambda: dumps(evidence(_ls(), [
-        {**claim(_ls(), "can_send_correlation"),
-         "observations": [{"role": "book", "seq": "2", "line_sha256": sha(_ls()[1])}]}]))),
-    ("line digest bad format", lambda: dumps(evidence(_ls(), [
-        {**claim(_ls(), "can_send_correlation"),
-         "observations": [{"role": "book", "seq": 2, "line_sha256": "XYZ"}]}]))),
-    ("mapping status bool", lambda: dumps(evidence(_ls(), mappings=[
-        {**export_mapping("OCCUPIED", OCC_TEXT), "status": True}]))),
-    ("mapping unknown source", lambda: dumps(evidence(_ls(), mappings=[
-        {**export_mapping("OCCUPIED", OCC_TEXT), "provenance": {"source": "memo"}}]))),
-    ("too many claims", lambda: dumps(evidence(_ls(), [
-        claim(_ls(), "can_send_correlation", "NOT_PROBED", []) for _ in range(65)]))),
-    ("correlation field int", lambda: dumps(evidence(_ls(), correlation_field=3))),
+    ("extra key", lambda: _ev(extra=1)),
+    *[(f"schema {w!r}", (lambda w=w: _ev(schema=w))) for w in WRONG],
+    *[(f"host {w!r}", (lambda w=w: _ev(host=w))) for w in WRONG],
+    *[(f"practice {w!r}", (lambda w=w: _ev(practice_id=w))) for w in WRONG],
+    *[(f"run_id {w!r}", (lambda w=w: _ev(run_id=w))) for w in WRONG],
+    ("run_id upper hex", lambda: _ev(run_id=RUN.upper())),
+    ("run_id 31 hex", lambda: _ev(run_id=RUN[:-1])),
+    *[(f"record_sha256 {w!r}", (lambda w=w: _ev(record_sha256=w))) for w in WRONG],
+    ("record_sha256 short", lambda: _ev(record_sha256="ab")),
+    *[(f"correlation_param {w!r}", (lambda w=w: _ev(correlation_param=w)))
+      for w in [True, 1, [], {}, ""]],
+    *[(f"correlation_field {w!r}", (lambda w=w: _ev(correlation_field=w)))
+      for w in [True, 1, [], {}, ""]],
+    *[(f"capabilities {w!r}", (lambda w=w: _ev(capabilities=w))) for w in [None, 1, {}, "x"]],
+    *[(f"error_mappings {w!r}", (lambda w=w: _ev(error_mappings=w))) for w in [None, 1, {}, "x"]],
+    ("claim not object", lambda: _ev(capabilities=[[]])),
+    ("claim extra key", lambda: _claim_with(extra=1)),
+    *[(f"claim capability {w!r}", (lambda w=w: _claim_with(capability=w))) for w in WRONG],
+    *[(f"claim result {w!r}", (lambda w=w: _claim_with(result=w))) for w in WRONG],
+    *[(f"claim limits {w!r}", (lambda w=w: _claim_with(limits=w))) for w in WRONG],
+    *[(f"claim observations {w!r}", (lambda w=w: _claim_with(observations=w)))
+      for w in [None, 1, {}, "x"]],
+    ("reference not object", lambda: _claim_with(observations=[[]])),
+    *[(f"reference role {w!r}", (lambda w=w: _ref_with(role=w))) for w in WRONG],
+    *[(f"reference seq {w!r}", (lambda w=w: _ref_with(seq=w))) for w in [None, True, "2", 2.0]],
+    *[(f"reference digest {w!r}", (lambda w=w: _ref_with(line_sha256=w)))
+      for w in [None, 1, "XYZ", "A" * 64]],
+    ("mapping not object", lambda: _ev(error_mappings=["x"])),
+    ("mapping missing key", lambda: dumps(evidence(_ls(), mappings=[
+        {k: v for k, v in export_mapping("OCCUPIED", OCC_TEXT).items() if k != "field"}]))),
+    *[(f"mapping kind {w!r}", (lambda w=w: _map_with(kind=w))) for w in WRONG],
+    *[(f"mapping status {w!r}", (lambda w=w: _map_with(status=w)))
+      for w in [None, True, "400", 400.0]],
+    *[(f"mapping field {w!r}", (lambda w=w: _map_with(field=w))) for w in WRONG],
+    *[(f"mapping equals {w!r}", (lambda w=w: _map_with(equals=w))) for w in WRONG],
+    *[(f"provenance {w!r}", (lambda w=w: _prov_with(w))) for w in [None, 1, [], "export"]],
+    ("provenance unhashable source", lambda: _prov_with({"source": []})),
+    ("provenance unknown source", lambda: _prov_with({"source": "memo"})),
+    ("export provenance extra key", lambda: _prov_with(
+        {"source": "export", "page": EXPORT_PAGE, "page_sha256": EXPORT_SHA, "x": 1})),
+    ("export page not str", lambda: _prov_with(
+        {"source": "export", "page": 1, "page_sha256": EXPORT_SHA})),
+    ("export digest format", lambda: _prov_with(
+        {"source": "export", "page": EXPORT_PAGE, "page_sha256": "ab"})),
+    ("probe seq bool", lambda: _prov_with(
+        {"source": "probe", "seq": True, "line_sha256": "0" * 64})),
+    ("probe digest format", lambda: _prov_with({"source": "probe", "seq": 5, "line_sha256": 5})),
 ]
 
 
-@pytest.mark.parametrize("name,make", MALFORMED_DOCS, ids=[n for n, _ in MALFORMED_DOCS])
-def test_a04_malformed_refused(name: str, make: Callable[[], bytes]) -> None:
+@pytest.mark.parametrize("name,make", EVIDENCE_TABLE, ids=[n for n, _ in EVIDENCE_TABLE])
+def test_a04_evidence_input_table_malformed(name: str, make: Callable[[], bytes]) -> None:
     refused("MALFORMED", lambda: load(make()))
 
 
+# ---- A-05..A-07 ------------------------------------------------------------------------------
+
 def test_a05_schema_refused() -> None:
     ls = build_record()
-    refused("SCHEMA", lambda: load(evidence(ls, schema="haloflow.vbc.capability_evidence/1"),
+    refused("SCHEMA", lambda: load(evidence(ls, schema="haloflow.vbc.capability_evidence/2"),
                                    ls))
 
 
-def test_a06_run_id_differs_from_trusted_refused() -> None:
+def test_a06_run_id_or_record_digest_differs_from_trusted() -> None:
     ls = build_record()
     refused("RUN_ID", lambda: load(evidence(ls, run_id=OTHER_RUN), ls))
+    refused("RUN_ID", lambda: load(evidence(ls, record_sha256="0" * 64), ls))
 
 
 def test_a07_host_and_practice_refused() -> None:
@@ -273,42 +358,147 @@ def test_a07_host_and_practice_refused() -> None:
     refused("PRACTICE", lambda: load(evidence(ls), ls, practice="1"))
 
 
-def _record_with(mutate: Callable[[list[bytes]], list[bytes]]) -> bytes:
+# ---- A-08: record input table ----------------------------------------------------------------
+
+def _rec(mutate: Callable[[list[bytes]], list[bytes]]) -> bytes:
     return join(mutate(build_record()))
 
 
-RECORD_CASES: list[tuple[str, Callable[[], bytes]]] = [
+def _one(**over: Any) -> bytes:
+    o = obs("read_open_slots", body={})
+    o.update(over)
+    return join(build_record([o]))
+
+
+def _one_req(**over: Any) -> bytes:
+    o = obs("read_open_slots", body={})
+    o["request"].update(over)
+    return join(build_record([o]))
+
+
+RECORD_TABLE: list[tuple[str, Callable[[], bytes]]] = [
     ("no final newline", lambda: join(build_record())[:-1]),
     ("carriage return", lambda: join(build_record()).replace(b"\n", b"\r\n", 1)),
-    ("empty line", lambda: _record_with(lambda ls: [ls[0], b"", *ls[1:]])),
-    ("line not object", lambda: _record_with(lambda ls: [ls[0], b"[1]", *ls[1:]])),
-    ("dup key in line", lambda: _record_with(
-        lambda ls: [ls[0], ls[1][:-1] + b', "seq": 2}', *ls[2:]])),
+    ("empty line", lambda: _rec(lambda ls: [ls[0], b"", *ls[1:]])),
+    ("header only", lambda: _rec(lambda ls: ls[:1])),
+    ("line not object", lambda: _rec(lambda ls: [ls[0], b"[1]", *ls[1:]])),
+    ("line not json", lambda: _rec(lambda ls: [ls[0], b"{", *ls[1:]])),
+    ("line not utf8", lambda: _rec(lambda ls: [ls[0], b'{"\xff": 1}', *ls[1:]])),
+    ("dup key in line", lambda: _rec(lambda ls: [ls[0], ls[1][:-1] + b', "seq": 2}', *ls[2:]])),
+    ("NaN in body", lambda: _rec(lambda ls: [ls[0], ls[1].replace(b'"body": [', b'"nan": NaN, '
+                                                               b'"body": ['), *ls[2:]])),
     ("header wrong producer", lambda: join(build_record(start_over={"producer": "x/1"}))),
+    ("header wrong schema", lambda: join(build_record(start_over={"schema": "x/1"}))),
     ("header run differs", lambda: join(build_record(start_over={"run_id": OTHER_RUN}))),
     ("header bad mode", lambda: join(build_record(start_over={"mode": "live"}))),
+    ("header mode list", lambda: join(build_record(start_over={"mode": []}))),
+    ("header v bool", lambda: join(build_record(start_over={"v": True}))),
+    ("header host int", lambda: join(build_record(start_over={"host": 1}))),
+    ("header extra key", lambda: join(build_record(start_over={"x": 1}))),
     ("footer count", lambda: join(build_record(end_over={"observations": 99}))),
-    ("footer missing", lambda: _record_with(lambda ls: ls[:-1])),
+    ("footer count bool", lambda: join(build_record([], end_over={"observations": False}))),
+    ("footer run differs", lambda: join(build_record(end_over={"run_id": OTHER_RUN}))),
+    ("footer missing", lambda: _rec(lambda ls: ls[:-1])),
     ("seq not line", lambda: join(build_record(
         [{**o, "seq": 7} for o in standard_observations()], renumber=False))),
+    ("seq bool", lambda: join(build_record([obs("read_open_slots", seq=True)], renumber=False))),
+    ("observation extra key", lambda: _one(x=1)),
     ("observation field missing", lambda: join(build_record(
         [{k: v for k, v in standard_observations()[0].items() if k != "outcome"}]))),
-    ("observation bad operation", lambda: join(build_record([obs("delete_everything")]))),
-    ("response without status", lambda: join(build_record([obs("book", status=None)]))),
-    ("status bool", lambda: join(build_record([obs("book", status=True)]))),
+    ("observation v 2", lambda: _one(v=2)),
+    ("operation unknown", lambda: join(build_record([obs("delete_everything")]))),
+    ("operation list", lambda: _one(operation=[])),
+    ("operation dict", lambda: _one(operation={})),
+    ("outcome list", lambda: _one(outcome=["RESPONSE"])),
+    ("outcome unknown", lambda: _one(outcome="DONE")),
+    ("host list", lambda: _one(host=[])),
+    ("run_id int", lambda: _one(run_id=1)),
+    ("response without status", lambda: _one(status=None)),
+    ("status bool", lambda: _one(status=True)),
+    ("status float", lambda: _one(status=200.0)),
+    ("status on transport error", lambda: _one(outcome="TRANSPORT_ERROR", status=500)),
+    ("request not object", lambda: _one(request=[])),
+    ("request extra key", lambda: _one_req(x=None)),
+    ("slot id int", lambda: _one_req(slot_id=1001)),
+    ("appointment id list", lambda: _one_req(appointment_id=[])),
+    ("patient masked placeholder", lambda: _one_req(patient="[MASKED]")),
+    ("patient raw id", lambda: _one_req(patient="60179")),
+    ("patient short pseudonym", lambda: _one_req(patient="ptok:abc")),
+    ("form list", lambda: _one_req(form=[])),
+    ("form non-str value", lambda: _one_req(form={"patientid": 1})),
 ]
 
 
-@pytest.mark.parametrize("name,make", RECORD_CASES, ids=[n for n, _ in RECORD_CASES])
-def test_a08_record_refused(name: str, make: Callable[[], bytes]) -> None:
+@pytest.mark.parametrize("name,make", RECORD_TABLE, ids=[n for n, _ in RECORD_TABLE])
+def test_a08_record_input_table(name: str, make: Callable[[], bytes]) -> None:
     rec = make()
     doc = evidence(build_record(), record_sha256=sha(rec))
     refused("RECORD", lambda: load(doc, record=rec))
 
 
-# ---- A-09..A-12: claim integrity --------------------------------------------------------------
+# ---- A-09: bounds at exact maximum and one over ----------------------------------------------
 
-def test_a09_unknown_duplicate_bad_result() -> None:
+def _evidence_of_size(size: int) -> bytes:
+    ls = build_record()
+    c = claim(ls, "can_send_correlation", "NOT_PROBED")
+    c["limits"] = ""
+    base = len(dumps(evidence(ls, [c])))
+    c["limits"] = "x" * (size - base)
+    data = dumps(evidence(ls, [c]))
+    assert len(data) == size
+    return data
+
+
+def test_a09_evidence_size_bound() -> None:
+    ls = build_record()
+    assert load(_evidence_of_size(MAX_EVIDENCE_BYTES), ls).capabilities() == ALL_FALSE
+    refused("MALFORMED", lambda: load(_evidence_of_size(MAX_EVIDENCE_BYTES + 1), ls))
+
+
+def _record_of_size(size: int) -> bytes:
+    base = len(join(build_record([obs("read_open_slots", body={"pad": ""})])))
+    rec = join(build_record([obs("read_open_slots", body={"pad": "x" * (size - base)})]))
+    assert len(rec) == size
+    return rec
+
+
+def test_a09_record_size_bound() -> None:
+    at = _record_of_size(MAX_RECORD_BYTES)
+    ev = load(evidence(build_record(), record_sha256=sha(at)), record=at)
+    assert ev.capabilities() == ALL_FALSE
+    over = _record_of_size(MAX_RECORD_BYTES + 1)
+    refused("RECORD", lambda: load(evidence(build_record(), record_sha256=sha(over)),
+                                   record=over))
+
+
+def _record_of_lines(n: int) -> bytes:
+    rec = join(build_record([obs("read_open_slots", body={}) for _ in range(n - 2)]))
+    assert rec.count(b"\n") == n
+    return rec
+
+
+def test_a09_record_line_bound() -> None:
+    at = _record_of_lines(MAX_RECORD_LINES)
+    assert load(evidence(build_record(), record_sha256=sha(at)), record=at).mode == "provider"
+    over = _record_of_lines(MAX_RECORD_LINES + 1)
+    refused("RECORD", lambda: load(evidence(build_record(), record_sha256=sha(over)),
+                                   record=over))
+
+
+def _mappings(n: int) -> list[dict[str, Any]]:
+    return [export_mapping("VALIDATION", f"Invalid field {i}.") for i in range(n)]
+
+
+def test_a09_mapping_count_bound() -> None:
+    ls = build_record()
+    ev = load(evidence(ls, mappings=_mappings(MAX_MAPPINGS)), ls)
+    assert len(ev.mappings) == MAX_MAPPINGS
+    refused("MALFORMED", lambda: load(evidence(ls, mappings=_mappings(MAX_MAPPINGS + 1)), ls))
+
+
+# ---- A-10..A-13: claim integrity and roles ----------------------------------------------------
+
+def test_a10_unknown_duplicate_bad_result() -> None:
     ls = build_record()
     refused("UNKNOWN_CAPABILITY", lambda: load(evidence(ls, [
         {**claim(ls, "can_send_correlation"), "capability": "supports_hold"}]), ls))
@@ -320,30 +510,18 @@ def test_a09_unknown_duplicate_bad_result() -> None:
 
 
 @pytest.mark.parametrize("seq", [0, 1, 10, -1])
-def test_a10_reference_out_of_range(seq: int) -> None:
+def test_a11_reference_out_of_range(seq: int) -> None:
     ls = build_record()
     c = claim(ls, "slot_ref_becomes_appointment_ref")
     c["observations"][0] = {"role": "book", "seq": seq, "line_sha256": sha(ls[1])}
     refused("LINE_RANGE", lambda: load(evidence(ls, [c]), ls))
 
 
-def test_a10_reference_digest_of_another_line() -> None:
+def test_a11_reference_digest_of_another_line() -> None:
     ls = build_record()
     c = claim(ls, "slot_ref_becomes_appointment_ref")
     c["observations"][0]["line_sha256"] = sha(ls[2])
     refused("LINE_DIGEST", lambda: load(evidence(ls, [c]), ls))
-
-
-@pytest.mark.parametrize("roles", [
-    [("book", 2)],                                   # missing
-    [("book", 2), ("readback", 3), ("book", 2)],     # duplicate
-    [("book", 2), ("readback", 3), ("list", 4)],     # extra
-    [("first_book", 2), ("readback", 3)],            # wrong name
-])
-def test_a11_roles_refused(roles: list[tuple[str, int]]) -> None:
-    ls = build_record()
-    refused("ROLES", lambda: load(evidence(ls, [
-        claim(ls, "slot_ref_becomes_appointment_ref", roles=roles)]), ls))
 
 
 @pytest.mark.parametrize("over", [{"run_id": OTHER_RUN}, {"host": "example.org"},
@@ -361,10 +539,35 @@ def test_a12_header_target_refused() -> None:
     refused("TARGET", lambda: load(evidence(ls), ls))
 
 
-# ---- A-13..A-17: confirming predicates and flags -------------------------------------------
+ROLE_CASES: list[tuple[str, str, list[tuple[str, int]]]] = [
+    ("confirmed missing", "CONFIRMED", [("book", 2)]),
+    ("confirmed duplicate", "CONFIRMED", [("book", 2), ("readback", 3), ("book", 2)]),
+    ("confirmed extra", "CONFIRMED", [("book", 2), ("readback", 3), ("list", 4)]),
+    ("confirmed wrong name", "CONFIRMED", [("first_book", 2), ("readback", 3)]),
+    ("not confirmed superset", "NOT_CONFIRMED", [("book", 2), ("readback", 3), ("list", 4)]),
+    ("not confirmed duplicate", "NOT_CONFIRMED", [("book", 2), ("book", 2)]),
+    ("not probed with reference", "NOT_PROBED", [("book", 2)]),
+]
+
+
+@pytest.mark.parametrize("name,result,roles", ROLE_CASES, ids=[c[0] for c in ROLE_CASES])
+def test_a13_roles_refused(name: str, result: str, roles: list[tuple[str, int]]) -> None:
+    ls = build_record()
+    refused("ROLES", lambda: load(evidence(ls, [
+        claim(ls, "slot_ref_becomes_appointment_ref", result, roles)]), ls))
+
+
+def test_a13_not_confirmed_subset_allowed() -> None:
+    ls = build_record()
+    ev = load(evidence(ls, [claim(ls, "slot_ref_becomes_appointment_ref", "NOT_CONFIRMED",
+                                  [("readback", 3)])]), ls)
+    assert ev.capabilities() == ALL_FALSE
+
+
+# ---- A-14..A-16: predicates and preservation -------------------------------------------------
 
 @pytest.mark.parametrize("name", ENABLEABLE)
-def test_a13_positive_proof_switches_only_its_flag(name: str) -> None:
+def test_a14_positive_proof_switches_only_its_flag(name: str) -> None:
     ls = build_record()
     mappings = [occupied_probe(ls)] if name == "conflict_signal" else []
     ev = load(evidence(ls, [claim(ls, name)], mappings), ls)
@@ -374,6 +577,15 @@ def test_a13_positive_proof_switches_only_its_flag(name: str) -> None:
     for other in ENABLEABLE:
         if other != name:
             assert getattr(caps, other) in (False, "generic")
+
+
+def test_a14_object_body_form_accepted() -> None:
+    os_ = standard_observations()
+    os_[0]["body"] = booked()
+    os_[1]["body"] = booked(**{FIELD: CORR})
+    ls = build_record(os_)
+    assert load(evidence(ls, [claim(ls, "slot_ref_becomes_appointment_ref")]), ls).proven(
+        "slot_ref_becomes_appointment_ref")
 
 
 def _mut(index: int, **over: Any) -> list[dict[str, Any]]:
@@ -388,150 +600,247 @@ def _req(index: int, **over: Any) -> list[dict[str, Any]]:
     return os_
 
 
-SEMANTIC_CASES: list[tuple[str, str, Callable[[], list[dict[str, Any]]],
-                           list[tuple[str, int]] | None]] = [
+def _form(index: int, **over: Any) -> list[dict[str, Any]]:
+    os_ = standard_observations()
+    os_[index]["request"]["form"].update(over)
+    return os_
+
+
+def _both(**over: Any) -> Callable[[], list[dict[str, Any]]]:
+    """Booking reply AND its read-back carry the same deviation, so the read-back is consistent
+    with the reply and only the booking-binding rule itself can refuse (no masking)."""
+    def make() -> list[dict[str, Any]]:
+        os_ = standard_observations()
+        os_[0]["body"] = [booked(**over)]
+        os_[1]["body"] = [booked(**{**over, FIELD: CORR})]
+        if "appointmentid" in over:
+            os_[1]["request"]["appointment_id"] = over["appointmentid"]
+        return os_
+    return make
+
+
+Case = tuple[str, str, Callable[[], list[dict[str, Any]]], list[tuple[str, int]] | None]
+SEMANTIC_CASES: list[Case] = [
     ("cap1 wrong operation", "slot_ref_becomes_appointment_ref",
      lambda: _mut(0, operation="read_appointment"), None),
     ("cap1 failed book 4xx", "slot_ref_becomes_appointment_ref", lambda: _mut(0, status=409),
      None),
     ("cap1 reply id differs from slot", "slot_ref_becomes_appointment_ref",
-     lambda: _mut(0, body=[{"appointmentid": OTHER_APPT}]), None),
-    ("cap1 two ids in reply", "slot_ref_becomes_appointment_ref",
-     lambda: _mut(0, body=[{"appointmentid": SLOT}, {"appointmentid": SLOT}]), None),
+     lambda: _mut(0, body=[booked(appointmentid=OTHER_APPT)]), None),
+    ("cap1 two rows in reply", "slot_ref_becomes_appointment_ref",
+     lambda: _mut(0, body=[booked(), booked()]), None),
+    ("cap1 no patient sent", "slot_ref_becomes_appointment_ref",
+     lambda: _req(0, patient=None), None),
+    ("cap1 reply patient differs from sent", "slot_ref_becomes_appointment_ref",
+     lambda: _mut(0, body=[booked(patientid=P2)]), None),
+    ("cap1 reply inactive", "slot_ref_becomes_appointment_ref",
+     lambda: _mut(0, body=[booked(appointmentstatus="x")]), None),
+    ("cap1 reply missing provider", "slot_ref_becomes_appointment_ref",
+     lambda: _mut(0, body=[{k: v for k, v in booked().items() if k != "providerid"}]), None),
+    ("cap1 id differs from slot, read back consistently", "slot_ref_becomes_appointment_ref",
+     _both(appointmentid=OTHER_APPT), None),
+    ("cap1 empty provider, read back consistently", "slot_ref_becomes_appointment_ref",
+     _both(providerid=""), None),
+    ("cap1 reply patient differs from sent, read back consistently",
+     "slot_ref_becomes_appointment_ref", _both(patientid=P2), None),
+    ("cap2 empty provider, read back consistently", "can_send_correlation",
+     _both(providerid=""), None),
+    ("cap2 reply patient differs from sent, read back consistently", "can_send_correlation",
+     _both(patientid=P2), None),
     ("cap1 readback of another id", "slot_ref_becomes_appointment_ref",
      lambda: _req(1, appointment_id=OTHER_APPT), None),
-    ("cap1 readback shows another id", "slot_ref_becomes_appointment_ref",
-     lambda: _mut(1, body=[appt_row(OTHER_APPT)]), None),
     ("cap1 readback transport error", "slot_ref_becomes_appointment_ref",
      lambda: standard_observations(), [("book", 2), ("readback", 9)]),
-    ("cap1 readback before book", "slot_ref_becomes_appointment_ref",
-     lambda: standard_observations(), [("book", 6), ("readback", 3)]),
-    ("cap1 missing readback (unrelated GET)", "slot_ref_becomes_appointment_ref",
+    ("cap1 readback is a GET of slots", "slot_ref_becomes_appointment_ref",
      lambda: standard_observations(), [("book", 2), ("readback", 8)]),
-    ("cap2 no correlation sent", "can_send_correlation", lambda: _req(0, correlation=None),
-     None),
+    ("cap2 no correlation sent", "can_send_correlation",
+     lambda: _form(0, **{PARAM: ""}), None),
     ("cap2 unequal correlation", "can_send_correlation",
-     lambda: _mut(1, body=[appt_row(SLOT, **{FIELD: CORR + "x"})]), None),
+     lambda: _mut(1, body=[booked(**{FIELD: CORR + "x"})]), None),
     ("cap2 correlation field absent", "can_send_correlation",
-     lambda: _mut(1, body=[appt_row(SLOT)]), None),
+     lambda: _mut(1, body=[booked()]), None),
     ("cap3 list lacks appointment", "can_read_correlation",
-     lambda: _mut(2, body=[appt_row(OTHER_APPT)]), None),
+     lambda: _mut(2, body={"appointments": [booked(appointmentid=OTHER_APPT)]}), None),
     ("cap3 list unequal correlation", "can_read_correlation",
-     lambda: _mut(2, body=[appt_row(SLOT, **{FIELD: "other"})]), None),
+     lambda: _mut(2, body={"appointments": [booked(**{FIELD: "other"})]}), None),
     ("cap3 list wrong operation", "can_read_correlation",
      lambda: _mut(2, operation="read_open_slots"), None),
+    ("cap3 list of another patient", "can_read_correlation", lambda: _req(2, patient=P2), None),
+    ("cap3 list body a bare list", "can_read_correlation",
+     lambda: _mut(2, body=[booked(**{FIELD: CORR})]), None),
+    ("cap3 list shows the appointment twice", "can_read_correlation",
+     lambda: _mut(2, body={"appointments": [booked(**{FIELD: CORR}), booked(**{FIELD: CORR})]}),
+     None),
     ("cap4 second booking other slot", "conflict_signal", lambda: _req(3, slot_id="1009"),
      None),
     ("cap4 second booking 200", "conflict_signal",
-     lambda: _mut(3, status=200, body=[{"appointmentid": "1010"}]), None),
+     lambda: _mut(3, status=200, body=[booked(appointmentid="1010")]), None),
+    ("cap4 second booking 500 with occupied body", "conflict_signal",
+     lambda: _mut(3, status=500), None),
     ("cap4 second booking body not OCCUPIED", "conflict_signal",
      lambda: _mut(3, body={"error": "Something else."}), None),
     ("cap4 readback after conflict shows another id", "conflict_signal",
-     lambda: _mut(4, body=[appt_row(OTHER_APPT)]), None),
-    ("cap4 second before first", "conflict_signal", lambda: standard_observations(),
-     [("first_book", 6), ("second_book", 5), ("readback", 6)]),
+     lambda: _mut(4, body=[booked(appointmentid=OTHER_APPT)]), None),
 ]
 
 
-@pytest.mark.parametrize("name,cap,make,roles", SEMANTIC_CASES,
-                         ids=[c[0] for c in SEMANTIC_CASES])
-def test_a14_correctly_hashed_but_wrong_refused(
-        name: str, cap: str, make: Callable[[], list[dict[str, Any]]],
-        roles: list[tuple[str, int]] | None) -> None:
-    ls = build_record(make())
-    mappings = [{**export_mapping("OCCUPIED", OCC_TEXT)}] if cap == "conflict_signal" else []
-    refused("OBSERVATION", lambda: load(evidence(ls, [claim(ls, cap, roles=roles)], mappings),
-                                        ls))
+def _ordered(observations: list[dict[str, Any]]) -> Callable[[], list[dict[str, Any]]]:
+    return lambda: observations
 
 
-ORDER_CASES: list[tuple[str, str, list[dict[str, Any]], list[tuple[str, int]]]] = [
+ORDER_CASES: list[Case] = [
     ("cap1 readback before book", "slot_ref_becomes_appointment_ref",
-     [obs("read_appointment", appt=SLOT, body=[appt_row(SLOT)]),
-      obs("book", slot=SLOT, body=[{"appointmentid": SLOT}])],
+     _ordered([obs("read_appointment", appt=SLOT, body=[booked()]),
+               obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()])]),
      [("book", 3), ("readback", 2)]),
     ("cap3 list before book", "can_read_correlation",
-     [obs("list_patient_appointments", body=[appt_row(SLOT, **{FIELD: CORR})]),
-      obs("book", slot=SLOT, corr=CORR, body=[{"appointmentid": SLOT}]),
-      obs("read_appointment", appt=SLOT, body=[appt_row(SLOT, **{FIELD: CORR})])],
+     _ordered([obs("list_patient_appointments", patient=P,
+                   body={"appointments": [booked(**{FIELD: CORR})]}),
+               obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()]),
+               obs("read_appointment", appt=SLOT, body=[booked(**{FIELD: CORR})])]),
      [("book", 3), ("readback", 4), ("list", 2)]),
-    ("cap3 list shows the appointment twice", "can_read_correlation",
-     [obs("book", slot=SLOT, corr=CORR, body=[{"appointmentid": SLOT}]),
-      obs("read_appointment", appt=SLOT, body=[appt_row(SLOT, **{FIELD: CORR})]),
-      obs("list_patient_appointments",
-          body=[appt_row(SLOT, **{FIELD: CORR}), appt_row(SLOT, **{FIELD: CORR})])],
-     [("book", 2), ("readback", 3), ("list", 4)]),
     ("cap4 conflict before first booking", "conflict_signal",
-     [obs("book", slot=SLOT, status=400, body={"error": OCC_TEXT}),
-      obs("book", slot=SLOT, body=[{"appointmentid": SLOT}]),
-      obs("read_appointment", appt=SLOT, body=[appt_row(SLOT)])],
+     _ordered([obs("book", slot=SLOT, patient=P2, form=book_form(), status=400,
+                   body={"error": OCC_TEXT}),
+               obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()]),
+               obs("read_appointment", appt=SLOT, body=[booked()])]),
      [("first_book", 3), ("second_book", 2), ("readback", 4)]),
+    ("cap4 readback before conflict", "conflict_signal",
+     _ordered([obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()]),
+               obs("read_appointment", appt=SLOT, body=[booked()]),
+               obs("book", slot=SLOT, patient=P2, form=book_form(), status=400,
+                   body={"error": OCC_TEXT})]),
+     [("first_book", 2), ("second_book", 4), ("readback", 3)]),
     ("cap2 nothing sent and nothing read back", "can_send_correlation",
-     [obs("book", slot=SLOT, body=[{"appointmentid": SLOT}]),
-      obs("read_appointment", appt=SLOT, body=[appt_row(SLOT)])],
+     _ordered([obs("book", slot=SLOT, patient=P, form={"patientid": P}, body=[booked()]),
+               obs("read_appointment", appt=SLOT, body=[booked()])]),
      [("book", 2), ("readback", 3)]),
-    ("cap2 empty correlation echoed", "can_send_correlation",
-     [obs("book", slot=SLOT, corr="", body=[{"appointmentid": SLOT}]),
-      obs("read_appointment", appt=SLOT, body=[appt_row(SLOT, **{FIELD: ""})])],
+    ("cap2 form absent", "can_send_correlation",
+     _ordered([obs("book", slot=SLOT, patient=P, form=None, body=[booked()]),
+               obs("read_appointment", appt=SLOT, body=[booked()])]),
      [("book", 2), ("readback", 3)]),
 ]
 
 
-@pytest.mark.parametrize("name,cap,os_,roles", ORDER_CASES, ids=[c[0] for c in ORDER_CASES])
-def test_a14_order_and_uniqueness_refused(name: str, cap: str, os_: list[dict[str, Any]],
-                                          roles: list[tuple[str, int]]) -> None:
-    ls = build_record(os_)
+def _expect_observation(cap: str, make: Callable[[], list[dict[str, Any]]],
+                        roles: list[tuple[str, int]] | None) -> None:
+    ls = build_record(make())
     mappings = [export_mapping("OCCUPIED", OCC_TEXT)] if cap == "conflict_signal" else []
     refused("OBSERVATION", lambda: load(evidence(ls, [claim(ls, cap, roles=roles)], mappings),
                                         ls))
 
 
-def test_a06_record_digest_named_in_file_differs_from_trusted() -> None:
+@pytest.mark.parametrize("name,cap,make,roles", SEMANTIC_CASES + ORDER_CASES,
+                         ids=[c[0] for c in SEMANTIC_CASES + ORDER_CASES])
+def test_a15_correctly_hashed_but_wrong_refused(
+        name: str, cap: str, make: Callable[[], list[dict[str, Any]]],
+        roles: list[tuple[str, int]] | None) -> None:
+    _expect_observation(cap, make, roles)
+
+
+def test_a15_correlation_param_or_field_null_refused() -> None:
     ls = build_record()
-    refused("RUN_ID", lambda: load(evidence(ls, record_sha256="0" * 64), ls))
+    for over in ({"correlation_param": None}, {"correlation_field": None}):
+        refused("OBSERVATION", lambda over=over: load(evidence(
+            ls, [claim(ls, "can_send_correlation")], **over), ls))
 
 
-def test_a14_correlation_field_null_refused() -> None:
-    ls = build_record()
-    refused("OBSERVATION", lambda: load(evidence(ls, [claim(ls, "can_send_correlation")],
-                                                 correlation_field=None), ls))
+def _preservation_cases() -> list[tuple[str, Any]]:
+    cases: list[tuple[str, Any]] = []
+    for a in ATTRS:
+        cases.append((f"{a} changed", {a: "changed"}))
+        cases.append((f"{a} missing", a))
+    cases.append(("status cancelled", {"appointmentstatus": "x"}))
+    cases.append(("patient another pseudonym", {"patientid": P2}))
+    cases.append(("patient masked placeholder", {"patientid": "[MASKED]"}))
+    return cases
 
 
-def test_a15_fixture_mode_never_enables() -> None:
+PRESERVATION = _preservation_cases()
+
+
+def _altered(row: dict[str, Any], change: Any) -> dict[str, Any]:
+    if isinstance(change, str):
+        return {k: v for k, v in row.items() if k != change}
+    return {**row, **change}
+
+
+# readback index (0-based in standard_observations) per capability
+PRESERVE_TARGETS = [("slot_ref_becomes_appointment_ref", 1), ("can_send_correlation", 1),
+                    ("conflict_signal", 4)]
+
+
+@pytest.mark.parametrize("cap,index", PRESERVE_TARGETS, ids=[c for c, _ in PRESERVE_TARGETS])
+@pytest.mark.parametrize("label,change", PRESERVATION, ids=[c for c, _ in PRESERVATION])
+def test_a16_readback_must_preserve_the_booking(cap: str, index: int, label: str,
+                                                change: Any) -> None:
+    def make() -> list[dict[str, Any]]:
+        os_ = standard_observations()
+        os_[index]["body"] = [_altered(os_[index]["body"][0], change)]
+        return os_
+    _expect_observation(cap, make, None)
+
+
+@pytest.mark.parametrize("label,change", PRESERVATION, ids=[c for c, _ in PRESERVATION])
+def test_a16_list_row_must_preserve_the_booking(label: str, change: Any) -> None:
+    def make() -> list[dict[str, Any]]:
+        os_ = standard_observations()
+        rows = os_[2]["body"]["appointments"]
+        rows[0] = _altered(rows[0], change)
+        return os_
+    _expect_observation("can_read_correlation", make, None)
+
+
+def test_a16_conflict_with_replacement_is_not_distinct() -> None:
+    # The second write's error matches OCCUPIED, but the read-back shows the slot now holds
+    # the second patient's booking under the same id: replacement, not preservation.
+    _expect_observation("conflict_signal",
+                        lambda: _mut(4, body=[booked(patientid=P2)]), None)
+
+
+# ---- A-17, A-18: fixture mode, unconfirmed claims, hold ---------------------------------------
+
+def test_a17_fixture_mode_never_enables() -> None:
     ls = build_record(mode="fixture")
     ev = load(evidence(ls, full_claims(ls), [export_mapping("OCCUPIED", OCC_TEXT)]), ls)
     assert ev.mode == "fixture"
     assert ev.capabilities() == ALL_FALSE
 
 
+def test_a17_probed_mapping_from_fixture_record_dropped() -> None:
+    ls = build_record(mode="fixture")
+    ev = load(evidence(ls, [], [occupied_probe(ls)]), ls)
+    assert ev.mappings == ()
+    assert classify_book_error(400, dumps({"error": OCC_TEXT}), ev) is BookRawKind.GENERIC
+
+
 @pytest.mark.parametrize("result", ["NOT_CONFIRMED", "NOT_PROBED"])
-def test_a16_unconfirmed_claims_leave_flags_off(result: str) -> None:
+def test_a18_unconfirmed_claims_leave_flags_off(result: str) -> None:
     ls = build_record()
     ev = load(evidence(ls, [claim(ls, n, result) for n in ENABLEABLE]), ls)
     assert ev.capabilities() == ALL_FALSE
 
 
-def test_a16_unconfirmed_references_still_integrity_checked() -> None:
+def test_a18_unconfirmed_references_still_integrity_checked() -> None:
     ls = build_record()
     c = claim(ls, "slot_ref_becomes_appointment_ref", "NOT_CONFIRMED")
     c["observations"][0]["line_sha256"] = sha(ls[2])
     refused("LINE_DIGEST", lambda: load(evidence(ls, [c]), ls))
 
 
-def test_a17_supports_hold_never_enabled() -> None:
+def test_a18_supports_hold_never_enabled() -> None:
     ls = build_record()
     ev = load(evidence(ls, full_claims(ls), [occupied_probe(ls)]), ls)
-    caps = ev.capabilities()
-    assert caps.supports_hold is False
-    assert caps == Capabilities(True, True, True, "distinct", False)
+    assert ev.capabilities() == Capabilities(True, True, True, "distinct", False)
 
 
-# ---- A-18..A-25: error mappings ---------------------------------------------------------------
+# ---- A-19..A-25: error mappings ---------------------------------------------------------------
 
 OCC_BODY = dumps({"error": OCC_TEXT})
 VAL_BODY = dumps({"error": VAL_TEXT})
 
 
-def test_a18_documented_mappings_classify_and_keep_conflict_generic() -> None:
+def test_a19_documented_mappings_classify_and_keep_conflict_generic() -> None:
     ls = build_record()
     ev = load(evidence(ls, [], [export_mapping("OCCUPIED", OCC_TEXT),
                                 export_mapping("VALIDATION", VAL_TEXT)]), ls)
@@ -539,13 +848,12 @@ def test_a18_documented_mappings_classify_and_keep_conflict_generic() -> None:
     assert classify_book_error(400, VAL_BODY, ev) is BookRawKind.VALIDATION
     caps = ev.capabilities()
     assert caps.conflict_signal == "generic"
-    occ = normalise_book(caps, BookRaw(classify_book_error(400, OCC_BODY, ev)))
-    val = normalise_book(caps, BookRaw(classify_book_error(400, VAL_BODY, ev)))
-    assert occ.kind is NormalisedKind.UNKNOWN
-    assert val.kind is NormalisedKind.REJECTED
+    assert normalise_book(caps, BookRaw(BookRawKind.OCCUPIED)).kind is NormalisedKind.UNKNOWN
+    assert normalise_book(caps, BookRaw(classify_book_error(400, VAL_BODY, ev))).kind \
+        is NormalisedKind.REJECTED
 
 
-def test_a19_probed_mapping_with_conflict_proof_gives_conflict() -> None:
+def test_a20_probed_mapping_with_conflict_proof_gives_conflict() -> None:
     ls = build_record()
     ev = load(evidence(ls, [claim(ls, "conflict_signal")], [occupied_probe(ls)]), ls)
     kind = classify_book_error(400, OCC_BODY, ev)
@@ -553,7 +861,7 @@ def test_a19_probed_mapping_with_conflict_proof_gives_conflict() -> None:
     assert normalise_book(ev.capabilities(), BookRaw(kind)).kind is NormalisedKind.CONFLICT
 
 
-def test_a19_probed_mapping_alone_keeps_conflict_generic() -> None:
+def test_a20_probed_mapping_alone_keeps_conflict_generic() -> None:
     ls = build_record()
     ev = load(evidence(ls, [], [occupied_probe(ls)]), ls)
     kind = classify_book_error(400, OCC_BODY, ev)
@@ -561,60 +869,122 @@ def test_a19_probed_mapping_alone_keeps_conflict_generic() -> None:
     assert normalise_book(ev.capabilities(), BookRaw(kind)).kind is NormalisedKind.UNKNOWN
 
 
-@pytest.mark.parametrize("status,body", [
-    (400, dumps({"error": OCC_TEXT[:-1]})),             # same status, other text
-    (409, OCC_BODY),                                    # same text, other status
-    (400, dumps({"detailedmessage": OCC_TEXT})),        # other field
-    (400, OCC_TEXT.encode()),                           # not JSON
-    (400, dumps([{"error": OCC_TEXT}])),                # not an object
-    (400, dumps({"error": [OCC_TEXT]})),                # field not a string
-], ids=["text", "status", "field", "non-json", "non-object", "non-string"])
-def test_a20_near_misses(status: int, body: bytes) -> None:
+NEAR_MISSES: list[tuple[str, object, object]] = [
+    ("other text", 400, dumps({"error": OCC_TEXT[:-1]})),
+    ("other status", 409, OCC_BODY),
+    ("other field", 400, dumps({"detailedmessage": OCC_TEXT})),
+    ("non-json", 400, OCC_TEXT.encode()),
+    ("non-object", 400, dumps([{"error": OCC_TEXT}])),
+    ("non-string value", 400, dumps({"error": [OCC_TEXT]})),
+    ("NaN body", 400, b'{"error": "' + OCC_TEXT.encode() + b'", "n": NaN}'),
+    ("duplicate key body", 400, b'{"error": "x", "error": "' + OCC_TEXT.encode() + b'"}'),
+    ("status bool", True, OCC_BODY),
+    ("status str", "400", OCC_BODY),
+    ("body str", 400, OCC_TEXT),
+    ("body None", 400, None),
+    ("status 200", 200, OCC_BODY),
+    ("status 500", 500, OCC_BODY),
+]
+
+
+@pytest.mark.parametrize("name,status,body", NEAR_MISSES, ids=[c[0] for c in NEAR_MISSES])
+def test_a21_near_misses_are_generic(name: str, status: object, body: object) -> None:
     ls = build_record()
     ev = load(evidence(ls, [], [export_mapping("OCCUPIED", OCC_TEXT)]), ls)
     assert classify_book_error(status, body, ev) is BookRawKind.GENERIC
 
 
+@pytest.mark.parametrize("status", [200, 302, 399, 500, 503])
+def test_a21_non_4xx_generic_even_with_a_matching_mapping(status: int) -> None:
+    # The classifier's own 4xx guard, independent of load-time mapping validation: an evidence
+    # object built directly with a non-4xx mapping still never classifies a non-4xx reply.
+    ev = CapabilityEvidence(run_id=RUN, practice_id=PRACTICE, mode="provider",
+                            enabled=frozenset(),
+                            mappings=(ErrorMapping(BookRawKind.OCCUPIED, status, "error",
+                                                   OCC_TEXT),))
+    assert classify_book_error(status, OCC_BODY, ev) is BookRawKind.GENERIC
+
+
+BOTH_BODY = dumps({"error": VAL_TEXT, "detail": OCC_TEXT})
+OVERLAP = [export_mapping("VALIDATION", VAL_TEXT, field="error"),
+           export_mapping("OCCUPIED", OCC_TEXT, field="detail")]
+
+
+@pytest.mark.parametrize("order", ["validation-first", "occupied-first"])
+def test_a22_different_kind_overlap_is_generic_in_either_order(order: str) -> None:
+    ls = build_record()
+    maps = OVERLAP if order == "validation-first" else list(reversed(OVERLAP))
+    ev = load(evidence(ls, [], maps), ls)
+    kind = classify_book_error(400, BOTH_BODY, ev)
+    assert kind is BookRawKind.GENERIC
+    assert normalise_book(ev.capabilities(), BookRaw(kind)).kind is NormalisedKind.UNKNOWN
+    distinct = Capabilities(False, False, False, "distinct", False)
+    assert normalise_book(distinct, BookRaw(kind)).kind is NormalisedKind.UNKNOWN
+    # each field alone still classifies
+    assert classify_book_error(400, VAL_BODY, ev) is BookRawKind.VALIDATION
+    assert classify_book_error(400, dumps({"detail": OCC_TEXT}), ev) is BookRawKind.OCCUPIED
+
+
+def test_a23_same_kind_overlap_keeps_the_kind() -> None:
+    ls = build_record()
+    ev = load(evidence(ls, [], [export_mapping("OCCUPIED", OCC_TEXT, field="error"),
+                                export_mapping("OCCUPIED", "Slot taken.", field="detail")]), ls)
+    body = dumps({"error": OCC_TEXT, "detail": "Slot taken."})
+    assert classify_book_error(400, body, ev) is BookRawKind.OCCUPIED
+
+
+def test_a24_ambiguous_second_booking_does_not_prove_conflict() -> None:
+    os_ = standard_observations()
+    os_[3]["body"] = {"error": VAL_TEXT, "detail": OCC_TEXT}
+    ls = build_record(os_)
+    refused("OBSERVATION", lambda: load(evidence(ls, [claim(ls, "conflict_signal")],
+                                                 OVERLAP), ls))
+    refused("OBSERVATION", lambda: load(evidence(ls, [claim(ls, "conflict_signal")],
+                                                 list(reversed(OVERLAP))), ls))
+
+
 @pytest.mark.parametrize("page,page_sha", [("p99-missing", EXPORT_SHA), (EXPORT_PAGE, "0" * 64)])
-def test_a21_export_page_refused(page: str, page_sha: str) -> None:
+def test_a25_export_page_refused(page: str, page_sha: str) -> None:
     ls = build_record()
     refused("EXPORT_PAGE", lambda: load(evidence(ls, [], [
         export_mapping("OCCUPIED", OCC_TEXT, page=page, page_sha=page_sha)]), ls))
 
 
-@pytest.mark.parametrize("seq,text,status", [
-    (5, "Other text.", 400),     # observation shows other text
-    (5, OCC_TEXT, 409),          # other status
-    (3, OCC_TEXT, 400),          # a read, not a booking
-])
-def test_a22_probed_mapping_not_shown_refused(seq: int, text: str, status: int) -> None:
+@pytest.mark.parametrize("seq,text,status", [(5, "Other text.", 400), (5, OCC_TEXT, 409),
+                                             (3, OCC_TEXT, 400)])
+def test_a25_probed_mapping_not_shown_refused(seq: int, text: str, status: int) -> None:
     ls = build_record()
     m = {"kind": "OCCUPIED", "status": status, "field": "error", "equals": text,
          "provenance": {"source": "probe", "seq": seq, "line_sha256": sha(ls[seq - 1])}}
     refused("MAPPING_OBSERVATION", lambda: load(evidence(ls, [], [m]), ls))
 
 
-def test_a23_probed_mapping_from_fixture_record_dropped() -> None:
-    ls = build_record(mode="fixture")
-    ev = load(evidence(ls, [], [occupied_probe(ls)]), ls)
-    assert classify_book_error(400, OCC_BODY, ev) is BookRawKind.GENERIC
+def test_a25_probed_mapping_reference_checks() -> None:
+    ls = build_record()
+    m = occupied_probe(ls)
+    m["provenance"]["seq"] = 10
+    refused("LINE_RANGE", lambda: load(evidence(ls, [], [m]), ls))
+    m = occupied_probe(ls)
+    m["provenance"]["line_sha256"] = sha(ls[1])
+    refused("LINE_DIGEST", lambda: load(evidence(ls, [], [m]), ls))
 
 
-def test_a24_mapping_conflict_and_bad_mapping() -> None:
+def test_a25_conflicting_and_bad_mappings() -> None:
     ls = build_record()
     refused("MAPPING_CONFLICT", lambda: load(evidence(ls, [], [
         export_mapping("OCCUPIED", OCC_TEXT), export_mapping("VALIDATION", OCC_TEXT)]), ls))
-    refused("MAPPING", lambda: load(evidence(ls, [], [export_mapping("CONFLICT", OCC_TEXT)]),
-                                    ls))
-    refused("MAPPING", lambda: load(evidence(ls, [], [
-        export_mapping("OCCUPIED", OCC_TEXT, status=500)]), ls))
+    for bad in (export_mapping("CONFLICT", OCC_TEXT), export_mapping("OCCUPIED", OCC_TEXT,
+                                                                     status=500),
+                export_mapping("OCCUPIED", OCC_TEXT, status=399),
+                export_mapping("OCCUPIED", OCC_TEXT, field="")):
+        refused("MAPPING", lambda bad=bad: load(evidence(ls, [], [bad]), ls))
 
 
-@pytest.mark.parametrize("status", [200, 302, 500, 503])
-def test_a25_non_4xx_generic(status: int) -> None:
+def test_a25_mappings_checked_before_capabilities() -> None:
     ls = build_record()
-    ev = load(evidence(ls, [], [{**export_mapping("OCCUPIED", OCC_TEXT)}]), ls)
-    assert classify_book_error(status, OCC_BODY, ev) is BookRawKind.GENERIC
+    refused("MAPPING", lambda: load(evidence(
+        ls, [{**claim(ls, "can_send_correlation"), "capability": "unknown"}],
+        [export_mapping("CONFLICT", OCC_TEXT)]), ls))
 
 
 # ---- A-26: import boundary -------------------------------------------------------------------
