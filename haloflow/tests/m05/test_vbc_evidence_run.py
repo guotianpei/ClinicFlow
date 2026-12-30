@@ -826,6 +826,18 @@ def test_r2_13b_cancel_of_a_result_id_containing_an_allowlisted_id_refused_befor
     assert fake.seen == [] and c.ledger_path.read_bytes() == before
 
 
+def test_r2_13b_static_check_precedes_admission(tmp_path: Path) -> None:
+    """A1 before A0 (plan 4.3): with too little budget left for the write, the collision is
+    still what refuses the cancel."""
+    probe = go(cfg(tmp_path), steps())
+    target = SPEC_RECORD_BYTES - footer_max(probe.run_id) - w_put(probe.run_id) + 1
+    res, c, fake = padded_run(
+        tmp_path, "low", target, [{"op": "cancel", "operation_id": "op-x"}],
+        seed_fn=lambda c: seed(c.ledger_path, "op-x", SLOT, result=f"A{P2}"))
+    assert res.code == 2 and res.err.strip() == "refused: COLLISION"
+    assert not any(f"A{P2}" in r.url.path for r in fake.seen)
+
+
 def test_r2_13c_ordinary_form_loads_and_body_key_collision_loads(tmp_path: Path) -> None:
     fake = Fake()
     fake.book_replies.append(lambda r: httpx.Response(200, json=[{**row(SLOT), f"n{P1}": "x"}]))
@@ -838,13 +850,15 @@ def test_r2_13c_ordinary_form_loads_and_body_key_collision_loads(tmp_path: Path)
     assert built.code == 0, built.err
 
 
+@pytest.mark.parametrize(("extra_key", "extra_value"), [("note", f"x{P2}"), (f"k{P2}", "x")],
+                         ids=["form-value", "form-key"])
 def test_r2_13d_runner_deviation_after_intent_keeps_the_unsent_intent_hold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_key: str, extra_value: str
 ) -> None:
     original_put = ProbeRunner._put
 
     def put(self: ProbeRunner, target: str, data: dict[str, str] | None = None) -> httpx.Response:
-        return original_put(self, target, data={**(data or {}), "note": f"x{P2}"})
+        return original_put(self, target, data={**(data or {}), extra_key: extra_value})
 
     monkeypatch.setattr(ProbeRunner, "_put", put)
     c = cfg(tmp_path)
@@ -874,9 +888,10 @@ def _probe_cfg(c: RunConfig) -> ProbeConfig:
 def test_r2_13e_reserved_prefix_values_and_keys_are_tokenized(tmp_path: Path) -> None:
     fake_token = "rtok:" + "0" * 32
     got = _read_patient_body(tmp_path, {"patientid": P1, "x": fake_token,
-                                        "y": {"ptok:abc": 1}, "z": {"enterpriseid": "ptok:zz"}})
+                                        "y": {"ptok:abc": 1}, "z": {"enterpriseid": "ptok:zz"},
+                                        "w": [fake_token, "plain"]})
     assert got == {"patientid": ptok(P1), "x": rtok(fake_token), "y": rtok({"ptok:abc": 1}),
-                   "z": {"enterpriseid": rtok("ptok:zz")}}
+                   "z": {"enterpriseid": rtok("ptok:zz")}, "w": [rtok(fake_token), "plain"]}
 
 
 # =============================================================================================
@@ -907,7 +922,9 @@ def test_r2_14_run_key_is_never_written_and_changes_the_tokens(
     ("GET", f"https://{SPEC_HOST}/v1/195977/openslots"),
     ("GET", f"https://{SPEC_HOST}/v1/195977/appointments/booked"),
     ("DELETE", f"https://{SPEC_HOST}/v1/195977/appointments/A-1"),
-], ids=["other-host", "http", "other-practice", "openslots", "booked", "delete"])
+    ("DELETE", f"https://{SPEC_HOST}/v1/195977/appointments/A-1/cancel"),
+], ids=["other-host", "http", "other-practice", "openslots", "booked", "delete",
+        "delete-cancel"])
 def test_r2_15_requests_outside_the_route_table_never_leave_the_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, target: str
 ) -> None:
@@ -918,6 +935,22 @@ def test_r2_15_requests_outside_the_route_table_never_leave_the_client(
     fake = Fake()
     res = go(cfg(tmp_path), steps(read_step("A-1")), fake)
     assert res.code == 2 and "refused: TARGET" in res.err
+    assert fake.seen == [] and res.obs == []
+
+
+def test_r2_15_query_value_containing_an_allowlisted_id_never_leaves_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_get = ProbeRunner._get
+
+    def get(self: ProbeRunner, url: str, params: dict[str, str] | None = None) -> httpx.Response:
+        return original_get(self, url, {**(params or {}), "note": f"x{P2}"})
+
+    monkeypatch.setattr(ProbeRunner, "_get", get)
+    fake = Fake()
+    fake.appointments["A-1"] = [row("A-1")]
+    res = go(cfg(tmp_path), steps(read_step("A-1")), fake)
+    assert res.code == 2 and "refused: COLLISION" in res.err
     assert fake.seen == [] and res.obs == []
 
 
@@ -1437,6 +1470,35 @@ def test_r2_23g_book_reply_over_budget_keeps_the_durable_result(tmp_path: Path) 
     assert ProvenanceLedger(c.ledger_path).outcome("op-1") == "BOOKED"
     assert sum(1 for x in res.lines if x["kind"] == "run_end") == 1
     assert [r.method for r in fake.seen].count("PUT") == 1
+    # E10 returns normally: the runner completes its own masked line for the PUT
+    runner_lines = [json.loads(x) for x in c.runner_record_path.read_text().splitlines()]
+    assert runner_lines[-1]["method"] == "PUT"
+
+
+def test_r2_23g_no_request_after_the_run_turned_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2: once E10 has made the run terminal, a further request in the same runner call (an
+    instrumented runner that reads after booking) is refused in the hook and never sent, even
+    though budget remains (the oversized reply was never written)."""
+    original_book = ProbeRunner.book
+
+    def book(self: ProbeRunner, probe_: BookProbe) -> str:
+        result = original_book(self, probe_)
+        self.read_appointment("A-9")
+        return result
+
+    monkeypatch.setattr(ProbeRunner, "book", book)
+
+    fake = Fake()
+    fake.book_replies.append(lambda r: httpx.Response(
+        200, json=[{**row(SLOT), "pad": "y" * SPEC_RECORD_BYTES}]))
+    fake.appointments["A-9"] = [row("A-9")]
+    res = go(cfg(tmp_path), steps(book_step()), fake)
+    assert res.code == 2 and "refused: RECORD_BOUND" in res.err
+    assert [r.method for r in fake.seen] == ["PUT"]
+    assert [(o["operation"], o["outcome"]) for o in res.obs] == [("book", "REFUSED")]
+    assert len(res.record) < 4096  # budget remained: only E2 can have stopped the GET
 
 
 def test_r2_23h_instrumented_oversize_put_is_refused_after_the_intent_and_holds(
@@ -1735,6 +1797,21 @@ def test_r2_25_redacted_proof_refused(tmp_path: Path) -> None:
     fake.book_replies.append(lambda r: httpx.Response(200, json=[reply]))
     fake.appointments[SLOT] = [reply]
     res = go(cfg(tmp_path), steps(book_step(), read_step({"result_of": 0})), fake)
+    built = do_build(tmp_path, res, confirmed("slot_ref_becomes_appointment_ref",
+                                              {"book": 2, "readback": 3}))
+    assert built.code == 2 and built.err.strip() == "refused: REDACTED_PROOF"
+
+
+def test_r2_25_pseudonym_under_a_non_patient_proof_key_is_refused(tmp_path: Path) -> None:
+    """A provider id equal to an allowlisted id becomes the same ptok in book and read-back:
+    the gate would accept the equality, the builder must not (4.5a: ptok only under
+    patientid)."""
+    res = go(cfg(tmp_path, patient_allowlist=frozenset({P1, "PR7"})),
+             steps(book_step(), read_step({"result_of": 0})))
+    assert res.code == 0, res.err
+    assert res.obs[0]["body"][0]["providerid"] == ptok("PR7") == res.obs[1]["body"][0]["providerid"]
+    claims = [("slot_ref_becomes_appointment_ref", {"book": 2, "readback": 3})]
+    assert gate_load(res.record, res.run_id, claims).startswith("LOADED:fixture:False")
     built = do_build(tmp_path, res, confirmed("slot_ref_becomes_appointment_ref",
                                               {"book": 2, "readback": 3}))
     assert built.code == 2 and built.err.strip() == "refused: REDACTED_PROOF"
