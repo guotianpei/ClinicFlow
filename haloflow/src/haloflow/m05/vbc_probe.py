@@ -1,4 +1,4 @@
-"""Connected booking P1 (VBC): the athenahealth Preview probe runner. RED SKELETON.
+"""Connected booking P1 (VBC): the athenahealth Preview probe runner.
 
 Governing: `claude_connected-booking-p1-design-v1r3-2026-12-18.md` section C5 (C4 for the
 `slot_ref_becomes_appointment_ref` capability). Run as `python -m haloflow.m05.vbc_probe`.
