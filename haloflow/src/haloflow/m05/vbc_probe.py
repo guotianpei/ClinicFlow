@@ -147,6 +147,7 @@ __all__ = [
     "UNCERTAIN_CANCEL_STATES", "ID_PATTERN", "MASKED_ID_KEYS", "MASKED_ID_VALUE", "MAX_PAGES",
     "MAX_WINDOW_DAYS", "OUTCOMES",
     "PAGE_SIZE", "PREVIEW_HOST", "READBACK_KEYS", "REDACTED_KEYS", "REDACTED_VALUE",
+    "RESERVED_PATH_WORDS",
     "REFUSAL_REASONS", "WRITE_EXCEPTION_ENV", "WRITE_EXCEPTION_VALUE", "BookProbe", "ProbeConfig",
     "ProbeRefused", "ProbeRunner", "ProvenanceLedger", "ProvenanceRecord", "main",
 ]
@@ -161,6 +162,9 @@ WRITE_EXCEPTION_VALUE: Final = "OD-2026-12-18"
 #: Every id placed in a request path or query (patient, department, slot, appointment, practice)
 #: must fullmatch this pattern; anything else is refused with reason "ID" before any request.
 ID_PATTERN: Final = re.compile(r"\A[A-Za-z0-9-]{1,64}\Z")
+
+#: CP-A2 red skeleton: P-3 words declared; the checks are not implemented yet.
+RESERVED_PATH_WORDS: Final = frozenset({"open", "booked", "changed"})
 
 #: Patient-identifying keys (names, dob, phone, address), matched case-insensitively at any depth.
 REDACTED_KEYS: Final = frozenset({
@@ -424,8 +428,10 @@ def _patient_ids_in(body: object) -> list[object]:
 
 
 class ProbeRunner:
-    def __init__(self, config: ProbeConfig, client: httpx.Client, ledger: ProvenanceLedger) -> None:
+    def __init__(self, config: ProbeConfig, client: httpx.Client, ledger: ProvenanceLedger, *,
+                 observer: Callable[[httpx.Response], None] | None = None) -> None:
         self._config = config
+        self._observer = observer  # CP-A2 red skeleton: P-4 not wired
         self._client = client
         self._ledger = ledger
         #: Operations whose cancellation is uncertain in THIS process (step 7), whatever the
@@ -532,7 +538,8 @@ class ProbeRunner:
         return body
 
     def read_open_slots(
-        self, department_id: str, start_date: date, end_date: date
+        self, department_id: str, start_date: date, end_date: date, *,
+        appointment_type_id: str  # CP-A2 red skeleton: P-1 accepted, not sent
     ) -> list[Mapping[str, object]]:
         """Paged GET openslots within the window and page bounds; returns all rows in order."""
         practice = self._check_target()
@@ -566,6 +573,12 @@ class ProbeRunner:
             if body.get("next") is None:
                 return rows
         raise ProbeRefused("PAGE_LIMIT")
+
+    def list_patient_appointments(
+        self, patient_id: str, start_date: date, end_date: date
+    ) -> list[Mapping[str, object]]:
+        """P-2 (CP-A2 red skeleton)."""
+        raise NotImplementedError("CP-A2 red skeleton")
 
     def _fetch_appointment(
         self, practice: str, appointment_id: str
@@ -798,6 +811,11 @@ def _build_parser() -> argparse.ArgumentParser:
     slots.add_argument("department_id")
     slots.add_argument("start_date", type=date.fromisoformat)
     slots.add_argument("end_date", type=date.fromisoformat)
+    slots.add_argument("--appointment-type-id", required=True)
+    plist = sub.add_parser("list-patient-appointments")
+    plist.add_argument("patient_id")
+    plist.add_argument("start_date", type=date.fromisoformat)
+    plist.add_argument("end_date", type=date.fromisoformat)
     sub.add_parser("read-appointment").add_argument("appointment_id")
     sub.add_parser("reconcile")
     book = sub.add_parser("book")
@@ -824,8 +842,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 runner.read_patient(args.patient_id)
                 print("recorded")
             elif args.command == "read-open-slots":
-                rows = runner.read_open_slots(args.department_id, args.start_date, args.end_date)
+                rows = runner.read_open_slots(args.department_id, args.start_date, args.end_date,
+                                              appointment_type_id=args.appointment_type_id)
                 print(f"{len(rows)} open slots recorded")
+            elif args.command == "list-patient-appointments":
+                rows = runner.list_patient_appointments(args.patient_id, args.start_date,
+                                                        args.end_date)
+                print(f"{len(rows)} patient appointments recorded")
             elif args.command == "read-appointment":
                 runner.read_appointment(args.appointment_id)
                 print("recorded")
