@@ -19,6 +19,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import os
 import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -423,6 +424,44 @@ def test_k_12_cap3_proof_row_must_preserve_the_booking(attr: str, how: str) -> N
     _cap3_refused(os_, LISTED)
 
 
+def _single_proof_obs(mutate: Callable[[dict[str, Any]], None] | None) -> list[bytes]:
+    """CAP-2 keeps its own valid read-back (seq 3, no note); CAP-3's single read is seq 5."""
+    os_ = base_obs()
+    os_[1]["body"][0].pop(SPEC_SEND_PARAM)
+    proof = appt_row(bookingnote=M)
+    if mutate is not None:
+        mutate(proof)
+    os_.append(gobs("read_appointment", appt=APPT, body=[proof]))
+    return record(os_)
+
+
+SINGLE5: Final = [("book", 2), ("readback", 5)]
+
+
+def test_k_12s_single_read_positive_control() -> None:
+    ls = _single_proof_obs(None)
+    caps = load(ls, [claim(ls, CAP2, "CONFIRMED", SINGLE),
+                     claim(ls, CAP3, "CONFIRMED", SINGLE5)]).capabilities()
+    assert (caps.can_send_correlation, caps.can_read_correlation) == (True, True)
+
+
+@pytest.mark.parametrize("attr", [*SPEC_ATTRS, "appointmentstatus"])
+@pytest.mark.parametrize("how", ["changed", "missing"])
+def test_k_12s_single_read_proof_row_must_preserve_the_booking(attr: str, how: str) -> None:
+    def mutate(row: dict[str, Any]) -> None:
+        if how == "missing":
+            row.pop(attr)
+        else:
+            row[attr] = "x" if attr == "appointmentstatus" else (P2 if attr == "patientid"
+                                                               else "999")
+
+    ls = _single_proof_obs(mutate)
+    # CAP-2 alone loads on this record: its own read-back (seq 3) is valid
+    assert load(ls, [claim(ls, CAP2, "CONFIRMED", SINGLE)]).capabilities().can_send_correlation
+    refused("OBSERVATION", lambda: load(ls, [claim(ls, CAP2, "CONFIRMED", SINGLE),
+                                             claim(ls, CAP3, "CONFIRMED", SINGLE5)]))
+
+
 def test_k_13_cap3_marker_only_on_another_appointment() -> None:
     os_ = base_obs()
     rows = os_[2]["body"]["appointments"]
@@ -682,13 +721,73 @@ def test_k_29_cancel_of_a_marker_booking_behaves_as_a_plain_one(tmp_path: Path) 
     assert ProvenanceLedger(c.ledger_path).cancel_state("op-1") == "CANCELLED"
 
 
+#: The complete note privacy value table (plan 3.5): every JSON type, case-varied keys, nesting
+#: in objects and in lists. (row index, path to the note inside the row, original value)
+NOTE_TABLE: Final[list[tuple[int, tuple[Any, ...], Any]]] = [
+    (0, ("bookingnote",), CANARY),
+    (1, ("BookingNote",), CANARY),
+    (1, ("nested", "BOOKINGNOTE"), CANARY),
+    (2, ("bookingnote",), 12345),
+    (3, ("bookingnote",), {"text": CANARY}),
+    (4, ("bookingnote",), True),
+    (5, ("bookingnote",), None),
+    (6, ("bookingnote",), [CANARY, {"t": CANARY}]),
+    (7, ("items", 0, "bookingNote"), CANARY),
+]
+
+
+def test_k_29r_open_marker_intent_reconciles_after_reload_without_a_note_echo(
+        tmp_path: Path) -> None:
+    """Recovery is marker-agnostic: an open intent carrying a valid marker, reloaded from the
+    ledger, reconciles against a matching booking whose read-back has no note."""
+    fake = r2.Fake()
+    fake.appointments["S-M"] = [r2.row("S-M")]  # matching booking, no bookingnote
+    c = r2.cfg(tmp_path, slot_ref_becomes_appointment_ref=True)
+    c.ledger_path.write_text(_intent(operation_id="m", slot_id="S-M",
+                                     correlation_marker=M) + "\n")
+    runner = ProbeRunner(r2._probe_cfg(c), httpx.Client(transport=httpx.MockTransport(fake)),
+                         ProvenanceLedger(c.ledger_path))  # fresh process view (reload)
+    assert runner.reconcile_open() == 1
+    assert ProvenanceLedger(c.ledger_path).outcome("m") == "RECONCILED"
+    assert runner.book(probe("next", slot="S-N")) == "S-N"
+
+
+def test_k_29r_result_unknown_marker_intent_still_holds(tmp_path: Path) -> None:
+    fake = r2.Fake()
+    c = r2.cfg(tmp_path, slot_ref_becomes_appointment_ref=True)
+    c.ledger_path.write_text(
+        _intent(operation_id="u", slot_id="S-U", correlation_marker=M) + "\n"
+        + json.dumps({"kind": "result", "operation_id": "u", "appointment_id": None,
+                      "outcome": "RESULT_UNKNOWN"}, sort_keys=True) + "\n")
+    runner = ProbeRunner(r2._probe_cfg(c), httpx.Client(transport=httpx.MockTransport(fake)),
+                         ProvenanceLedger(c.ledger_path))
+    # the marker field is readable (not a malformed ledger) ...
+    found = ProvenanceLedger(c.ledger_path).find("u")
+    assert found is not None and found[0].correlation_marker == M
+    # ... and the inherited hold is unchanged
+    with pytest.raises(ProbeRefused) as exc:
+        runner.book(probe("next", slot="S-N"))
+    assert exc.value.reason == "UNRECONCILED"
+    assert [r for r in fake.seen if r.method == "PUT"] == []
+
+
 def _note_rows(patient: str = r2.P1) -> list[dict[str, Any]]:
-    return [
-        {**r2.row("A-1", patient), "bookingnote": CANARY},
-        {**r2.row("A-2", patient), "BookingNote": CANARY, "nested": {"BOOKINGNOTE": CANARY}},
-        {**r2.row("A-3", patient), "bookingnote": 12345},
-        {**r2.row("A-4", patient), "bookingnote": {"text": CANARY}},
-    ]
+    rows: list[dict[str, Any]] = [{**r2.row(f"A-{i + 1}", patient)} for i in range(8)]
+    for index, path, value in NOTE_TABLE:
+        target: Any = rows[index]
+        for step in path[:-1]:
+            if isinstance(step, int):
+                target = target[step]
+            else:
+                target = target.setdefault(step, [{}] if step == "items" else {})
+        target[path[-1]] = copy.deepcopy(value)
+    return rows
+
+
+def _at(row: Any, path: tuple[Any, ...]) -> Any:
+    for step in path:
+        row = row[step]
+    return row
 
 
 def test_k_30_standalone_runner_record_redacts_every_note_value(tmp_path: Path) -> None:
@@ -700,22 +799,11 @@ def test_k_30_standalone_runner_record_redacts_every_note_value(tmp_path: Path) 
     runner.list_patient_appointments(r2.P1, r2.START, r2.START)
     text = c.runner_record_path.read_text()
     assert CANARY not in text and "12345" not in text
-    notes: list[Any] = []
-
-    def walk(value: Any) -> None:
-        if isinstance(value, dict):
-            for k, v in value.items():
-                if k.lower() in SPEC_NOTE_KEYS:
-                    notes.append(v)
-                else:
-                    walk(v)
-        elif isinstance(value, list):
-            for v in value:
-                walk(v)
-
-    for line in text.splitlines():
-        walk(json.loads(line)["body"])
-    assert notes and all(n == SPEC_REDACTED for n in notes)
+    single, listed = (json.loads(line)["body"] for line in text.splitlines())
+    assert single[0]["bookingnote"] == SPEC_REDACTED
+    rows = listed["appointments"]
+    for index, path, _ in NOTE_TABLE:
+        assert _at(rows[index], path) == SPEC_REDACTED, (index, path)
 
 
 # =============================================================================================
@@ -725,8 +813,10 @@ def test_k_30_standalone_runner_record_redacts_every_note_value(tmp_path: Path) 
 
 @pytest.fixture(autouse=True)
 def known_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the 32-byte run key is fixed; every other size keeps real entropy, so the default
+    marker generator (`token_hex(12)`) and run ids stay random (Codex K-RED-1)."""
     monkeypatch.setattr("haloflow.m05.vbc_evidence_run.secrets.token_bytes",
-                        lambda n=None: r2.KEY if n == 32 else bytes(n or 32))
+                        lambda n=None: r2.KEY if n == 32 else os.urandom(n or 32))
 
 
 def markers(*values: str) -> Callable[[], str]:
@@ -815,15 +905,19 @@ def test_k_33_request_form_records_the_issued_marker_verbatim(tmp_path: Path) ->
                                              SPEC_SEND_PARAM: M}
 
 
-def test_k_34_non_string_note_values_are_tokenized(tmp_path: Path) -> None:
+def test_k_34_every_note_value_is_tokenized_in_the_typed_record(tmp_path: Path) -> None:
     fake = r2.Fake()
     fake.pages = lambda request: {"appointments": _note_rows(), "next": None}
-    res = go(r2.cfg(tmp_path), r2.steps(LIST_STEP), fake)
+    res = go(r2.cfg(tmp_path), r2.steps(LIST_STEP), fake)  # marker-free execution
     assert res.code == 0, res.err
     rows = res.obs[0]["body"]["appointments"]
-    assert rows[2]["bookingnote"] == r2.rtok(12345)
-    assert rows[3]["bookingnote"] == r2.rtok({"text": CANARY})
-    assert rows[1]["nested"]["BOOKINGNOTE"] == r2.rtok(CANARY)
+    for index, path, value in NOTE_TABLE:
+        assert _at(rows[index], path) == r2.rtok(value), (index, path)
+    runner_rows = json.loads((tmp_path / "runner.jsonl").read_text().splitlines()[0])["body"]
+    for index, path, _ in NOTE_TABLE:
+        assert _at(runner_rows["appointments"][index], path) == SPEC_REDACTED
+    for text in (res.record.decode(), (tmp_path / "runner.jsonl").read_text(), res.out, res.err):
+        assert CANARY not in text
 
 
 def test_k_35_note_free_no_marker_run_is_unchanged(tmp_path: Path) -> None:
@@ -834,6 +928,45 @@ def test_k_35_note_free_no_marker_run_is_unchanged(tmp_path: Path) -> None:
                                              "appointmenttypeid": "AT2"}
     assert [r.content for r in fake.seen if r.method == "PUT"] == [BASE_BODY]
     assert "correlation_marker" not in intent_lines(tmp_path / "ledger.jsonl")[0]
+
+
+#: Exact output digests of a note-free, no-marker run (book, read-back, patient list) with a
+#: controlled run id, captured at the basis 76fe52b (the CP-A2 accepted bytes). The green must
+#: reproduce them byte for byte for correlate absent AND false (plan 3.2, K-35).
+GOLDEN_NO_MARKER: Final = {
+    "requests": "9bc635b23d1759f6bdbde3057491b10770b0953019809d7e9354d89095082d93",
+    "ledger": "b491eb5fd4fdeed0fc211ff228c11a04e93e40f3474207262989807b25fe9b26",
+    "record": "681f66fa4ea2e8cb751e2b3dae5fee7517df6488e42d162b6c1abe46a45f67e7",
+    "runner": "19f7c3bb84df943be550a65997a58136a7b6aad709bdfe95cc1925914f25b772",
+    "stdout": "d4747722d3d6c538d8a38de2830bf8f375d1b53d9900aea420a6fad2b1c4b02b",
+}
+
+
+def _golden_outputs(tmp: Path, monkeypatch: pytest.MonkeyPatch,
+                    step: dict[str, object]) -> dict[str, str]:
+    real_hex = vbc_evidence_run.secrets.token_hex
+    monkeypatch.setattr("haloflow.m05.vbc_evidence_run.secrets.token_hex",
+                        lambda n=None: "5" * 32 if n == 16 else real_hex(n))
+    fake = r2.Fake()
+    c = r2.cfg(tmp)
+    res = go(c, r2.steps(step, {"op": "read_appointment", "appointment_id": {"result_of": 0}},
+                         LIST_STEP), fake)
+    assert res.code == 0, res.err
+    assert res.run_id == "5" * 32
+    requests = b"".join(r.method.encode() + b" " + bytes(r.url.raw_path) + b"\n" + r.content
+                        + b"\n" for r in fake.seen)
+    return {"requests": sha(requests), "ledger": sha(c.ledger_path.read_bytes()),
+            "record": sha(res.record), "runner": sha(c.runner_record_path.read_bytes()),
+            "stdout": sha(res.out.encode())}
+
+
+@pytest.mark.parametrize("correlate", [_POP, False], ids=["absent", "false"])
+def test_k_35b_no_marker_outputs_equal_the_basis_bytes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, correlate: Any) -> None:
+    step = r2.book_step()
+    if correlate is not _POP:
+        step["correlate"] = correlate
+    assert _golden_outputs(tmp_path, monkeypatch, step) == GOLDEN_NO_MARKER
 
 
 def test_k_36_no_marker_run_still_protects_notes(tmp_path: Path) -> None:
@@ -932,6 +1065,34 @@ def test_k_43_marker_containing_an_allowlisted_id(tmp_path: Path, allow_id: str)
     _no_intent(c, "op-1")
     assert [r for r in fake.seen if r.method == "PUT"] == []
     assert sum(1 for x in res.lines if x["kind"] == "run_end") == 1
+    _restart_plain(c)
+
+
+@pytest.mark.parametrize("bad", ["hfk-short", "HFK-0123456789ABCDEF01234567", M + "0", "", 7,
+                                 None, [M]],
+                         ids=["short", "upper", "25-hex", "empty", "int", "none", "list"])
+def test_k_44_producer_refuses_a_malformed_generated_marker(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
+    """The producer's own format check (3.3 step 2), before the runner is called: the runner's
+    MARKER refusal must not be what stops it (book is never called)."""
+    calls: list[BookProbe] = []
+    original_book = ProbeRunner.book
+
+    def book(self: ProbeRunner, probe_: BookProbe) -> str:
+        calls.append(probe_)
+        return original_book(self, probe_)
+
+    monkeypatch.setattr(ProbeRunner, "book", book)
+    fake = r2.Fake()
+    c = r2.cfg(tmp_path)
+    res = go(c, r2.steps(cbook()), fake, lambda: bad)
+    assert res.code == 2 and "refused: MARKER" in res.err
+    assert "MARKER_REUSE" not in res.err
+    assert calls == []
+    _no_intent(c, "op-1")
+    assert fake.seen == []
+    assert sum(1 for x in res.lines if x["kind"] == "run_end") == 1
+    monkeypatch.setattr(ProbeRunner, "book", original_book)
     _restart_plain(c)
 
 
