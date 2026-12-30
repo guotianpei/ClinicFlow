@@ -1,10 +1,13 @@
 """P1b Unit A (CP-A): the `CapabilityEvidence` gate, rows A-01..A-26.
 
-Governing: `claude_p1b-plan-v1r2-2026-12-29.md` section 3 (3.6 lists the rows; 3.4 is the input
-table); design v1r3 C4; efficiency disposition C2; Codex REVISE 15a49de5 (F1/F2) and f83adefc
-(R1-R3). Fixtures only: no network, no database, no credentials. Every record and evidence file is
-built here from synthetic values with correct digests, so each negative reaches its own check.
-Patient values are synthetic per-run pseudonyms (`ptok:` + 32 hex), never patient ids.
+Governing: `claude_p1b-plan-v1r3-2026-12-29.md` section 3 (3.6 lists the rows; 3.4 is the input
+table); design v1r3 C4; efficiency disposition C2; Codex REVISE 15a49de5 (F1/F2), f83adefc
+(R1-R3) and 9948424e (V2-R1..R3). The required attributes and every numeric limit are written
+here as literals (the specification), never derived from the module under test; A-00 then pins
+the exported constants to them. Fixtures only: no network, no database, no credentials. Every
+record and evidence file is built here from synthetic values with correct digests, so each
+negative reaches its own check. Patient values are synthetic per-run pseudonyms (`ptok:` + 32
+hex), never patient ids.
 """
 
 from __future__ import annotations
@@ -22,11 +25,21 @@ import pytest
 from haloflow.m05.vb_booking import NormalisedKind, normalise_book
 from haloflow.m05.vb_contract import BookRaw, BookRawKind, Capabilities
 from haloflow.m05.vbc_evidence import (
-    ATTRS,
-    MAX_EVIDENCE_BYTES,
-    MAX_MAPPINGS,
-    MAX_RECORD_BYTES,
-    MAX_RECORD_LINES,
+    ATTRS as GATE_ATTRS,
+)
+from haloflow.m05.vbc_evidence import (
+    MAX_EVIDENCE_BYTES as GATE_MAX_EVIDENCE_BYTES,
+)
+from haloflow.m05.vbc_evidence import (
+    MAX_MAPPINGS as GATE_MAX_MAPPINGS,
+)
+from haloflow.m05.vbc_evidence import (
+    MAX_RECORD_BYTES as GATE_MAX_RECORD_BYTES,
+)
+from haloflow.m05.vbc_evidence import (
+    MAX_RECORD_LINES as GATE_MAX_RECORD_LINES,
+)
+from haloflow.m05.vbc_evidence import (
     PREVIEW_HOST,
     PRODUCER,
     RECORD_SCHEMA,
@@ -55,11 +68,19 @@ EXPORT_PAGE = "p10-error-reference"
 EXPORT_SHA = hashlib.sha256(b"synthetic exported page").hexdigest()
 EXPORT_INDEX = {EXPORT_PAGE: EXPORT_SHA}
 
+# ---- the specification (plan 3.0 I1, 3.4): literals, independent of the module -----------------
+#: Every booking attribute a proving read-back must preserve.
+SPEC_ATTRS = ("patientid", "departmentid", "providerid", "appointmenttypeid", "date", "starttime")
+SPEC_EVIDENCE_BYTES = 1_048_576
+SPEC_RECORD_BYTES = 8_388_608
+SPEC_RECORD_LINES = 10_000
+SPEC_MAPPINGS = 64
+DEFERRED = ("can_send_correlation", "can_read_correlation")
+
 ALL_FALSE = Capabilities(slot_ref_becomes_appointment_ref=False, can_send_correlation=False,
                          can_read_correlation=False, conflict_signal="generic",
                          supports_hold=False)
-ENABLEABLE = ("slot_ref_becomes_appointment_ref", "can_send_correlation", "can_read_correlation",
-              "conflict_signal")
+ENABLEABLE = ("slot_ref_becomes_appointment_ref", "conflict_signal")
 
 
 def sha(data: bytes) -> str:
@@ -151,8 +172,6 @@ def ref(lines: list[bytes], role: str, seq: int) -> dict[str, Any]:
 
 PROOFS: dict[str, list[tuple[str, int]]] = {
     "slot_ref_becomes_appointment_ref": [("book", 2), ("readback", 3)],
-    "can_send_correlation": [("book", 2), ("readback", 3)],
-    "can_read_correlation": [("book", 2), ("readback", 3), ("list", 4)],
     "conflict_signal": [("first_book", 2), ("second_book", 5), ("readback", 6)],
 }
 
@@ -179,7 +198,6 @@ def evidence(lines: list[bytes], claims: list[dict[str, Any]] | None = None,
              mappings: list[dict[str, Any]] | None = None, **over: Any) -> dict[str, Any]:
     d: dict[str, Any] = {"schema": SCHEMA, "run_id": RUN, "record_sha256": sha(join(lines)),
                          "host": PREVIEW_HOST, "practice_id": PRACTICE,
-                         "correlation_param": PARAM, "correlation_field": FIELD,
                          "capabilities": claims or [], "error_mappings": mappings or []}
     d.update(over)
     return d
@@ -206,6 +224,13 @@ def refused(code: str, fn: Callable[[], object]) -> None:
 
 def full_claims(lines: list[bytes]) -> list[dict[str, Any]]:
     return [claim(lines, n) for n in ENABLEABLE]
+
+
+def test_a00_exported_constants_match_the_specification() -> None:
+    assert GATE_ATTRS == SPEC_ATTRS
+    assert (GATE_MAX_EVIDENCE_BYTES, GATE_MAX_RECORD_BYTES, GATE_MAX_RECORD_LINES,
+            GATE_MAX_MAPPINGS) == (SPEC_EVIDENCE_BYTES, SPEC_RECORD_BYTES, SPEC_RECORD_LINES,
+                                   SPEC_MAPPINGS)
 
 
 def test_control_valid_empty_evidence_loads_all_false() -> None:
@@ -247,13 +272,13 @@ def _ev(**over: Any) -> bytes:
 
 
 def _claim_with(**over: Any) -> bytes:
-    c = claim(_ls(), "can_send_correlation", "NOT_CONFIRMED", [("book", 2)])
+    c = claim(_ls(), "slot_ref_becomes_appointment_ref", "NOT_CONFIRMED", [("book", 2)])
     c.update(over)
     return dumps(evidence(_ls(), [c]))
 
 
 def _ref_with(**over: Any) -> bytes:
-    c = claim(_ls(), "can_send_correlation", "NOT_CONFIRMED", [("book", 2)])
+    c = claim(_ls(), "slot_ref_becomes_appointment_ref", "NOT_CONFIRMED", [("book", 2)])
     c["observations"][0].update(over)
     return dumps(evidence(_ls(), [c]))
 
@@ -275,9 +300,11 @@ EVIDENCE_TABLE: list[tuple[str, Callable[[], bytes]]] = [
     ("non-utf8", lambda: b"\xff\xfe{}"),
     ("not json", lambda: b"{"),
     ("array", lambda: b"[]"),
-    ("NaN value", lambda: _ev().replace(b'"limits"', b'"x": NaN, "limits"')
-     if b'"limits"' in _ev() else _ev()[:-1] + b', "x": NaN}'),
-    ("Infinity value", lambda: _ev()[:-1] + b', "y": Infinity}'),
+    # Every evidence value is typed, so a non-finite constant in an existing value is also a type
+    # error; the strict-constant parse is defence in depth here (record bodies are where it binds).
+    *[(f"{c} in an existing value", (lambda c=c: _claim_with().replace(
+        b'"limits": "synthetic fixture"', b'"limits": ' + c.encode())))
+      for c in ("NaN", "Infinity", "-Infinity")],
     ("dup top key", lambda: _ev()[:-1] + b', "schema": "x"}'),
     ("dup nested key", lambda: _claim_with().replace(b'"result": "NOT_CONFIRMED"',
                                                      b'"result": "x", "result": "NOT_CONFIRMED"')),
@@ -292,10 +319,9 @@ EVIDENCE_TABLE: list[tuple[str, Callable[[], bytes]]] = [
     ("run_id 31 hex", lambda: _ev(run_id=RUN[:-1])),
     *[(f"record_sha256 {w!r}", (lambda w=w: _ev(record_sha256=w))) for w in WRONG],
     ("record_sha256 short", lambda: _ev(record_sha256="ab")),
-    *[(f"correlation_param {w!r}", (lambda w=w: _ev(correlation_param=w)))
-      for w in [True, 1, [], {}, ""]],
-    *[(f"correlation_field {w!r}", (lambda w=w: _ev(correlation_field=w)))
-      for w in [True, 1, [], {}, ""]],
+    # removed from the schema (plan 3.0 I5): a claim cannot name a correlation field at all
+    *[(f"{k} present", (lambda k=k: _ev(**{k: "patientid"})))
+      for k in ("correlation_param", "correlation_field")],
     *[(f"capabilities {w!r}", (lambda w=w: _ev(capabilities=w))) for w in [None, 1, {}, "x"]],
     *[(f"error_mappings {w!r}", (lambda w=w: _ev(error_mappings=w))) for w in [None, 1, {}, "x"]],
     ("claim not object", lambda: _ev(capabilities=[[]])),
@@ -385,8 +411,10 @@ RECORD_TABLE: list[tuple[str, Callable[[], bytes]]] = [
     ("line not json", lambda: _rec(lambda ls: [ls[0], b"{", *ls[1:]])),
     ("line not utf8", lambda: _rec(lambda ls: [ls[0], b'{"\xff": 1}', *ls[1:]])),
     ("dup key in line", lambda: _rec(lambda ls: [ls[0], ls[1][:-1] + b', "seq": 2}', *ls[2:]])),
-    ("NaN in body", lambda: _rec(lambda ls: [ls[0], ls[1].replace(b'"body": [', b'"nan": NaN, '
-                                                               b'"body": ['), *ls[2:]])),
+    # non-finite constants inside an existing body value: schema otherwise valid, digests fresh
+    *[(f"{c} in body value", (lambda v=v: _one(body={"appointments": [], "totalcount": v})))
+      for c, v in (("NaN", float("nan")), ("Infinity", float("inf")),
+                   ("-Infinity", float("-inf")))],
     ("header wrong producer", lambda: join(build_record(start_over={"producer": "x/1"}))),
     ("header wrong schema", lambda: join(build_record(start_over={"schema": "x/1"}))),
     ("header run differs", lambda: join(build_record(start_over={"run_id": OTHER_RUN}))),
@@ -451,8 +479,8 @@ def _evidence_of_size(size: int) -> bytes:
 
 def test_a09_evidence_size_bound() -> None:
     ls = build_record()
-    assert load(_evidence_of_size(MAX_EVIDENCE_BYTES), ls).capabilities() == ALL_FALSE
-    refused("MALFORMED", lambda: load(_evidence_of_size(MAX_EVIDENCE_BYTES + 1), ls))
+    assert load(_evidence_of_size(SPEC_EVIDENCE_BYTES), ls).capabilities() == ALL_FALSE
+    refused("MALFORMED", lambda: load(_evidence_of_size(SPEC_EVIDENCE_BYTES + 1), ls))
 
 
 def _record_of_size(size: int) -> bytes:
@@ -463,10 +491,10 @@ def _record_of_size(size: int) -> bytes:
 
 
 def test_a09_record_size_bound() -> None:
-    at = _record_of_size(MAX_RECORD_BYTES)
+    at = _record_of_size(SPEC_RECORD_BYTES)
     ev = load(evidence(build_record(), record_sha256=sha(at)), record=at)
     assert ev.capabilities() == ALL_FALSE
-    over = _record_of_size(MAX_RECORD_BYTES + 1)
+    over = _record_of_size(SPEC_RECORD_BYTES + 1)
     refused("RECORD", lambda: load(evidence(build_record(), record_sha256=sha(over)),
                                    record=over))
 
@@ -478,9 +506,9 @@ def _record_of_lines(n: int) -> bytes:
 
 
 def test_a09_record_line_bound() -> None:
-    at = _record_of_lines(MAX_RECORD_LINES)
+    at = _record_of_lines(SPEC_RECORD_LINES)
     assert load(evidence(build_record(), record_sha256=sha(at)), record=at).mode == "provider"
-    over = _record_of_lines(MAX_RECORD_LINES + 1)
+    over = _record_of_lines(SPEC_RECORD_LINES + 1)
     refused("RECORD", lambda: load(evidence(build_record(), record_sha256=sha(over)),
                                    record=over))
 
@@ -491,9 +519,9 @@ def _mappings(n: int) -> list[dict[str, Any]]:
 
 def test_a09_mapping_count_bound() -> None:
     ls = build_record()
-    ev = load(evidence(ls, mappings=_mappings(MAX_MAPPINGS)), ls)
-    assert len(ev.mappings) == MAX_MAPPINGS
-    refused("MALFORMED", lambda: load(evidence(ls, mappings=_mappings(MAX_MAPPINGS + 1)), ls))
+    ev = load(evidence(ls, mappings=_mappings(SPEC_MAPPINGS)), ls)
+    assert len(ev.mappings) == SPEC_MAPPINGS
+    refused("MALFORMED", lambda: load(evidence(ls, mappings=_mappings(SPEC_MAPPINGS + 1)), ls))
 
 
 # ---- A-10..A-13: claim integrity and roles ----------------------------------------------------
@@ -501,12 +529,15 @@ def test_a09_mapping_count_bound() -> None:
 def test_a10_unknown_duplicate_bad_result() -> None:
     ls = build_record()
     refused("UNKNOWN_CAPABILITY", lambda: load(evidence(ls, [
-        {**claim(ls, "can_send_correlation"), "capability": "supports_hold"}]), ls))
+        {**claim(ls, "slot_ref_becomes_appointment_ref"), "capability": "supports_hold"}]), ls))
     refused("DUPLICATE_CAPABILITY", lambda: load(evidence(ls, [
-        claim(ls, "can_send_correlation"), claim(ls, "can_send_correlation", "NOT_PROBED")]),
-        ls))
+        claim(ls, "slot_ref_becomes_appointment_ref"),
+        claim(ls, "slot_ref_becomes_appointment_ref", "NOT_PROBED")]), ls))
+    refused("DUPLICATE_CAPABILITY", lambda: load(evidence(ls, [
+        claim(ls, "can_send_correlation", "NOT_PROBED"),
+        claim(ls, "can_send_correlation", "NOT_PROBED")]), ls))
     refused("BAD_RESULT", lambda: load(evidence(ls, [
-        claim(ls, "can_send_correlation", "YES")]), ls))
+        claim(ls, "slot_ref_becomes_appointment_ref", "YES")]), ls))
 
 
 @pytest.mark.parametrize("seq", [0, 1, 10, -1])
@@ -579,6 +610,64 @@ def test_a14_positive_proof_switches_only_its_flag(name: str) -> None:
             assert getattr(caps, other) in (False, "generic")
 
 
+CORR_PROOF = [("book", 2), ("readback", 3)]
+DEFERRED_REFUSED: list[tuple[str, str, list[tuple[str, int]]]] = [
+    ("confirmed with a real marker proof", "CONFIRMED", CORR_PROOF),
+    ("confirmed list proof", "CONFIRMED", [("book", 2), ("readback", 3), ("list", 4)]),
+    ("not confirmed with references", "NOT_CONFIRMED", CORR_PROOF),
+    ("not confirmed without references", "NOT_CONFIRMED", []),
+]
+
+
+@pytest.mark.parametrize("cap", DEFERRED)
+@pytest.mark.parametrize("label,result,roles", DEFERRED_REFUSED,
+                         ids=[c[0] for c in DEFERRED_REFUSED])
+def test_a14_correlation_capabilities_deferred(cap: str, label: str, result: str,
+                                               roles: list[tuple[str, int]]) -> None:
+    # The fixture DOES send a bookingnote marker and read it back (seq 2..4): even a real marker
+    # cannot enable correlation at CP-A (plan 3.0 I5; Codex 9948424e V2-R2 scope simplification).
+    ls = build_record()
+    refused("DEFERRED", lambda: load(evidence(ls, [claim(ls, cap, result, roles)]), ls))
+
+
+@pytest.mark.parametrize("cap", DEFERRED)
+def test_a14_correlation_not_probed_loads_and_stays_off(cap: str) -> None:
+    ls = build_record()
+    ev = load(evidence(ls, [claim(ls, cap, "NOT_PROBED")]), ls)
+    assert ev.proven(cap) is False
+    assert ev.capabilities() == ALL_FALSE
+
+
+@pytest.mark.parametrize("cap", DEFERRED)
+def test_a14_correlation_not_probed_with_reference_refused(cap: str) -> None:
+    ls = build_record()
+    refused("ROLES", lambda: load(evidence(ls, [claim(ls, cap, "NOT_PROBED", [("book", 2)])]),
+                                  ls))
+
+
+@pytest.mark.parametrize("alias", ["patientid", "departmentid"])
+def test_a14_ordinary_field_alias_cannot_be_declared(alias: str) -> None:
+    # Codex V2-R2 counterexample shape: relabel an ordinary echoed field as the correlation
+    # marker. The names are no longer part of the schema, so the file is refused outright.
+    os_ = standard_observations()
+    os_[0]["request"]["form"].pop(PARAM)
+    os_[1]["body"] = [booked()]
+    os_[2]["body"] = {"appointments": [booked()], "totalcount": 1}
+    ls = build_record(os_)
+    refused("MALFORMED", lambda: load(evidence(
+        ls, [claim(ls, "can_send_correlation", "CONFIRMED", CORR_PROOF)],
+        correlation_param=alias, correlation_field=alias), ls))
+
+
+def test_a14_capabilities_never_report_deferred_or_hold() -> None:
+    # Even an evidence object constructed directly with every name enabled reports correlation
+    # and hold off: only the two CP-A predicates can switch a flag.
+    ev = CapabilityEvidence(run_id=RUN, practice_id=PRACTICE, mode="provider",
+                            enabled=frozenset({*ENABLEABLE, *DEFERRED, "supports_hold"}),
+                            mappings=())
+    assert ev.capabilities() == Capabilities(True, False, False, "distinct", False)
+
+
 def test_a14_object_body_form_accepted() -> None:
     os_ = standard_observations()
     os_[0]["body"] = booked()
@@ -606,15 +695,15 @@ def _form(index: int, **over: Any) -> list[dict[str, Any]]:
     return os_
 
 
-def _both(**over: Any) -> Callable[[], list[dict[str, Any]]]:
+def _both(readback: int = 1, **over: Any) -> Callable[[], list[dict[str, Any]]]:
     """Booking reply AND its read-back carry the same deviation, so the read-back is consistent
     with the reply and only the booking-binding rule itself can refuse (no masking)."""
     def make() -> list[dict[str, Any]]:
         os_ = standard_observations()
         os_[0]["body"] = [booked(**over)]
-        os_[1]["body"] = [booked(**{**over, FIELD: CORR})]
+        os_[readback]["body"] = [booked(**over)]
         if "appointmentid" in over:
-            os_[1]["request"]["appointment_id"] = over["appointmentid"]
+            os_[readback]["request"]["appointment_id"] = over["appointmentid"]
         return os_
     return make
 
@@ -643,34 +732,18 @@ SEMANTIC_CASES: list[Case] = [
      _both(providerid=""), None),
     ("cap1 reply patient differs from sent, read back consistently",
      "slot_ref_becomes_appointment_ref", _both(patientid=P2), None),
-    ("cap2 empty provider, read back consistently", "can_send_correlation",
-     _both(providerid=""), None),
-    ("cap2 reply patient differs from sent, read back consistently", "can_send_correlation",
-     _both(patientid=P2), None),
+    ("cap4 first booking empty provider, read back consistently", "conflict_signal",
+     _both(4, providerid=""), None),
+    ("cap4 first booking patient differs from sent, read back consistently", "conflict_signal",
+     _both(4, patientid=P2), None),
+    ("cap4 first booking inactive, read back consistently", "conflict_signal",
+     _both(4, appointmentstatus="x"), None),
     ("cap1 readback of another id", "slot_ref_becomes_appointment_ref",
      lambda: _req(1, appointment_id=OTHER_APPT), None),
     ("cap1 readback transport error", "slot_ref_becomes_appointment_ref",
      lambda: standard_observations(), [("book", 2), ("readback", 9)]),
     ("cap1 readback is a GET of slots", "slot_ref_becomes_appointment_ref",
      lambda: standard_observations(), [("book", 2), ("readback", 8)]),
-    ("cap2 no correlation sent", "can_send_correlation",
-     lambda: _form(0, **{PARAM: ""}), None),
-    ("cap2 unequal correlation", "can_send_correlation",
-     lambda: _mut(1, body=[booked(**{FIELD: CORR + "x"})]), None),
-    ("cap2 correlation field absent", "can_send_correlation",
-     lambda: _mut(1, body=[booked()]), None),
-    ("cap3 list lacks appointment", "can_read_correlation",
-     lambda: _mut(2, body={"appointments": [booked(appointmentid=OTHER_APPT)]}), None),
-    ("cap3 list unequal correlation", "can_read_correlation",
-     lambda: _mut(2, body={"appointments": [booked(**{FIELD: "other"})]}), None),
-    ("cap3 list wrong operation", "can_read_correlation",
-     lambda: _mut(2, operation="read_open_slots"), None),
-    ("cap3 list of another patient", "can_read_correlation", lambda: _req(2, patient=P2), None),
-    ("cap3 list body a bare list", "can_read_correlation",
-     lambda: _mut(2, body=[booked(**{FIELD: CORR})]), None),
-    ("cap3 list shows the appointment twice", "can_read_correlation",
-     lambda: _mut(2, body={"appointments": [booked(**{FIELD: CORR}), booked(**{FIELD: CORR})]}),
-     None),
     ("cap4 second booking other slot", "conflict_signal", lambda: _req(3, slot_id="1009"),
      None),
     ("cap4 second booking 200", "conflict_signal",
@@ -693,12 +766,6 @@ ORDER_CASES: list[Case] = [
      _ordered([obs("read_appointment", appt=SLOT, body=[booked()]),
                obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()])]),
      [("book", 3), ("readback", 2)]),
-    ("cap3 list before book", "can_read_correlation",
-     _ordered([obs("list_patient_appointments", patient=P,
-                   body={"appointments": [booked(**{FIELD: CORR})]}),
-               obs("book", slot=SLOT, patient=P, form=book_form(), body=[booked()]),
-               obs("read_appointment", appt=SLOT, body=[booked(**{FIELD: CORR})])]),
-     [("book", 3), ("readback", 4), ("list", 2)]),
     ("cap4 conflict before first booking", "conflict_signal",
      _ordered([obs("book", slot=SLOT, patient=P2, form=book_form(), status=400,
                    body={"error": OCC_TEXT}),
@@ -711,14 +778,6 @@ ORDER_CASES: list[Case] = [
                obs("book", slot=SLOT, patient=P2, form=book_form(), status=400,
                    body={"error": OCC_TEXT})]),
      [("first_book", 2), ("second_book", 4), ("readback", 3)]),
-    ("cap2 nothing sent and nothing read back", "can_send_correlation",
-     _ordered([obs("book", slot=SLOT, patient=P, form={"patientid": P}, body=[booked()]),
-               obs("read_appointment", appt=SLOT, body=[booked()])]),
-     [("book", 2), ("readback", 3)]),
-    ("cap2 form absent", "can_send_correlation",
-     _ordered([obs("book", slot=SLOT, patient=P, form=None, body=[booked()]),
-               obs("read_appointment", appt=SLOT, body=[booked()])]),
-     [("book", 2), ("readback", 3)]),
 ]
 
 
@@ -738,16 +797,9 @@ def test_a15_correctly_hashed_but_wrong_refused(
     _expect_observation(cap, make, roles)
 
 
-def test_a15_correlation_param_or_field_null_refused() -> None:
-    ls = build_record()
-    for over in ({"correlation_param": None}, {"correlation_field": None}):
-        refused("OBSERVATION", lambda over=over: load(evidence(
-            ls, [claim(ls, "can_send_correlation")], **over), ls))
-
-
 def _preservation_cases() -> list[tuple[str, Any]]:
     cases: list[tuple[str, Any]] = []
-    for a in ATTRS:
+    for a in SPEC_ATTRS:
         cases.append((f"{a} changed", {a: "changed"}))
         cases.append((f"{a} missing", a))
     cases.append(("status cancelled", {"appointmentstatus": "x"}))
@@ -766,8 +818,7 @@ def _altered(row: dict[str, Any], change: Any) -> dict[str, Any]:
 
 
 # readback index (0-based in standard_observations) per capability
-PRESERVE_TARGETS = [("slot_ref_becomes_appointment_ref", 1), ("can_send_correlation", 1),
-                    ("conflict_signal", 4)]
+PRESERVE_TARGETS = [("slot_ref_becomes_appointment_ref", 1), ("conflict_signal", 4)]
 
 
 @pytest.mark.parametrize("cap,index", PRESERVE_TARGETS, ids=[c for c, _ in PRESERVE_TARGETS])
@@ -779,16 +830,6 @@ def test_a16_readback_must_preserve_the_booking(cap: str, index: int, label: str
         os_[index]["body"] = [_altered(os_[index]["body"][0], change)]
         return os_
     _expect_observation(cap, make, None)
-
-
-@pytest.mark.parametrize("label,change", PRESERVATION, ids=[c for c, _ in PRESERVATION])
-def test_a16_list_row_must_preserve_the_booking(label: str, change: Any) -> None:
-    def make() -> list[dict[str, Any]]:
-        os_ = standard_observations()
-        rows = os_[2]["body"]["appointments"]
-        rows[0] = _altered(rows[0], change)
-        return os_
-    _expect_observation("can_read_correlation", make, None)
 
 
 def test_a16_conflict_with_replacement_is_not_distinct() -> None:
@@ -831,7 +872,7 @@ def test_a18_unconfirmed_references_still_integrity_checked() -> None:
 def test_a18_supports_hold_never_enabled() -> None:
     ls = build_record()
     ev = load(evidence(ls, full_claims(ls), [occupied_probe(ls)]), ls)
-    assert ev.capabilities() == Capabilities(True, True, True, "distinct", False)
+    assert ev.capabilities() == Capabilities(True, False, False, "distinct", False)
 
 
 # ---- A-19..A-25: error mappings ---------------------------------------------------------------
@@ -983,7 +1024,7 @@ def test_a25_conflicting_and_bad_mappings() -> None:
 def test_a25_mappings_checked_before_capabilities() -> None:
     ls = build_record()
     refused("MAPPING", lambda: load(evidence(
-        ls, [{**claim(ls, "can_send_correlation"), "capability": "unknown"}],
+        ls, [{**claim(ls, "slot_ref_becomes_appointment_ref"), "capability": "unknown"}],
         [export_mapping("CONFLICT", OCC_TEXT)]), ls))
 
 
