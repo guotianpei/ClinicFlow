@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -132,7 +132,18 @@ def local_to_utc(date: object, time: object, zone_name: str) -> datetime | None:
     first, second = naive.replace(tzinfo=z, fold=0), naive.replace(tzinfo=z, fold=1)
     if first.utcoffset() != second.utcoffset():
         return None  # a gap (nonexistent) or a fold (ambiguous): refused, never shifted or guessed
-    return first.astimezone(UTC)
+    try:
+        return first.astimezone(UTC)
+    except OverflowError:
+        return None  # the UTC instant is not representable (BC-GREEN-3)
+
+
+def end_utc(start: datetime, minutes: int) -> datetime | None:
+    """`start + minutes`, or None when the end instant is not representable (BC-GREEN-3)."""
+    try:
+        return start + timedelta(minutes=minutes)
+    except OverflowError:
+        return None
 
 
 def parse_date(value: object) -> str | None:
@@ -195,5 +206,5 @@ def local_date(instant: datetime, zone_name: str) -> str:
 
 
 __all__ = ["FIELD_MAP", "LIMITS", "MAX_DURATION", "PROVENANCE_KINDS", "FieldEntry",
-           "decode_slot_ref", "encode_slot_ref", "local_date", "local_to_utc", "map_status",
-           "parse_date", "parse_duration", "parse_id", "zone"]
+           "decode_slot_ref", "encode_slot_ref", "end_utc", "local_date", "local_to_utc",
+           "map_status", "parse_date", "parse_duration", "parse_id", "zone"]

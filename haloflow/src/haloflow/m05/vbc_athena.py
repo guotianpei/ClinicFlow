@@ -24,8 +24,8 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from typing import Final, Protocol
 from urllib.parse import parse_qsl
 
@@ -267,6 +267,8 @@ class AthenaSchedulingAdapter:
             has_next = "next" in body
             if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
                 return None
+            if len(rows) > limit:  # BC-GREEN-1: every page, terminal or not, holds <= limit
+                return None
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 return None
             if has_next and not isinstance(body["next"], str):
@@ -297,8 +299,10 @@ class AthenaSchedulingAdapter:
             offset = reached
         return None
 
-    def _appointment(self, row: _Row, b: ClinicBinding) -> Appointment | None:
-        """A fully interpretable p3/p5 row (department already known to be bound), or None."""
+    def _structural(self, row: _Row, b: ClinicBinding) -> Appointment | None:
+        """Structural interpretation of a p3/p5 row (identity, bound department, representable
+        interval), or None. Provider membership / display is NOT checked here (BC-GREEN-2): the
+        returned record carries an empty provider display until `_member` accepts it."""
         did = amap.parse_id(row.get("departmentid"))
         dept = b.department(did) if did is not None else None
         site = self._athena.sites.get(did) if did is not None else None
@@ -311,15 +315,25 @@ class AthenaSchedulingAdapter:
         if (dept is None or site is None or aid is None or patient is None or status is None
                 or pid is None or tid is None or minutes is None):
             return None
-        display = self._athena.provider_display.get(pid)
         start = amap.local_to_utc(row.get("date"), row.get("starttime"), dept.time_zone)
-        if display is None or start is None or not self._bound_provider(b, dept.department_id,
-                                                                        pid):
+        end = amap.end_utc(start, minutes) if start is not None else None
+        if start is None or end is None:
             return None
-        return Appointment(aid, b.practice_id, patient, status, start,
-                           start + timedelta(minutes=minutes), dept.department_id, pid, site[0],
-                           (tid,),
-                           display, site[1], None)
+        return Appointment(aid, b.practice_id, patient, status, start, end, dept.department_id,
+                           pid, site[0], (tid,), "", site[1], None)
+
+    def _member(self, appt: Appointment, b: ClinicBinding) -> Appointment | None:
+        """Provider membership and display for a structurally valid record (plan 2.6, frozen
+        C-07b rule), or None."""
+        display = self._athena.provider_display.get(appt.provider_id)
+        if display is None or not self._bound_provider(b, appt.department_id, appt.provider_id):
+            return None
+        return replace(appt, provider_display=display)
+
+    def _appointment(self, row: _Row, b: ClinicBinding) -> Appointment | None:
+        """A fully interpretable p3 row including provider membership (GET, read_slot), or None."""
+        appt = self._structural(row, b)
+        return self._member(appt, b) if appt is not None else None
 
     def _bound_provider(self, b: ClinicBinding, did: str, pid: str) -> bool:
         """Plan 2.6 (frozen C-07b rule): the provider is listed for the row's department under a
@@ -400,14 +414,14 @@ class AthenaSchedulingAdapter:
         tid = amap.parse_id(row["appointmenttypeid"])
         minutes = amap.parse_duration(row["duration"])
         start = amap.local_to_utc(row["date"], row["starttime"], zone_name)
+        end = amap.end_utc(start, minutes) if start is not None and minutes is not None else None
         if (aid is None or row_dept is None or pid is None or tid is None or minutes is None
-                or start is None or row_dept != did):
+                or start is None or end is None or row_dept != did):
             return "row_invalid"
         if pid not in providers:
             return "provider_unbound"
-        return Slot(amap.encode_slot_ref(b.practice_id, did, aid), b.practice_id, start,
-                    start + timedelta(minutes=minutes), did, pid, self._athena.sites[did][0],
-                    (tid,))
+        return Slot(amap.encode_slot_ref(b.practice_id, did, aid), b.practice_id, start, end,
+                    did, pid, self._athena.sites[did][0], (tid,))
 
     async def _one_row(self, b: ClinicBinding, appointment_id: str) -> _Row | None:
         response = await self._get(f"/v1/{b.practice_id}/appointments/{appointment_id}")
@@ -499,12 +513,16 @@ class AthenaSchedulingAdapter:
             if not self._bound_department(b, did):
                 counts["dept_unbound"] += 1
                 continue
-            appt = self._appointment(row, b)
-            if appt is None:
+            parsed = self._structural(row, b)
+            if parsed is None:
                 return Unknown("read")
-            if not _in_window(appt.start_utc, appt.end_utc, window):
+            # BC-GREEN-2: the window exclusion comes before provider membership
+            if not _in_window(parsed.start_utc, parsed.end_utc, window):
                 counts["out_of_window"] += 1
                 continue
+            appt = self._member(parsed, b)
+            if appt is None:
+                return Unknown("read")
             out.append(appt)
         self._emit("patient_appointments", counts)
         return out
