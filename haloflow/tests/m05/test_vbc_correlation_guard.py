@@ -169,6 +169,18 @@ def test_k_56p_inherited_cap1_and_cap3_still_refuse(tmp_path: Path, attr: str) -
     _refused(tmp_path, res, CAP2, CAP3)
 
 
+@pytest.mark.parametrize("kind", list(VALUES))
+@pytest.mark.parametrize("attr", GUARDED)
+def test_k_56q_cap3_alone_checks_its_book_row(tmp_path: Path, attr: str, kind: str) -> None:
+    """CAP-3 claimed alone, token on the book row only: the CAP-3 `book` role keeps the
+    inherited PROOF_KEYS check (REDACTED_PROOF, not a later gate OBSERVATION). Kills E22."""
+    res = _run(tmp_path, _fake(_row(attr, VALUES[kind]), _row()))
+    assert res.code == 0, res.err
+    book, readback = res.obs
+    assert _token(book["body"][0][attr]) and not _token(readback["body"][0][attr])
+    _refused(tmp_path, res, CAP3)
+
+
 # ---- K-57: the irrelevant CAP-2 read-back note does not waive the ordinary keys ------------------
 
 
