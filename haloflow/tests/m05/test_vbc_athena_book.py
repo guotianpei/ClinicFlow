@@ -272,6 +272,27 @@ C08: Final[dict[str, tuple[list[dict[str, Any]], ListClass, Attribution]]] = {
 }
 
 
+C08_PURE: Final[dict[str, tuple[list[Appointment] | Unknown, ListClass, Attribution]]] = {
+    "complete_empty": ([], ListClass.L0, Attribution.ABSENT),
+    "one_matching_active": ([MATCHING], ListClass.L1, Attribution.UNDETERMINED),
+    "one_non_matching": ([replace(MATCHING, start_utc=rd.utc(2027, 3, 15, 15, 0),
+                                  end_utc=rd.utc(2027, 3, 15, 15, 30))],
+                         ListClass.L0, Attribution.ABSENT),
+    "two_matching": ([MATCHING, replace(MATCHING, appointment_ref="3002")], ListClass.LN,
+                     Attribution.UNDETERMINED),
+    "unknown": (Unknown("read"), ListClass.LU, Attribution.UNDETERMINED),
+}
+
+
+@pytest.mark.parametrize("case", list(C08_PURE))
+def test_c08_pure_classifier_table_control(case: str) -> None:
+    """VB1-only control (passes at red): plan 4.3 with hand-built lists, correlation off."""
+    found, lclass, attribution = C08_PURE[case]
+    got, _match = _list_class(found, BIND, CANON)
+    assert got is lclass
+    assert classify_attribution(False, SlotClass.NA, got, CorrClass.CU) is attribution
+
+
 @pytest.mark.parametrize("case", list(C08))
 def test_c08_recovery_table(case: str) -> None:
     rows, lclass, attribution = C08[case]
