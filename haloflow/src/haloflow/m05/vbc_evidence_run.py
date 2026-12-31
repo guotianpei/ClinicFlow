@@ -26,7 +26,15 @@ gate, publishes it without clobbering (temp file + `os.link`) and prints `EVIDEN
 
 Mode is `provider` only when the producer created the client with the default transport to
 `PREVIEW_HOST`; an injected transport always gives `fixture`, which the gate never lets enable a
-capability. Correlation is never sent.
+capability.
+
+Correlation (CP-K) is opt-in per booking step: `"correlate": true` makes the producer generate a
+marker (`hfk-` + 24 hex), check it and the `bookingnote` key before any intent, and send it as
+`bookingnote`. The operator can never supply a marker value. Only run-issued markers stay in clear
+in the typed record; every other note value is tokenized, and the runner record redacts notes.
+This is a synthetic evidence utility: live provider writes still need the write exception and the
+separate CP-W authorizations, and using the staff-visible `bookingnote` field in production is an
+owner decision (Q-1) before any runtime wiring.
 """
 
 from __future__ import annotations
@@ -856,17 +864,29 @@ def _correlation_redacted(lines: list[bytes], c: Mapping[str, object]) -> bool:
     return isinstance(body, dict) and _tokenized(body, keys)
 
 
+#: The roles whose every body row is checked on PROOF_KEYS (CP-A2 4.5a), per capability; a
+#: capability not listed has all its roles checked (CAP-1, conflict_signal: inherited). CAP-2
+#: checks its booking reply and its read-back rows (PROOF_KEYS has no `bookingnote`, so the
+#: read-back note stays irrelevant); CAP-3's read-back is checked on its selected proof row
+#: only, by `_correlation_redacted` (Codex K-GREEN-1).
+_ROW_CHECKED_ROLES: Final[Mapping[str, frozenset[str]]] = {
+    "can_send_correlation": frozenset({"book", "readback"}),
+    "can_read_correlation": frozenset({"book"}),
+}
+
+
 def _redacted_proof(lines: list[bytes], caps: list[dict[str, object]]) -> bool:
     for c in caps:
         if c["result"] != "CONFIRMED":
             continue
-        if c["capability"] in _CORRELATION_CAPS:
-            if _correlation_redacted(lines, c):
-                return True
-            continue
+        if c["capability"] in _CORRELATION_CAPS and _correlation_redacted(lines, c):
+            return True
+        checked = _ROW_CHECKED_ROLES.get(str(c["capability"]))
         refs = c["observations"]
         assert isinstance(refs, list)
         for r in refs:
+            if checked is not None and r["role"] not in checked:
+                continue
             try:
                 obs = json.loads(lines[r["seq"] - 1])
             except (ValueError, IndexError):
