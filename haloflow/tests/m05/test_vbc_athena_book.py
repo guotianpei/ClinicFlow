@@ -7,7 +7,13 @@ show what the service does with the adapter's output.
 
 Fixtures only: the recording `httpx.MockTransport` vendor and the evidence builders of
 `test_vbc_athena_read` (same directory, prepend import mode). Every row builds its own adapter,
-vendor and evidence and asserts the exact request list, including "zero requests".
+vendor and evidence and asserts the exact request list, including "zero requests", with the
+lossless representation `rd.req`/`rd.exp` (BC-RED-2: fixed origin, method, path, query pairs with
+multiplicity, form content type and form pairs with multiplicity).
+
+Provider binding rule (plan 2.6, BC-RED-1): a provider is bound for a row when it is listed in
+`AthenaBinding.providers[(row department, vendor type)]` for a vendor type the clinic binding maps;
+`provider_display` alone does not bind it.
 """
 
 from __future__ import annotations
@@ -15,7 +21,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Final
-from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -67,15 +72,9 @@ def run(coro: Any) -> Any:
     return rd.run(coro)
 
 
-def form(r: httpx.Request) -> dict[str, str]:
-    pairs = parse_qsl(r.content.decode(), keep_blank_values=True)
-    assert len(pairs) == len(dict(pairs)), "a form key repeated"
-    return dict(pairs)
-
-
-def puts(v: rd.Vendor) -> list[tuple[str, str, dict[str, str], dict[str, str]]]:
-    return [(r.method, r.url.path, dict(parse_qsl(r.url.query.decode())), form(r))
-            for r in v.requests]
+PUT_1: Final = rd.put_q("1001", "1")
+PUT_21: Final = rd.put_q("1101", "21")
+GET_REPLY: Final = rd.get_q(REPLY_ID)
 
 
 def put_reply(status: int, body: Any) -> rd.Vendor:
@@ -93,10 +92,6 @@ def book(a: AthenaSchedulingAdapter, slot_ref: str = SLOT_1, *, b: ClinicBinding
     return raw
 
 
-def expected_form(dept: str) -> dict[str, str]:
-    return {"patientid": PATIENT, "reasonid": REASON, "departmentid": dept}
-
-
 # ==== C-01, C-02: success uses the reply id; CAP-1 masked ======================================
 
 
@@ -104,7 +99,7 @@ def test_c01_success_returns_the_reply_id_not_the_slot_id() -> None:
     a, v, _s = rd.make(ok_vendor())
     raw = book(a)
     assert raw == BookRaw(BookRawKind.SUCCESS, REPLY_ID)
-    assert puts(v) == [("PUT", PUT_1001, {}, expected_form("1"))]
+    assert v.reqs() == [PUT_1]
     assert normalise_book(a.capabilities(), raw).appointment_ref == REPLY_ID
 
 
@@ -115,7 +110,7 @@ def test_c02_cap1_masked_even_when_evidence_proves_it() -> None:
     raw = book(a)
     assert raw.appointment_ref == REPLY_ID
     assert raw.appointment_ref not in (SLOT_1, "1001")
-    assert len(v.requests) == 1
+    assert v.reqs() == [PUT_1]
 
 
 # ==== C-03..C-06: uncertain replies stay uncertain ==============================================
@@ -131,7 +126,7 @@ def test_c03_success_reply_without_one_strict_id_is_generic(body: Any) -> None:
     raw = book(a)
     assert raw == BookRaw(BookRawKind.GENERIC)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.UNKNOWN
-    assert [c[0] for c in rd.Vendor.calls(v)] == ["PUT"]
+    assert v.reqs() == [PUT_1]
 
 
 @pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.ConnectError, httpx.RemoteProtocolError])
@@ -143,7 +138,7 @@ def test_c04_transport_failure_after_send_is_timeout_no_retry(exc: type[Exceptio
     raw = book(a)
     assert raw == BookRaw(BookRawKind.TIMEOUT)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.UNKNOWN
-    assert [(r.method, r.url.path) for r in v.requests] == [("PUT", PUT_1001)]
+    assert v.reqs() == [PUT_1]          # recorded once: sent, never retried
 
 
 @pytest.mark.parametrize("status,body", [
@@ -156,7 +151,7 @@ def test_c05_unmapped_4xx_5xx_non_json_generic(status: int, body: Any) -> None:
     raw = book(a)
     assert raw == BookRaw(BookRawKind.GENERIC)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.UNKNOWN
-    assert len(v.requests) == 1
+    assert v.reqs() == [PUT_1]
 
 
 OCC_409: Final = "That appointment time was already booked."
@@ -168,7 +163,7 @@ def test_c06_occupied_with_generic_signal_is_unknown() -> None:
     raw = book(a)
     assert raw == BookRaw(BookRawKind.OCCUPIED)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.UNKNOWN
-    assert len(v.requests) == 1
+    assert v.reqs() == [PUT_1]
 
 
 def test_c06_occupied_with_proven_distinct_signal_is_conflict() -> None:
@@ -179,7 +174,7 @@ def test_c06_occupied_with_proven_distinct_signal_is_conflict() -> None:
     raw = book(a)
     assert raw == BookRaw(BookRawKind.OCCUPIED)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.CONFLICT
-    assert len(v.requests) == 1
+    assert v.reqs() == [PUT_1]
 
 
 # ==== C-07a..C-07c: read-back record and R10 (plan 2.6a) ========================================
@@ -219,6 +214,12 @@ SITES_CHANGED: Final = AthenaBinding(
     sites={"1": ("L-9", "Synthetic Clinic A, Annex 9"), "21": rd.SITE_21},
     provider_display=dict(rd.ATHENA.provider_display))
 
+#: BC-RED-1: provider 73 is bound for department 1 only in this binding (alternate provider)
+ALT_PROVIDER: Final = AthenaBinding(
+    clinic_id=rd.CLINIC, practice_id=PRACTICE, reasons={TYPE: REASON},
+    providers={("1", TYPE): ("71", "73"), ("21", TYPE): ("72",)},
+    sites=dict(rd.ATHENA.sites), provider_display=dict(rd.ATHENA.provider_display))
+
 #: case -> (row override, adapter binding, the Appointment the parse step must return)
 C07B: Final[dict[str, tuple[dict[str, Any], AthenaBinding, Appointment]]] = {
     "control": ({}, rd.ATHENA, MATCHING),
@@ -227,7 +228,7 @@ C07B: Final[dict[str, tuple[dict[str, Any], AthenaBinding, Appointment]]] = {
                       end_utc=rd.utc(2027, 3, 15, 15, 30))),
     "duration": ({"duration": 45}, rd.ATHENA,
                  replace(MATCHING, end_utc=rd.utc(2027, 3, 15, 15, 15))),
-    "provider": ({"providerid": "73"}, rd.ATHENA,
+    "provider": ({"providerid": "73"}, ALT_PROVIDER,
                  replace(MATCHING, provider_id="73", provider_display="Dr. Synthetic Park")),
     "type_generic_slot": ({"appointmenttypeid": "63"}, rd.ATHENA,
                           replace(MATCHING, visit_type_ids=("63",))),
@@ -249,15 +250,27 @@ def test_c07b_parse_then_r10(case: str) -> None:
     rec = run(a.get_appointment(BIND, REPLY_ID))
     # the parse step: the record carries the transport row, never the expectation
     assert rec == parsed
-    assert rd.Vendor.calls(v) == [("GET", f"/v1/{PRACTICE}/appointments/{REPLY_ID}", {})]
+    assert v.reqs() == [GET_REPLY]
     # then R10 against the stored offer
     assert r10(rec) is (R10Match.MATCH if case == "control" else R10Match.MISMATCH)
+
+
+@pytest.mark.parametrize("provider,athena", [
+    ("73", rd.ATHENA),          # displayed but not listed for department 1 in this binding
+    ("72", rd.ATHENA),          # listed for department 21 only
+    ("79", ALT_PROVIDER),       # listed nowhere
+], ids=["displayed_not_listed", "other_department", "unlisted"])
+def test_c07b_unbound_provider_on_get_is_unknown(provider: str, athena: AthenaBinding) -> None:
+    a, v, _s = rd.make(get_vendor(rd.appt_row(appointmentid=REPLY_ID, providerid=provider)),
+                       athena=athena)
+    assert isinstance(run(a.get_appointment(BIND, REPLY_ID)), Unknown)
+    assert v.reqs() == [GET_REPLY]
 
 
 def test_c07c_returned_reference_mismatch_is_unknown() -> None:
     a, v, _s = rd.make(get_vendor(rd.appt_row(appointmentid="3002")))
     assert isinstance(run(a.get_appointment(BIND, REPLY_ID)), Unknown)
-    assert len(v.requests) == 1
+    assert v.reqs() == [GET_REPLY]
 
 
 # ==== C-08: the recovery table (plan 4.3; correlation off) ======================================
@@ -305,23 +318,24 @@ def test_c08_recovery_table(case: str) -> None:
     assert caps.can_read_correlation is False
     assert classify_attribution(caps.can_read_correlation, SlotClass.NA, got,
                                 CorrClass.CU) is attribution
-    assert len(v.requests) == 1
+    assert v.reqs() == [rd.pa_q()]
 
 
 # ==== C-09: the binding practice is applied ====================================================
 
 
 def test_c09_read_back_record_takes_the_binding_practice() -> None:
-    a, _v, _s = rd.make(get_vendor(rd.appt_row(appointmentid=REPLY_ID, practiceid="195901")))
+    a, v, _s = rd.make(get_vendor(rd.appt_row(appointmentid=REPLY_ID, practiceid="195901")))
     rec = run(a.get_appointment(BIND, REPLY_ID))
     assert isinstance(rec, Appointment) and rec.practice_id == PRACTICE
+    assert v.reqs() == [GET_REPLY]
 
 
 def test_c09_foreign_binding_get_appointment_zero_requests() -> None:
     a, v, _s = rd.make(get_vendor(rd.appt_row(appointmentid=REPLY_ID)))
     foreign = replace(BIND, practice_id="195901")
     assert isinstance(run(a.get_appointment(foreign, REPLY_ID)), Unknown)
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 # ==== C-11: the exact book form =================================================================
@@ -331,10 +345,11 @@ def test_c09_foreign_binding_get_appointment_zero_requests() -> None:
 def test_c11_form_is_exactly_three_keys(slot_ref: str, dept: str, path_id: str) -> None:
     a, v, _s = rd.make(ok_vendor())
     book(a, slot_ref)
+    assert v.reqs() == [rd.exp("PUT", f"/v1/{PRACTICE}/appointments/{path_id}",
+                               form={"patientid": PATIENT, "reasonid": REASON,
+                                     "departmentid": dept})]
     ((r),) = v.requests
-    assert r.headers["content-type"].startswith("application/x-www-form-urlencoded")
-    assert form(r) == expected_form(dept)
-    assert r.url.path == f"/v1/{PRACTICE}/appointments/{path_id}" and r.url.query == b""
+    assert r.url.query == b""
     assert OP_REF.encode() not in r.content and b"bookingnote" not in r.content
 
 
@@ -351,7 +366,7 @@ def test_c13_bad_slot_ref_validation_zero_requests(slot_ref: str) -> None:
     raw = book(a, slot_ref)
     assert raw == BookRaw(BookRawKind.VALIDATION)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.REJECTED
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 @pytest.mark.parametrize("visit", [VisitBinding(rd.VT, "63"), VisitBinding("VT-9", TYPE)],
@@ -359,7 +374,7 @@ def test_c13_bad_slot_ref_validation_zero_requests(slot_ref: str) -> None:
 def test_c13_unknown_reason_for_the_visit(visit: VisitBinding) -> None:
     a, v, _s = rd.make(ok_vendor())
     assert book(a, visit=visit) == BookRaw(BookRawKind.VALIDATION)
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 @pytest.mark.parametrize("patient", ["04101", "4101\n", " 4101", "", "abc", "٤١٠١"])
@@ -368,7 +383,7 @@ def test_c13_non_strict_patient_ref(patient: str) -> None:
     raw = book(a, patient=patient)
     assert raw == BookRaw(BookRawKind.VALIDATION)
     assert normalise_book(a.capabilities(), raw).kind is NormalisedKind.REJECTED
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 # ==== C-14, C-15, C-15b: department travels in the reference; restart; two clinics ==============
@@ -378,8 +393,7 @@ def test_c14_each_slot_books_its_own_department() -> None:
     a, v, _s = rd.make(ok_vendor())
     assert book(a, SLOT_21).kind is BookRawKind.SUCCESS
     assert book(a, SLOT_1).kind is BookRawKind.SUCCESS
-    assert puts(v) == [("PUT", f"/v1/{PRACTICE}/appointments/1101", {}, expected_form("21")),
-                       ("PUT", PUT_1001, {}, expected_form("1"))]
+    assert v.reqs() == [PUT_21, PUT_1]
 
 
 BIND_REV: Final = ClinicBinding(rd.CLINIC, PRACTICE,
@@ -388,19 +402,20 @@ BIND_REV: Final = ClinicBinding(rd.CLINIC, PRACTICE,
 
 
 def test_c15_fresh_instance_with_equal_configuration_books_the_same_request() -> None:
-    minted = rd.make(rd.open_vendor({"1": [], "21": rd.GOOD_DEPT_21}))[0]
+    minted, mv, _ms = rd.make(rd.open_vendor({"1": [], "21": rd.GOOD_DEPT_21}))
     (slot,) = rd.open_slots(minted)
     assert slot.slot_ref == SLOT_21
+    assert mv.reqs() == rd.OPEN_BOTH
     fresh, v, _s = rd.make(ok_vendor(), clinic=BIND_REV)
     assert book(fresh, slot.slot_ref, b=BIND).kind is BookRawKind.SUCCESS
     assert book(fresh, slot.slot_ref, b=BIND_REV).kind is BookRawKind.SUCCESS
-    assert puts(v) == [("PUT", f"/v1/{PRACTICE}/appointments/1101", {}, expected_form("21"))] * 2
+    assert v.reqs() == [PUT_21, PUT_21]
 
 
 def test_c15_other_practice_reference_with_identical_vendor_id_refused() -> None:
     a, v, _s = rd.make(ok_vendor(), clinic=BIND_REV)
     assert book(a, "ath1.195901.21.1101") == BookRaw(BookRawKind.VALIDATION)
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 CLINIC_B: Final = ClinicBinding("syn-clinic-b", PRACTICE, (DepartmentBinding("31", rd.NY),),
@@ -414,15 +429,16 @@ ATHENA_B: Final = AthenaBinding(
 def test_c15b_clinic_a_refuses_clinic_b_department() -> None:
     a, v, _s = rd.make(ok_vendor())
     assert book(a, "ath1.195900.31.100") == BookRaw(BookRawKind.VALIDATION)
-    assert v.requests == []
+    assert v.reqs() == []
 
 
 def test_c15b_control_clinic_b_books_its_own_department() -> None:
     b, v, _s = rd.make(ok_vendor(), clinic=CLINIC_B, athena=ATHENA_B, zones={"31": rd.NY})
     assert book(b, "ath1.195900.31.100", b=CLINIC_B).kind is BookRawKind.SUCCESS
-    assert puts(v) == [("PUT", f"/v1/{PRACTICE}/appointments/100", {}, expected_form("31"))]
+    put_31 = rd.put_q("100", "31")
+    assert v.reqs() == [put_31]
     assert book(b, SLOT_1, b=CLINIC_B) == BookRaw(BookRawKind.VALIDATION)
-    assert len(v.requests) == 1
+    assert v.reqs() == [put_31]
 
 
 # ==== C-16: the method guard (plan 2.3, BC-R5a) =================================================
@@ -484,15 +500,38 @@ def refused(name: str, out: object) -> bool:
 def test_c16_changed_binding_refused_zero_requests(name: str, change: str) -> None:
     a, v, _s = rd.make(healthy_vendor())
     assert refused(name, run(METHODS[name](a, CHANGED[change])))
-    assert v.requests == []
+    assert v.reqs() == []
 
 
-@pytest.mark.parametrize("b", [BIND, BIND_REV], ids=["same_order", "other_order"])
+#: exact traffic of each method under an equal binding; availability follows the department order
+#: of the binding passed (contract clarification, BC-RED-2)
+EQUAL_REQS: Final[dict[str, dict[str, list[rd.Req]]]] = {
+    "same_order": {
+        "search_patients": [rd.pat_q()],
+        "search_open_slots": [rd.open_q("1", "71"), rd.open_q("21", "72")],
+        "read_slot": [rd.get_q("1001")],
+        "book": [PUT_1],
+        "get_appointment": [rd.get_q("2001")],
+        "list_patient_appointments": [rd.pa_q()],
+    },
+    "other_order": {
+        "search_patients": [rd.pat_q()],
+        "search_open_slots": [rd.open_q("21", "72"), rd.open_q("1", "71")],
+        "read_slot": [rd.get_q("1001")],
+        "book": [PUT_1],
+        "get_appointment": [rd.get_q("2001")],
+        "list_patient_appointments": [rd.pa_q()],
+    },
+}
+
+
+@pytest.mark.parametrize("order", ["same_order", "other_order"])
 @pytest.mark.parametrize("name", list(METHODS))
-def test_c16_equal_binding_accepted(name: str, b: ClinicBinding) -> None:
+def test_c16_equal_binding_accepted(name: str, order: str) -> None:
+    b = BIND if order == "same_order" else BIND_REV
     a, v, _s = rd.make(healthy_vendor())
     out = run(METHODS[name](a, b))
     assert not refused(name, out)
-    assert len(v.requests) >= 1
+    assert v.reqs() == EQUAL_REQS[order][name]
     if name == "read_slot":
         assert out.kind is SlotStateKind.OPEN

@@ -20,6 +20,17 @@ Red-packet corrections recorded against plan v1r4 (no other deviation):
   the book at `after_lease_check`, with a definitive rejection; this row uses the same seam and
   outcome so it is literally that row with the athena adapter. The plan's `after_book_return`
   name was wrong.
+- C-12 (red v1r1): `m05_vb_operations.book_started_at` is declared but never written by VB1, so
+  event time is asserted on `created_at` and `terminal_at` only; the column joins the C-12 gaps.
+
+Red v1r1 (Codex REVISE a51a6760):
+- BC-RED-2: every phase asserts its exact vendor traffic with the lossless `rd.req`/`rd.exp`
+  representation (`AthenaWorld.take`), including zero-request phases.
+- BC-RED-1.3: the non-matching attribution / reconciliation records are in the stored offer's
+  14:30Z-15:00Z window and differ in the vendor visit type (63), and a pass-through spy proves the
+  adapter's list output reaches VB1's classifier / the controlled reconciler.
+- BC-RED-3: full item rows at the first terminal step, full session-row snapshots for the S-B1
+  refusals, and S-A6b's operation state, stored response and event times.
 
 SYNTHETIC ONLY: every id, phone, name and display string is invented.
 """
@@ -42,7 +53,7 @@ import test_vbc_staging_postgres as st
 import vb1_support as v
 import vbc_support as w
 
-from haloflow.m05.vb_contract import Appointment
+from haloflow.m05.vb_contract import Appointment, Unknown
 from haloflow.m05.vbc_athena import AthenaBinding, AthenaSchedulingAdapter
 
 pytestmark = pytest.mark.postgres
@@ -79,15 +90,40 @@ CONFIRMATION: Final = {"appointment_ref": REPLY_ID, "start_local": START_LOCAL,
                        "time_zone": v.NY, "provider_display": v.PROVIDER_DISPLAY,
                        "location_display": v.LOCATION_DISPLAY}
 
-#: plan 4.3 (correlation off): list row -> (p5 rows, the VB1 F-unres cause)
-TABLE_43: Final[dict[str, tuple[list[dict[str, Any]], str]]] = {
-    "complete_empty": ([], "write_unconfirmed_none_found"),
-    "one_matching_active": ([rd.appt_row()], "write_unconfirmed_ambiguous"),
-    "one_non_matching": ([rd.appt_row(starttime="11:00")], "write_unconfirmed_none_found"),
+
+def rec(ref: str, vendor_type: str = "62") -> Appointment:
+    """The record the adapter must hand downstream for `rd.appt_row(appointmentid=ref, ...)`
+    under SCEN_ATHENA (independent literal: 10:30 New York = 14:30Z, 30 minutes)."""
+    return Appointment(ref, PRACTICE, PATIENT, "active", rd.utc(2027, 3, 15, 14, 30),
+                       rd.utc(2027, 3, 15, 15, 0), "1", "71", "L-1", (vendor_type,),
+                       v.PROVIDER_DISPLAY, v.LOCATION_DISPLAY, None)
+
+
+#: the marker of an expected adapter Unknown in the spy's record
+UNK: Final = "Unknown"
+
+#: plan 4.3 (correlation off): list row -> (p5 rows, the list the classifier must receive, the
+#: VB1 F-unres cause). BC-RED-1.3: the non-matching record is in the offer window (14:30Z-15:00Z)
+#: and differs in the vendor visit type only, so it reaches R10 and is not a window exclusion.
+TABLE_43: Final[dict[str, tuple[list[dict[str, Any]], object, str]]] = {
+    "complete_empty": ([], [], "write_unconfirmed_none_found"),
+    "one_matching_active": ([rd.appt_row()], [rec("2001")], "write_unconfirmed_ambiguous"),
+    "one_non_matching": ([rd.appt_row(appointmenttypeid="63")], [rec("2001", "63")],
+                         "write_unconfirmed_none_found"),
     "two_matching": ([rd.appt_row(), rd.appt_row(appointmentid="2002")],
-                     "write_unconfirmed_ambiguous"),
-    "unknown": ([rd.appt_row(starttime="10:3")], "write_unconfirmed_ambiguous"),
+                     [rec("2001"), rec("2002")], "write_unconfirmed_ambiguous"),
+    "unknown": ([rd.appt_row(starttime="10:3")], UNK, "write_unconfirmed_ambiguous"),
 }
+
+#: exact vendor traffic per phase (independent literals; plan 2.6 request shapes)
+LOOKUP: Final = [rd.pat_q()]
+#: offers(): now 2027-03-15 13:00Z, 14 days -> 03/29 13:00Z (09:00 New York, 06:00 Phoenix);
+#: departments in the binding's order (1, 21), provider 71 bound for both
+OFFERS: Final = [rd.open_q("1", "71", end="03/29/2027"), rd.open_q("21", "71", end="03/29/2027")]
+PUT: Final = rd.put_q("1001", "1")
+GET: Final = rd.get_q(REPLY_ID)
+#: attribution / reconciliation: the stored offer window 14:30Z-15:00Z is 03/15 in both zones
+LIST: Final = rd.pa_q()
 
 
 # --- the recording vendor world ----------------------------------------------------------------
@@ -104,6 +140,13 @@ class AthenaWorld:
         self.get_row: dict[str, Any] = rd.appt_row(appointmentid=REPLY_ID)
         self.pa_rows: list[dict[str, Any]] = []
         self.vendor = rd.Vendor(self._respond)
+        self._mark = 0
+
+    def take(self) -> list[rd.Req]:
+        """The exact requests since the previous `take` (one phase)."""
+        out = self.vendor.reqs()[self._mark:]
+        self._mark = len(self.vendor.requests)
+        return out
 
     def _respond(self, r: httpx.Request) -> httpx.Response:
         path = r.url.path
@@ -130,6 +173,48 @@ class AthenaWorld:
 def adapter(world: AthenaWorld, **ev_kw: Any) -> AthenaSchedulingAdapter:
     a, _v, _s = rd.make(world.vendor, athena=SCEN_ATHENA, **ev_kw)
     return a
+
+
+class ListSpy:
+    """Pass-through wrapper: forwards every SchedulingAdapter method unchanged and records what
+    `list_patient_appointments` returned, i.e. what reaches VB1's classifier (Driver N) or the
+    controlled reconciler (Driver C, as `inner`). Test-side only (BC-RED-1.3)."""
+
+    def __init__(self, inner: AthenaSchedulingAdapter) -> None:
+        self.inner = inner
+        self.lists: list[Any] = []
+
+    def capabilities(self) -> Any:
+        return self.inner.capabilities()
+
+    async def search_patients(self, b: Any, criteria: Any) -> Any:
+        return await self.inner.search_patients(b, criteria)
+
+    async def search_open_slots(self, b: Any, visit: Any, window: Any) -> Any:
+        return await self.inner.search_open_slots(b, visit, window)
+
+    async def read_slot(self, b: Any, slot_ref: str) -> Any:
+        return await self.inner.read_slot(b, slot_ref)
+
+    async def book(self, b: Any, slot_ref: str, patient_ref: str, visit: Any,
+                   op_ref: str) -> Any:
+        return await self.inner.book(b, slot_ref, patient_ref, visit, op_ref)
+
+    async def get_appointment(self, b: Any, appointment_ref: str) -> Any:
+        return await self.inner.get_appointment(b, appointment_ref)
+
+    async def list_patient_appointments(self, b: Any, patient_ref: str, window: Any) -> Any:
+        out = await self.inner.list_patient_appointments(b, patient_ref, window)
+        self.lists.append(out)
+        return out
+
+
+def assert_lists(spy: ListSpy, expected: object) -> None:
+    (got,) = spy.lists
+    if expected == UNK:
+        assert isinstance(got, Unknown), got
+    else:
+        assert got == expected, got
 
 
 def seed_athena_binding(inst: Any) -> None:
@@ -208,26 +293,49 @@ def n_ops(inst: Any) -> int:
     return int(v.q(inst, "SELECT count(*) FROM {schema}.m05_vb_operations")[0][0])
 
 
-def times(inst: Any, op_id: str) -> tuple[Any, Any, Any]:
-    (row,) = v.q(inst, "SELECT created_at, book_started_at, terminal_at"
+def times(inst: Any, op_id: str) -> tuple[Any, Any]:
+    (row,) = v.q(inst, "SELECT created_at, terminal_at"
                  " FROM {schema}.m05_vb_operations WHERE op_id = %s", (op_id,))
-    return row[0], row[1], row[2]
+    return row[0], row[1]
 
 
 def assert_times(inst: Any, op_id: str) -> None:
-    created, started, terminal = times(inst, op_id)
-    assert created is not None and started is not None and terminal is not None, \
-        (created, started, terminal)
-    assert created <= started <= terminal, (created, started, terminal)
+    """C-12 event time (red v1r1 correction): `created_at` and `terminal_at` are written by VB1;
+    `book_started_at` is declared in t220 but no VB1 path writes it, so it is a recorded gap and
+    is not asserted."""
+    created, terminal = times(inst, op_id)
+    assert created is not None and terminal is not None, (created, terminal)
+    assert created <= terminal, (created, terminal)
+
+
+def item_full(inst: Any, sid: str) -> list[tuple[Any, ...]]:
+    """C-12 item fields (BC-RED-3): clinic, kind, op, reason, discriminator, appointment_ref,
+    may_land_late, callback_text, and created_at equal to its operation's terminal_at."""
+    return [tuple(r) for r in v.q(
+        inst, "SELECT i.clinic_id, i.item_kind, i.op_id::text, i.reason, i.discriminator,"
+        " i.appointment_ref, i.may_land_late, i.callback_text, i.created_at = o.terminal_at"
+        " FROM {schema}.m05_vb_items i LEFT JOIN {schema}.m05_vb_operations o"
+        " ON o.op_id = i.op_id WHERE i.session_id = %s ORDER BY i.reason", (sid,))]
+
+
+def one_item(op: str, cause: str, ref: str | None) -> list[tuple[Any, ...]]:
+    return [(v.CLINIC_A, "vb_callback", op, cause, "", ref, True, v.CALLBACK, True)]
+
+
+def session_json(inst: Any, sid: str) -> str:
+    """plan 4.4a "unchanged": the whole session row except last_activity_at."""
+    return str(v.q(inst, "SELECT (to_jsonb(s) - 'last_activity_at')::text"
+                   " FROM {schema}.m05_vb_call_sessions s WHERE session_id = %s", (sid,))[0][0])
+
+
+def items_json(inst: Any, sid: str) -> list[str]:
+    return [str(r[0]) for r in v.q(inst, "SELECT to_jsonb(i)::text FROM {schema}.m05_vb_items i"
+                                   " WHERE session_id = %s ORDER BY item_id", (sid,))]
 
 
 def readback_events(records: list[logging.LogRecord], op_id: str) -> list[dict[str, str]]:
     return [f for e, f in lg._events(records)  # noqa: SLF001
             if e == "readback" and f.get("op_id") == op_id]
-
-
-def lookup_query(world: AthenaWorld) -> list[tuple[str, str, dict[str, str]]]:
-    return [c for c in world.vendor.calls() if c[1] == f"/v1/{PRACTICE}/patients"]
 
 
 # ==== S-A1: the normal path ======================================================================
@@ -240,15 +348,15 @@ def test_s_a1_lookup_verify_offer_book_read_back_match(install: v.VB1Install,
 
     async def go() -> tuple[str, Any]:
         sid = await verified(svc)
-        assert lookup_query(world) == [("GET", f"/v1/{PRACTICE}/patients",
-                                        {"anyphone": "5550100001", "limit": "50",
-                                         "offset": "0"})]
+        assert world.take() == LOOKUP
         o = await offer(svc, sid)
+        assert world.take() == OFFERS
         assert (o["start_utc"], o["department_id"], o["location_id"]) == (
             "2027-03-15T14:30:00Z", "1", "L-1"), o
         return sid, await book(svc, sid, o)
 
     sid, reply = run(go())
+    assert world.take() == [PUT, GET]
     assert reply.status == 200, reply.body
     op = v.op_id_of(install, sid, "op-1")
     data = v.assert_op_response(reply.body, kind="OP_BOOKED", retryable=False,
@@ -260,9 +368,7 @@ def test_s_a1_lookup_verify_offer_book_read_back_match(install: v.VB1Install,
     assert_times(install, op)
     v.assert_session(install, sid, status="BOOKED_VERIFIED", failures=0)
     assert v.items(install, sid) == set()
-    assert len(world.puts()) == 1
-    assert world.paths("PUT") == [PUT_PATH]
-    assert world.paths().count(GET_PATH) == 1
+    assert world.vendor.reqs() == [*LOOKUP, *OFFERS, PUT, GET]
 
 
 # ==== S-A1c, S-A1d: success then a read-back that does not confirm ==============================
@@ -283,11 +389,14 @@ def test_s_a1c_s_a1d_read_back_not_confirmed(install: v.VB1Install, clock: v.Fak
 
     async def go() -> tuple[str, Any]:
         sid = await verified(svc)
+        assert world.take() == LOOKUP
         o = await offer(svc, sid)
+        assert world.take() == OFFERS
         caplog.clear()
         return sid, await book(svc, sid, o)
 
     sid, reply = run(go())
+    assert world.take() == [PUT, GET]
     op = v.op_id_of(install, sid, "op-1")
     v.assert_op_response(reply.body, kind="OP_UNRESOLVED", retryable=False,
                          session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
@@ -299,8 +408,9 @@ def test_s_a1c_s_a1d_read_back_not_confirmed(install: v.VB1Install, clock: v.Fak
     assert v.stored_response(install, op) == reply.body
     assert_times(install, op)
     v.assert_items(install, sid, {("write_unconfirmed_readback", "")})
+    # the op was WRITTEN(3001), so the item carries the reply id (C-12)
+    assert item_full(install, sid) == one_item(op, "write_unconfirmed_readback", REPLY_ID)
     v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
-    assert len(world.puts()) == 1
 
 
 # ==== S-B1a..S-B1d: offer validity upstream of the adapter (plan 4.4a) ==========================
@@ -311,18 +421,22 @@ def test_s_b1a_expired_offer_refused_before_any_operation(install: v.VB1Install,
     world = AthenaWorld()
     svc = v.service(install, adapter(world), clock)
 
-    async def go() -> tuple[str, Any]:
+    async def go() -> tuple[str, str, Any]:
         sid = await verified(svc)
+        assert world.take() == LOOKUP
         o = await offer(svc, sid)
+        assert world.take() == OFFERS
         clock.advance(seconds=601)     # past offer_ttl_seconds 600
-        return sid, await book(svc, sid, o)
+        before = session_json(install, sid)
+        return sid, before, await book(svc, sid, o)
 
-    sid, reply = run(go())
+    sid, before, reply = run(go())
+    assert world.take() == []
     assert (reply.status, body(reply)["kind"]) == (409, "OFFER_INVALID"), reply.body
     assert n_ops(install) == 0
     assert v.items(install, sid) == set()
+    assert session_json(install, sid) == before
     v.assert_session(install, sid, status="VERIFIED", failures=0)
-    assert world.puts() == []
 
 
 def test_s_b1b_rejected_then_consumed_offer_refused(install: v.VB1Install,
@@ -334,8 +448,11 @@ def test_s_b1b_rejected_then_consumed_offer_refused(install: v.VB1Install,
     async def go() -> dict[str, Any]:
         out: dict[str, Any] = {}
         sid = await verified(svc)
+        assert world.take() == LOOKUP
         o = await offer(svc, sid)
+        assert world.take() == OFFERS
         out["sid"], out["first"] = sid, await book(svc, sid, o)
+        assert world.take() == [PUT]
         op = v.op_id_of(install, sid, "op-1")
         # the first command's own step: F-fail branch iv
         v.assert_op_response(out["first"].body, kind="OP_REJECTED", retryable=True,
@@ -350,18 +467,23 @@ def test_s_b1b_rejected_then_consumed_offer_refused(install: v.VB1Install,
                        " FROM {schema}.m05_vb_offers WHERE session_id = %s AND slot_ref = %s",
                        (clock(), sid, SLOT_1))
         assert consumed == [(op, True)], consumed
+        assert v.stored_response(install, op) == out["first"].body
         out["op"], out["before"] = op, op_full(install, op)
+        out["session_before"] = session_json(install, sid)
+        out["items_before"] = items_json(install, sid)
         out["second"] = await book(svc, sid, o, cop="op-2")
         return out
 
     r = run(go())
+    assert world.take() == []
     assert (r["second"].status, body(r["second"])["kind"]) == (409, "OFFER_INVALID"), \
         r["second"].body
     assert [x["client_op_id"] for x in v.ops_of(install, r["sid"])] == ["op-1"]
     assert op_full(install, r["op"]) == r["before"]
-    assert v.items(install, r["sid"]) == set()
+    assert v.stored_response(install, r["op"]) == r["first"].body
+    assert session_json(install, r["sid"]) == r["session_before"]
+    assert items_json(install, r["sid"]) == r["items_before"] == []
     v.assert_session(install, r["sid"], status="VERIFIED", failures=1)
-    assert len(world.puts()) == 1
 
 
 def test_s_b1c_handle_of_another_session_refused(install: v.VB1Install,
@@ -369,18 +491,23 @@ def test_s_b1c_handle_of_another_session_refused(install: v.VB1Install,
     world = AthenaWorld()
     svc = v.service(install, adapter(world), clock)
 
-    async def go() -> tuple[str, Any]:
+    async def go() -> tuple[str, str, str, str, Any]:
         s1 = await verified(svc)
+        assert world.take() == LOOKUP
         o = await offer(svc, s1)
+        assert world.take() == OFFERS
         s2 = await verified(svc)
-        return s2, await book(svc, s2, o)
+        assert world.take() == LOOKUP
+        b1, b2 = session_json(install, s1), session_json(install, s2)
+        return s1, s2, b1, b2, await book(svc, s2, o)
 
-    s2, reply = run(go())
+    s1, s2, b1, b2, reply = run(go())
+    assert world.take() == []
     assert (reply.status, body(reply)["kind"]) == (409, "OFFER_INVALID"), reply.body
     assert n_ops(install) == 0
-    assert v.items(install, s2) == set()
+    assert v.items(install, s2) == set() and v.items(install, s1) == set()
+    assert (session_json(install, s1), session_json(install, s2)) == (b1, b2)
     v.assert_session(install, s2, status="VERIFIED", failures=0)
-    assert world.puts() == []
 
 
 def test_s_b1d_booked_then_same_handle_session_closed(install: v.VB1Install,
@@ -391,25 +518,33 @@ def test_s_b1d_booked_then_same_handle_session_closed(install: v.VB1Install,
     async def go() -> dict[str, Any]:
         out: dict[str, Any] = {}
         sid = await verified(svc)
+        assert world.take() == LOOKUP
         o = await offer(svc, sid)
+        assert world.take() == OFFERS
         out["sid"], out["first"] = sid, await book(svc, sid, o)
+        assert world.take() == [PUT, GET]
         op = v.op_id_of(install, sid, "op-1")
         v.assert_op_response(out["first"].body, kind="OP_BOOKED", retryable=False,
                              session_after="BOOKED_VERIFIED", callback=None, op_id=op,
                              client_op_id="op-1", confirmation=CONFIRMATION)
         assert_times(install, op)
+        assert v.stored_response(install, op) == out["first"].body
         out["op"], out["before"] = op, op_full(install, op)
+        out["session_before"] = session_json(install, sid)
+        out["items_before"] = items_json(install, sid)
         out["second"] = await book(svc, sid, o, cop="op-2")
         return out
 
     r = run(go())
+    assert world.take() == []
     assert (r["second"].status, body(r["second"])["kind"]) == (409, "SESSION_CLOSED"), \
         r["second"].body
     assert [x["client_op_id"] for x in v.ops_of(install, r["sid"])] == ["op-1"]
     assert op_full(install, r["op"]) == r["before"]
-    assert v.items(install, r["sid"]) == set()
+    assert v.stored_response(install, r["op"]) == r["first"].body
+    assert session_json(install, r["sid"]) == r["session_before"]
+    assert items_json(install, r["sid"]) == r["items_before"] == []
     v.assert_session(install, r["sid"], status="BOOKED_VERIFIED", failures=0)
-    assert len(world.puts()) == 1
 
 
 # ==== S-A4, S-A7: uncertain writes, attribution per plan 4.3 =====================================
@@ -417,18 +552,25 @@ def test_s_b1d_booked_then_same_handle_session_closed(install: v.VB1Install,
 
 def _uncertain(install: v.VB1Install, clock: v.FakeClock, world: AthenaWorld,
                case: str, **ev_kw: Any) -> None:
-    rows, cause = TABLE_43[case]
+    rows, reaches, cause = TABLE_43[case]
     world.pa_rows = rows
     a = adapter(world, **ev_kw)
     assert a.capabilities().can_read_correlation is False
     assert a.capabilities().slot_ref_becomes_appointment_ref is False
-    svc = v.service(install, a, clock)
+    spy = ListSpy(a)
+    svc = v.service(install, spy, clock)
 
     async def go() -> tuple[str, Any]:
         sid = await verified(svc)
-        return sid, await book(svc, sid, await offer(svc, sid))
+        assert world.take() == LOOKUP
+        o = await offer(svc, sid)
+        assert world.take() == OFFERS
+        return sid, await book(svc, sid, o)
 
     sid, reply = run(go())
+    # one write, one attribution list read in the offer window, no read-back (no reply id)
+    assert world.take() == [PUT, LIST]
+    assert_lists(spy, reaches)
     op = v.op_id_of(install, sid, "op-1")
     v.assert_op_response(reply.body, kind="OP_UNRESOLVED", retryable=False,
                          session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
@@ -438,10 +580,8 @@ def _uncertain(install: v.VB1Install, clock: v.FakeClock, world: AthenaWorld,
     assert v.stored_response(install, op) == reply.body
     assert_times(install, op)
     v.assert_items(install, sid, {(cause, "")})
+    assert item_full(install, sid) == one_item(op, cause, None)   # never WRITTEN: no ref
     v.assert_session(install, sid, status="PENDING_STAFF", failures=0)
-    assert len(world.puts()) == 1
-    assert world.paths().count(f"/v1/{PRACTICE}/patients/{PATIENT}/appointments") >= 1
-    assert GET_PATH not in world.paths()      # no read-back without a reply id
 
 
 @pytest.mark.parametrize("case", list(TABLE_43))
@@ -476,14 +616,16 @@ def test_s_a6b_end_during_booking_is_recorded(install: v.VB1Install, clock: v.Fa
 
     async def go() -> tuple[str, Any, dict[str, Any], Any]:
         sid = await verified(s1)
+        assert world.take() == LOOKUP
         o = await offer(s1, sid)
+        assert world.take() == OFFERS
         p.hold("after_lease_check")
         task = asyncio.create_task(book(s1, sid, o))
         try:
             await asyncio.wait_for(p.reached("after_lease_check"), 20)
             ended = await s2.end(v.auth(), sid, "done")
             mid = v.session_row(install, sid)
-            assert world.puts() == []          # the end is recorded before the write
+            assert world.take() == []          # the end is recorded before the write
             p.release("after_lease_check")
             first = await asyncio.wait_for(task, 20)
         finally:
@@ -494,43 +636,63 @@ def test_s_a6b_end_during_booking_is_recorded(install: v.VB1Install, clock: v.Fa
     assert (ended.status, body(ended)["kind"]) == (200, "END_RECORDED"), ended
     assert "callback" not in body(ended) and "book" not in body(ended).get("text", "").lower()
     assert (mid["status"], mid["end_requested"]) == ("BOOKING", "done"), mid
+    assert world.take() == [PUT]           # the held book then writes once and is rejected
     assert body(first)["session_after"] == "DECLINED", first
+    op = v.op_id_of(install, sid, "op-1")
+    # BC-RED-3: the operation-creating terminal step of S-A6b (C-12)
+    row = v.op_row(install, op)
+    assert (row["state"], row["appointment_ref"]) == ("FAILED", None), row
+    assert v.stored_response(install, op) == first.body
+    assert_times(install, op)
+    assert v.items(install, sid) == set()   # F-fail into DECLINED holds no item
     v.assert_session(install, sid, status="DECLINED", failures=1)
-    assert len(world.puts()) <= 1
 
 
 # ==== S-A7L*: controlled A7 reconciliation (Driver C) ===========================================
 
-RECON: Final[dict[str, tuple[list[dict[str, Any]], str]]] = {
-    "L": ([rd.appt_row(appointmentid=REPLY_ID)], "LINKED"),
-    "L0_empty": ([], "UNKNOWN"),
-    "L0_non_matching": ([rd.appt_row(appointmentid=REPLY_ID, starttime="11:00")], "UNKNOWN"),
-    "L2": ([rd.appt_row(appointmentid=REPLY_ID), rd.appt_row(appointmentid="3002")], "UNKNOWN"),
-    "LU": ([rd.appt_row(appointmentid=REPLY_ID, starttime="10:3")], "UNKNOWN"),
+#: case -> (p5 rows, the list the reconciler must receive, the reconcile result). BC-RED-1.3:
+#: the non-matching record is in the offer window and differs in the vendor visit type only.
+RECON: Final[dict[str, tuple[list[dict[str, Any]], object, str]]] = {
+    "L": ([rd.appt_row(appointmentid=REPLY_ID)], [rec(REPLY_ID)], "LINKED"),
+    "L0_empty": ([], [], "UNKNOWN"),
+    "L0_non_matching": ([rd.appt_row(appointmentid=REPLY_ID, appointmenttypeid="63")],
+                        [rec(REPLY_ID, "63")], "UNKNOWN"),
+    "L2": ([rd.appt_row(appointmentid=REPLY_ID), rd.appt_row(appointmentid="3002")],
+           [rec(REPLY_ID), rec("3002")], "UNKNOWN"),
+    "LU": ([rd.appt_row(appointmentid=REPLY_ID, starttime="10:3")], UNK, "UNKNOWN"),
 }
 
 
 @pytest.mark.parametrize("case", list(RECON))
 def test_s_a7l_controlled_reconcile(install_c: w.VbcInstall, clock: v.FakeClock,
                                     case: str) -> None:
-    rows, expected = RECON[case]
+    rows, reaches, expected = RECON[case]
     world = AthenaWorld()
     control = st.ControlGateways(install_c)
-    svc = st.controlled(install_c, adapter(world), clock, control=control)
+    spy = ListSpy(adapter(world))
+    svc = st.controlled(install_c, spy, clock, control=control)
 
     async def go() -> dict[str, Any]:
         out: dict[str, Any] = {}
         sid = await verified(svc.vb1)
+        assert world.take() == LOOKUP
         o = await offer(svc.vb1, sid)
+        assert world.take() == OFFERS
         svc.staged.arm_a7()
         reply = await book(svc.vb1, sid, o)
+        # the staged A7 forwards the write; the closed latch answers the list without a request
+        assert world.take() == [PUT]
+        assert spy.lists == []
         op = v.op_id_of(install_c, sid, "op-1")
         # step 1: a real UNRESOLVED op, attribution answered Unknown while the latch is closed
         v.assert_op_response(reply.body, kind="OP_UNRESOLVED", retryable=False,
                              session_after="PENDING_STAFF", callback=v.CALLBACK, op_id=op,
                              client_op_id="op-1")
         v.assert_items(install_c, sid, {("write_unconfirmed_ambiguous", "")})
-        assert len(world.puts()) == 1
+        # C-12 at the first terminal step, independently of the later snapshot (BC-RED-3)
+        assert item_full(install_c, sid) == one_item(op, "write_unconfirmed_ambiguous", None)
+        assert v.stored_response(install_c, op) == reply.body
+        assert_times(install_c, op)
         # step 2: snapshot, read-only
         out.update(sid=sid, op=op, reply=reply, op_before=st.op_json(install_c, op),
                    items_before=st.item_rows(install_c, sid))
@@ -543,6 +705,8 @@ def test_s_a7l_controlled_reconcile(install_c: w.VbcInstall, clock: v.FakeClock,
 
     r = run(go())
     op, sid = r["op"], r["sid"]
+    assert world.take() == [LIST]          # the independent read, in the offer window
+    assert_lists(spy, reaches)             # what reached the reconciler
     assert r["result"] == expected, r["result"]
     recon = st.recon_rows(install_c, op)
     if expected == "LINKED":
@@ -562,5 +726,6 @@ def test_s_a7l_controlled_reconcile(install_c: w.VbcInstall, clock: v.FakeClock,
     assert st.op_json(install_c, op) == r["op_before"]
     assert v.stored_response(install_c, op) == r["reply"].body
     assert st.item_rows(install_c, sid) == r["items_before"]
+    assert item_full(install_c, sid) == one_item(op, "write_unconfirmed_ambiguous", None)
     v.assert_session(install_c, sid, status="PENDING_STAFF", failures=0)
-    assert len(world.puts()) == 1
+    assert world.vendor.reqs() == [*LOOKUP, *OFFERS, PUT, LIST]
