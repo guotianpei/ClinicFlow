@@ -26,7 +26,15 @@ gate, publishes it without clobbering (temp file + `os.link`) and prints `EVIDEN
 
 Mode is `provider` only when the producer created the client with the default transport to
 `PREVIEW_HOST`; an injected transport always gives `fixture`, which the gate never lets enable a
-capability. Correlation is never sent.
+capability.
+
+Correlation (CP-K) is opt-in per booking step: `"correlate": true` makes the producer generate a
+marker (`hfk-` + 24 hex), check it and the `bookingnote` key before any intent, and send it as
+`bookingnote`. The operator can never supply a marker value. Only run-issued markers stay in clear
+in the typed record; every other note value is tokenized, and the runner record redacts notes.
+This is a synthetic evidence utility: live provider writes still need the write exception and the
+separate CP-W authorizations, and using the staff-visible `bookingnote` field in production is an
+owner decision (Q-1) before any runtime wiring.
 """
 
 from __future__ import annotations
@@ -52,10 +60,13 @@ import httpx
 from haloflow.m05 import vbc_evidence as gate
 from haloflow.m05.vbc_probe import (
     ID_PATTERN,
+    MARKER_PATTERN,
     MASKED_ID_KEYS,
+    NOTE_KEYS,
     PREVIEW_HOST,
     REDACTED_KEYS,
     RESERVED_PATH_WORDS,
+    SEND_PARAM,
     WRITE_EXCEPTION_ENV,
     BookProbe,
     ProbeConfig,
@@ -132,6 +143,16 @@ class _Step:
     op: str
     fields: Mapping[str, str]
     result_of: int | None = None
+    #: CP-K: a `book` step marked `"correlate": true` sends a producer-generated marker.
+    correlate: bool = False
+
+
+#: CP-K marker length (prefix + 24 hex), for the marker-bearing admission reserve.
+_MARKER_WIDTH: Final = 28
+
+
+def _default_marker() -> str:
+    return "hfk-" + secrets.token_hex(12)
 
 
 # ---- strict JSON and canonical encoding ------------------------------------------------------
@@ -196,6 +217,13 @@ def _parse_steps(data: bytes) -> list[_Step]:
             raise ProducerRefused("STEPS")
         op = raw["op"]
         keys = _STEP_KEYS.get(op)
+        correlate = False
+        if keys is not None and op == "book" and "correlate" in raw:
+            # CP-K 3.2: optional, exactly JSON true/false, book steps only
+            if type(raw["correlate"]) is not bool:
+                raise ProducerRefused("STEPS")
+            correlate = raw["correlate"]
+            raw = {k: v for k, v in raw.items() if k != "correlate"}
         if keys is None or set(raw) != {"op", *keys}:
             raise ProducerRefused("STEPS")
         fields: dict[str, str] = {}
@@ -220,7 +248,7 @@ def _parse_steps(data: bytes) -> list[_Step]:
                 except ValueError:
                     raise ProducerRefused("STEPS") from None
             fields[key] = value
-        steps.append(_Step(op, fields, result_of))
+        steps.append(_Step(op, fields, result_of, correlate))
     return steps
 
 
@@ -231,6 +259,8 @@ class _Transform:
     def __init__(self, key: bytes, allowlist: frozenset[str]) -> None:
         self._key = key
         self._allow = tuple(sorted(allowlist))
+        #: CP-K: markers this run issued (registered only after every step-entry check).
+        self.issued: set[str] = set()
 
     def ptok(self, patient_id: str) -> str:
         digest = hmac.new(self._key, b"p\x00" + patient_id.encode("utf-8"), hashlib.sha256)
@@ -262,7 +292,11 @@ class _Transform:
             out: dict[str, object] = {}
             for k, v in value.items():
                 low = k.lower()
-                if (isinstance(v, str) and v.startswith(PREFIXES)) or low in REDACTED_KEYS:
+                if low in NOTE_KEYS:
+                    # CP-K 3.5: only a run-issued marker under the exact key stays in clear
+                    keep = k == SEND_PARAM and isinstance(v, str) and v in self.issued
+                    out[k] = v if keep else self.rtok(v)
+                elif (isinstance(v, str) and v.startswith(PREFIXES)) or low in REDACTED_KEYS:
                     out[k] = self.rtok(v)
                 elif low in MASKED_ID_KEYS:
                     out[k] = self.ptok(v) if isinstance(v, str) else self.rtok(v)
@@ -301,6 +335,9 @@ class _Recorder:
         self.footer_max = len(_canon(self._footer(MAX_RECORD_LINES - 2))) + 1
         self.w_put = max(self._fallback_len(self._max_put_meta(op), 99_999)
                          for op in ("book", "cancel"))
+        #: CP-K 3.3 step 6: the reserve of a marker-bearing booking PUT
+        self.w_put_marker = max(self.w_put, self._fallback_len(
+            self._max_put_meta("book", marker=True), 99_999))
 
     # -- encoding
     def _footer(self, count: int) -> dict[str, object]:
@@ -316,12 +353,14 @@ class _Recorder:
     def _fallback_len(self, meta: Mapping[str, object], seq: int) -> int:
         return len(_canon(self._obs(seq, meta, "TRANSPORT_ERROR", None, None))) + 1
 
-    def _max_put_meta(self, op: str) -> dict[str, object]:
+    def _max_put_meta(self, op: str, *, marker: bool = False) -> dict[str, object]:
         wide = "X" * 64
         pseudonym = "ptok:" + "0" * 32
         form: dict[str, str] | None = None
         if op == "book":
             form = {"patientid": pseudonym, "departmentid": wide, "appointmenttypeid": wide}
+            if marker:
+                form[SEND_PARAM] = "h" * _MARKER_WIDTH
         return {"operation": op, "host": PREVIEW_HOST,
                 "practice_id": self._cfg.preview_practice_id,
                 "request": {"slot_id": wide if op == "book" else None,
@@ -364,12 +403,13 @@ class _Recorder:
             self.reason = reason
 
     # -- admission (A0) and earmark
-    def admit_write(self) -> None:
-        if (self.bytes_used + self.w_put + self.footer_max > MAX_RECORD_BYTES
+    def admit_write(self, *, marker: bool = False) -> None:
+        reserve = self.w_put_marker if marker else self.w_put
+        if (self.bytes_used + reserve + self.footer_max > MAX_RECORD_BYTES
                 or self.lines_used + 1 + 1 > MAX_RECORD_LINES):
             self._stop("RECORD_BOUND")
             raise ProducerRefused("RECORD_BOUND")
-        self.earmark_bytes, self.earmark_lines = self.w_put, 1
+        self.earmark_bytes, self.earmark_lines = reserve, 1
 
     def release_earmark(self) -> None:
         self.earmark_bytes = self.earmark_lines = 0
@@ -558,8 +598,13 @@ def _fsync_dir(path: Path) -> None:
 
 
 def run(config: RunConfig, steps_data: bytes, *, transport: httpx.BaseTransport | None = None,
-        stdout: TextIO | None = None, stderr: TextIO | None = None) -> int:
-    """Run the steps through the probe runner and write the typed record (plan 4.1-4.3)."""
+        stdout: TextIO | None = None, stderr: TextIO | None = None,
+        marker_source: Callable[[], str] | None = None) -> int:
+    """Run the steps through the probe runner and write the typed record (plan 4.1-4.3).
+
+    `marker_source` (CP-K 3.3 step 1) is injectable for tests only; the default generates
+    `"hfk-" + secrets.token_hex(12)`.
+    """
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
     try:
@@ -596,7 +641,8 @@ def run(config: RunConfig, steps_data: bytes, *, transport: httpx.BaseTransport 
         ledger = ProvenanceLedger(config.ledger_path)
         with client:
             runner = ProbeRunner(probe_cfg, client, ledger, observer=rec.observe)
-            first = _execute(steps, runner, ledger, rec, transform, err)
+            first = _execute(steps, runner, ledger, rec, transform, err,
+                             marker_source if marker_source is not None else _default_marker)
     finally:
         rec.write_footer()
         os.fsync(fd)
@@ -611,7 +657,8 @@ def run(config: RunConfig, steps_data: bytes, *, transport: httpx.BaseTransport 
 
 
 def _execute(steps: list[_Step], runner: ProbeRunner, ledger: ProvenanceLedger, rec: _Recorder,
-             transform: _Transform, err: TextIO) -> str | None:
+             transform: _Transform, err: TextIO,
+             marker_source: Callable[[], str] = _default_marker) -> str | None:
     results: dict[int, str] = {}
     first: str | None = None
     read_only = False
@@ -622,9 +669,10 @@ def _execute(steps: list[_Step], runner: ProbeRunner, ledger: ProvenanceLedger, 
         reason: str | None = None
         uncertain = False
         try:
+            marker = None
             if step.op in WRITE_OPS:
-                _step_entry(step, ledger, rec, transform)
-            value = _call(step, runner, results)
+                marker = _step_entry(step, ledger, rec, transform, marker_source)
+            value = _call(step, runner, results, marker)
             if isinstance(value, str) and step.op == "book":
                 results[index] = value
         except ProbeRefused as refused:
@@ -651,12 +699,28 @@ def _execute(steps: list[_Step], runner: ProbeRunner, ledger: ProvenanceLedger, 
 
 
 def _step_entry(step: _Step, ledger: ProvenanceLedger, rec: _Recorder,
-                transform: _Transform) -> None:
-    """A1 static checks, then A0 admission, before the runner can append anything (4.3)."""
+                transform: _Transform, marker_source: Callable[[], str]) -> str | None:
+    """A1 static checks, then A0 admission, before the runner can append anything (4.3).
+
+    CP-K 3.3: for a correlated book, generate -> MARKER -> MARKER_REUSE -> COLLISION over the
+    prospective form (marker value, SEND_PARAM key, statics) -> marker reserve -> register.
+    """
     if step.op == "book":
+        marker: str | None = None
         statics = [step.fields[k] for k in ("slot_id", "department_id", "appointment_type_id")]
+        if step.correlate:
+            marker = marker_source()
+            if not isinstance(marker, str) or MARKER_PATTERN.fullmatch(marker) is None:
+                raise ProducerRefused("MARKER")
+            if marker in transform.issued:
+                raise ProducerRefused("MARKER_REUSE")
+            statics = [marker, SEND_PARAM, *statics]
         if any(transform.contains(s) for s in statics):
             raise ProducerRefused("COLLISION")
+        rec.admit_write(marker=marker is not None)
+        if marker is not None:
+            transform.issued.add(marker)
+        return marker
     else:
         try:
             found = ledger.find(step.fields["operation_id"])
@@ -665,9 +729,11 @@ def _step_entry(step: _Step, ledger: ProvenanceLedger, rec: _Recorder,
         if found is not None and found[1] is not None and transform.contains(found[1]):
             raise ProducerRefused("COLLISION")
     rec.admit_write()
+    return None
 
 
-def _call(step: _Step, runner: ProbeRunner, results: Mapping[int, str]) -> object:
+def _call(step: _Step, runner: ProbeRunner, results: Mapping[int, str],
+          marker: str | None = None) -> object:
     f = step.fields
     if step.op == "read_patient":
         return runner.read_patient(f["patient_id"])
@@ -686,7 +752,7 @@ def _call(step: _Step, runner: ProbeRunner, results: Mapping[int, str]) -> objec
             return runner.read_appointment(results[step.result_of])
         return runner.read_appointment(f["appointment_id"])
     if step.op == "book":
-        return runner.book(BookProbe(**f))
+        return runner.book(BookProbe(**f, correlation_marker=marker))
     if step.op == "cancel":
         runner.cancel(f["operation_id"])
         return None
@@ -747,13 +813,80 @@ def _export_index(paths: Sequence[Path]) -> dict[str, str]:
     return index
 
 
+_CORRELATION_CAPS: Final = frozenset({"can_send_correlation", "can_read_correlation"})
+
+
+def _tokenized(row: Mapping[str, object], keys: frozenset[str]) -> bool:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and (value.startswith("rtok:") or (
+                value.startswith("ptok:") and key != "patientid")):
+            return True
+    return False
+
+
+def _line(lines: list[bytes], seq: object) -> dict[str, object] | None:
+    try:
+        obs = json.loads(lines[int(str(seq)) - 1])
+    except (ValueError, IndexError):
+        return None
+    return obs if isinstance(obs, dict) else None
+
+
+def _correlation_redacted(lines: list[bytes], c: Mapping[str, object]) -> bool:
+    """CP-K 3.9: the sent marker, and for CAP-3 the selected proof row, must be in clear."""
+    refs = c["observations"]
+    assert isinstance(refs, list)
+    by_role = {r["role"]: _line(lines, r["seq"]) for r in refs if isinstance(r, dict)}
+    book = by_role.get("book")
+    if book is None:
+        return False
+    req = book.get("request")
+    form = req.get("form") if isinstance(req, dict) else None
+    note = form.get(SEND_PARAM) if isinstance(form, dict) else None
+    if not (isinstance(note, str) and MARKER_PATTERN.fullmatch(note)):
+        return True
+    readback = by_role.get("readback")
+    if c["capability"] != "can_read_correlation" or readback is None:
+        return False  # CAP-2's read-back note is never inspected
+    reply = book.get("body")
+    reply_row = reply if isinstance(reply, dict) else (
+        reply[0] if isinstance(reply, list) and len(reply) == 1 else None)
+    booked = reply_row.get("appointmentid") if isinstance(reply_row, dict) else None
+    body = readback.get("body")
+    keys = frozenset({*PROOF_KEYS, SEND_PARAM})
+    if readback.get("operation") == "list_patient_appointments":
+        listed = body.get("appointments") if isinstance(body, dict) else None
+        rows = [x for x in listed if isinstance(x, dict)] if isinstance(listed, list) else []
+        return any(_tokenized(x, keys) for x in rows if x.get("appointmentid") == booked)
+    if isinstance(body, list) and len(body) == 1:
+        body = body[0]
+    return isinstance(body, dict) and _tokenized(body, keys)
+
+
+#: The roles whose every body row is checked on PROOF_KEYS (CP-A2 4.5a), per capability; a
+#: capability not listed has all its roles checked (CAP-1, conflict_signal: inherited). CAP-2
+#: checks its booking reply and its read-back rows (PROOF_KEYS has no `bookingnote`, so the
+#: read-back note stays irrelevant); CAP-3's read-back is checked on its selected proof row
+#: only, by `_correlation_redacted` (Codex K-GREEN-1).
+_ROW_CHECKED_ROLES: Final[Mapping[str, frozenset[str]]] = {
+    "can_send_correlation": frozenset({"book", "readback"}),
+    "can_read_correlation": frozenset({"book"}),
+}
+
+
 def _redacted_proof(lines: list[bytes], caps: list[dict[str, object]]) -> bool:
     for c in caps:
         if c["result"] != "CONFIRMED":
             continue
+        if c["capability"] in _CORRELATION_CAPS and _correlation_redacted(lines, c):
+            return True
+        checked = _ROW_CHECKED_ROLES.get(str(c["capability"]))
         refs = c["observations"]
         assert isinstance(refs, list)
         for r in refs:
+            if checked is not None and r["role"] not in checked:
+                continue
             try:
                 obs = json.loads(lines[r["seq"] - 1])
             except (ValueError, IndexError):

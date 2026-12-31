@@ -16,8 +16,10 @@ everywhere (UTF-8, no duplicate keys, no NaN/Infinity). Error mappings are valid
 capabilities. A capability is enabled only by a CONFIRMED claim whose predicate holds over
 observations of a `provider`-mode run; every read-back used as proof must preserve the booking's
 attributes and active state. A CONFIRMED claim whose predicate fails refuses the whole file.
-The correlation capabilities are deferred (plan 3.0 I5): they are accepted only as NOT_PROBED and
-are never enabled here; their marker contract is a separate, later review.
+The correlation capabilities follow the CP-K marker contract (`claude_p1b-cpk-plan-v1r2`, 3.6-3.8):
+CAP-2 `can_send_correlation` proves a marker-bearing booking and its read-back; CAP-3
+`can_read_correlation` proves the marker is readable on the same booking, and is evaluated after
+every other claim so that the disposition does not depend on claim order.
 Classification collects every matching mapping: exactly one kind classifies, anything else is
 GENERIC. Mappings never change `conflict_signal`. Every refusal is `EvidenceRefused(code)` with a
 fixed code (`REFUSAL_CODES`).
@@ -33,12 +35,13 @@ from dataclasses import dataclass
 from typing import Final
 
 from haloflow.m05.vb_contract import BookRawKind, Capabilities
-from haloflow.m05.vbc_probe import PREVIEW_HOST
+from haloflow.m05.vbc_probe import MARKER_PATTERN, PREVIEW_HOST, SEND_PARAM
 
 __all__ = [
-    "ATTRS", "CAPABILITY_ROLES", "DEFERRED_CAPABILITIES", "MAX_EVIDENCE_BYTES", "MAX_MAPPINGS",
-    "MAX_RECORD_BYTES", "MAX_RECORD_LINES", "OPERATIONS", "PREVIEW_HOST", "PRODUCER",
-    "RECORD_SCHEMA", "REFUSAL_CODES", "SCHEMA", "CapabilityEvidence", "ErrorMapping",
+    "ATTRS", "CAPABILITY_ROLES", "DEFERRED_CAPABILITIES", "MARKER_PATTERN", "MAX_EVIDENCE_BYTES",
+    "MAX_MAPPINGS", "MAX_RECORD_BYTES", "MAX_RECORD_LINES", "OPERATIONS", "PREVIEW_HOST",
+    "PRODUCER", "READ_FIELDS", "RECORD_SCHEMA", "REFUSAL_CODES", "SCHEMA", "SEND_PARAM",
+    "CapabilityEvidence", "ErrorMapping",
     "EvidenceRefused", "TrustedRun", "classify_book_error", "load_evidence",
 ]
 
@@ -60,9 +63,14 @@ ACTIVE: Final = "f"
 CAPABILITY_ROLES: Final[Mapping[str, frozenset[str]]] = {
     "slot_ref_becomes_appointment_ref": frozenset({"book", "readback"}),
     "conflict_signal": frozenset({"first_book", "second_book", "readback"}),
+    "can_send_correlation": frozenset({"book", "readback"}),
+    "can_read_correlation": frozenset({"book", "readback"}),
 }
-#: Known but not enableable at CP-A: only NOT_PROBED (no references) is accepted (plan 3.0 I5).
-DEFERRED_CAPABILITIES: Final = frozenset({"can_send_correlation", "can_read_correlation"})
+#: Capabilities known but not enableable. Empty since CP-K (both correlation capabilities have
+#: a marker contract); kept exported so a later deferral has one place to go.
+DEFERRED_CAPABILITIES: Final[frozenset[str]] = frozenset()
+#: The read-back field that must echo the marker for CAP-3 (case-sensitive, exact key).
+READ_FIELDS: Final = ("bookingnote",)
 RESULTS: Final = frozenset({"CONFIRMED", "NOT_CONFIRMED", "NOT_PROBED"})
 OUTCOMES: Final = frozenset({"RESPONSE", "REFUSED", "TRANSPORT_ERROR"})
 MAPPING_KINDS: Final = {"OCCUPIED": BookRawKind.OCCUPIED, "VALIDATION": BookRawKind.VALIDATION}
@@ -134,8 +142,8 @@ class CapabilityEvidence:
     def capabilities(self) -> Capabilities:
         return Capabilities(
             slot_ref_becomes_appointment_ref=self.proven("slot_ref_becomes_appointment_ref"),
-            can_send_correlation=False,  # deferred (plan 3.0 I5)
-            can_read_correlation=False,
+            can_send_correlation=self.proven("can_send_correlation"),
+            can_read_correlation=self.proven("can_read_correlation"),
             conflict_signal="distinct" if self.proven("conflict_signal") else "generic",
             supports_hold=False,
         )
@@ -323,7 +331,76 @@ def _preserved(readback: Obs, after: Obs, b: _Booking) -> dict[str, object] | No
     return row
 
 
-def _predicate(name: str, r: Mapping[str, Obs], mappings: tuple[ErrorMapping, ...]) -> bool:
+_SLOT_ID = re.compile(r"\A[A-Za-z0-9-]{1,64}\Z")
+
+
+def _marker(book: Obs) -> str | None:
+    form = _req(book, "form")
+    value = form.get(SEND_PARAM) if isinstance(form, dict) else None
+    if isinstance(value, str) and MARKER_PATTERN.fullmatch(value) is not None:
+        return value
+    return None
+
+
+def _send_correlation(r: Mapping[str, Obs], parsed: list[dict[str, object]]) -> bool:
+    """CAP-2 (CP-K 3.6): full booking binding, marker sent and unique, booking read back."""
+    book = r["book"]
+    b = _booking(book)
+    if b is None or _SLOT_ID.fullmatch(b.slot_id) is None:
+        return False
+    marker = _marker(book)
+    if marker is None:
+        return False
+    for entry in parsed[1:-1]:
+        if entry is book or entry["operation"] != "book":
+            continue
+        form = _req(entry, "form")
+        if isinstance(form, dict) and form.get(SEND_PARAM) == marker:
+            return False
+    return _preserved(r["readback"], book, b) is not None
+
+
+def _carries(value: object, marker: str) -> bool:
+    if isinstance(value, dict):
+        return any(_carries(v, marker) for v in value.values())
+    if isinstance(value, list):
+        return any(_carries(v, marker) for v in value)
+    return value == marker
+
+
+def _read_correlation(r: Mapping[str, Obs]) -> bool:
+    """CAP-3 (CP-K 3.7) on its own; the CAP-2 pairing is checked by the caller."""
+    book, readback = r["book"], r["readback"]
+    b = _booking(book)
+    marker = _marker(book)
+    if b is None or marker is None or readback["outcome"] != "RESPONSE" \
+            or readback["status"] != 200 or _seq(readback) <= _seq(book):
+        return False
+    field = READ_FIELDS[0]
+    if readback["operation"] == "read_appointment":
+        if _req(readback, "appointment_id") != b.appointment_id:
+            return False
+        row = _single(readback)
+        return row is not None and _preserves(row, b) and row.get(field) == marker
+    if readback["operation"] != "list_patient_appointments" \
+            or _req(readback, "patient") != b.patient:
+        return False
+    body = readback["body"]
+    rows = body.get("appointments") if isinstance(body, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+        return False
+    hits = [x for x in rows if x.get("appointmentid") == b.appointment_id]
+    if len(hits) != 1 or not _preserves(hits[0], b) or hits[0].get(field) != marker:
+        return False
+    return not any(_carries(x, marker) for x in rows if x is not hits[0])
+
+
+def _predicate(name: str, r: Mapping[str, Obs], mappings: tuple[ErrorMapping, ...],
+               parsed: list[dict[str, object]]) -> bool:
+    if name == "can_send_correlation":
+        return _send_correlation(r, parsed)
+    if name == "can_read_correlation":
+        return _read_correlation(r)
     if name == "slot_ref_becomes_appointment_ref":
         b = _booking(r["book"])
         return (b is not None and b.appointment_id == b.slot_id
@@ -477,6 +554,8 @@ def load_evidence(file_bytes: bytes | None, record_bytes: bytes, *, trusted: Tru
 
     enabled: set[str] = set()
     seen: set[str] = set()
+    cap2_book: int | None = None  # the book seq of a CONFIRMED CAP-2 whose predicate held
+    cap3: tuple[Mapping[str, Obs], bool] | None = None  # deferred CAP-3 (CP-K 3.7)
     raw_caps = top["capabilities"]
     assert isinstance(raw_caps, list)
     for c in raw_caps:
@@ -488,7 +567,7 @@ def load_evidence(file_bytes: bytes | None, record_bytes: bytes, *, trusted: Tru
         seen.add(name)
         if result not in RESULTS:
             raise EvidenceRefused("BAD_RESULT")
-        if name in DEFERRED_CAPABILITIES and result != "NOT_PROBED":
+        if name in DEFERRED_CAPABILITIES and result != "NOT_PROBED":  # empty since CP-K
             raise EvidenceRefused("DEFERRED")
         roles = [r["role"] for r in c["observations"]]
         required = CAPABILITY_ROLES.get(str(name), frozenset())
@@ -501,10 +580,21 @@ def load_evidence(file_bytes: bytes | None, record_bytes: bytes, *, trusted: Tru
                 for r in c["observations"]}
         if result != "CONFIRMED":
             continue
-        if not _predicate(str(name), refs, mappings):
+        if name == "can_read_correlation":
+            cap3 = (refs, _predicate(str(name), refs, mappings, parsed))
+            continue
+        if not _predicate(str(name), refs, mappings, parsed):
             raise EvidenceRefused("OBSERVATION")
+        if name == "can_send_correlation":
+            cap2_book = _seq(refs["book"])
         if mode == "provider":
             enabled.add(name)
+    if cap3 is not None:
+        refs3, held = cap3
+        if not held or cap2_book is None or _seq(refs3["book"]) != cap2_book:
+            raise EvidenceRefused("OBSERVATION")
+        if mode == "provider":
+            enabled.add("can_read_correlation")
     return CapabilityEvidence(run_id=run_id, practice_id=practice_id, mode=mode,
                               enabled=frozenset(enabled), mappings=mappings)
 
