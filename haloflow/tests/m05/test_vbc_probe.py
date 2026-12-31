@@ -157,7 +157,7 @@ def _slot_pages(
         page = offset // vbc_probe.PAGE_SIZE
         more = total_pages is None or page + 1 < total_pages
         body = {
-            "slots": [{"slotid": f"S-{offset + i}"} for i in range(rows)],
+            "appointments": [{"slotid": f"S-{offset + i}"} for i in range(rows)],
             "next": "https://evil.example/next" if more else None,
         }
         return httpx.Response(200, json=body)
@@ -188,7 +188,7 @@ class Recorder:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.seen.append(request)
         path = request.url.path
-        if request.method == "GET" and path.endswith("/openslots"):
+        if request.method == "GET" and path.endswith("/appointments/open"):
             return self.slots(request)
         if request.method == "GET" and "/patients/" in path:
             return httpx.Response(200, json=PATIENT_BODY)
@@ -331,9 +331,10 @@ def test_p1_control_allowed_reads_hit_the_exact_preview_target(
         runner.read_patient(PATIENT)
         path, params = f"patients/{PATIENT}", {}
     elif method == "read_open_slots":
-        runner.read_open_slots("D1", START, START + timedelta(days=7))
-        path = "openslots"
-        params = {"departmentid": "D1", "startdate": "12/21/2026", "enddate": "12/28/2026",
+        runner.read_open_slots("D1", START, START + timedelta(days=7), appointment_type_id="AT2")
+        path = "appointments/open"
+        params = {"departmentid": "D1", "appointmenttypeid": "AT2",
+                  "startdate": "12/21/2026", "enddate": "12/28/2026",
                   "limit": "100", "offset": "0"}
     else:
         runner.read_appointment(APPT)
@@ -369,7 +370,9 @@ def _call_read(runner: ProbeRunner, method: str) -> object:
     if method == "read_patient":
         return runner.read_patient(PATIENT)
     if method == "read_open_slots":
-        return runner.read_open_slots("D1", START, START + timedelta(days=1))
+        return runner.read_open_slots(
+            "D1", START, START + timedelta(days=1), appointment_type_id="AT2"
+        )
     return runner.read_appointment(APPT)
 
 
@@ -423,7 +426,7 @@ def test_p1_malformed_id_refused_before_any_request(
         if entry == "read_patient":
             runner.read_patient(bad)
         elif entry == "read_open_slots":
-            runner.read_open_slots(bad, START, START + timedelta(days=1))
+            runner.read_open_slots(bad, START, START + timedelta(days=1), appointment_type_id="AT2")
         elif entry == "read_appointment":
             runner.read_appointment(bad)
         elif entry == "book_patient":
@@ -460,10 +463,12 @@ def test_p1_bounds_page_size_sent_on_every_page_and_exactly_max_pages_accepted(
     needed: accepted, every request carries limit=PAGE_SIZE and offset=k*PAGE_SIZE, all rows
     returned in order, the server "next" URL is never followed."""
     rec.slots = _slot_pages(10)
-    rows = _runner(_config(tmp_path), rec).read_open_slots("D1", START, START + timedelta(days=7))
+    rows = _runner(_config(tmp_path), rec).read_open_slots(
+        "D1", START, START + timedelta(days=7), appointment_type_id="AT2"
+    )
     assert len(rec.seen) == 10, rec.requests
     for k, request in enumerate(rec.seen):
-        assert _target(request) == _expected("openslots")
+        assert _target(request) == _expected("appointments/open")
         assert request.url.params["limit"] == "100"
         assert request.url.params["offset"] == str(k * 100)
     assert len(rows) == 1000
@@ -476,10 +481,12 @@ def test_p1_bounds_endless_next_page_stops_at_max_pages(tmp_path: Path, rec: Rec
     no truncated result is returned). No request goes to the server-supplied next URL."""
     rec.slots = _slot_pages(None)
     with pytest.raises(ProbeRefused) as refused:
-        _runner(_config(tmp_path), rec).read_open_slots("D1", START, START + timedelta(days=7))
+        _runner(_config(tmp_path), rec).read_open_slots(
+            "D1", START, START + timedelta(days=7), appointment_type_id="AT2"
+        )
     assert refused.value.reason == "PAGE_LIMIT"
     assert len(rec.seen) == 10, rec.requests
-    assert all(_target(r) == _expected("openslots") for r in rec.seen)
+    assert all(_target(r) == _expected("appointments/open") for r in rec.seen)
     assert all(r.url.params["limit"] == "100" for r in rec.seen)
 
 
@@ -488,7 +495,9 @@ def test_p1_bounds_oversize_page_refused(tmp_path: Path, rec: Recorder) -> None:
     rows is refused ("PAGE_SIZE") after that one request; no further page is requested."""
     rec.slots = _slot_pages(3, rows=101)
     with pytest.raises(ProbeRefused) as refused:
-        _runner(_config(tmp_path), rec).read_open_slots("D1", START, START + timedelta(days=7))
+        _runner(_config(tmp_path), rec).read_open_slots(
+            "D1", START, START + timedelta(days=7), appointment_type_id="AT2"
+        )
     assert refused.value.reason == "PAGE_SIZE"
     assert len(rec.seen) == 1
 
@@ -496,7 +505,9 @@ def test_p1_bounds_oversize_page_refused(tmp_path: Path, rec: Recorder) -> None:
 def test_p1_bounds_window_of_exactly_max_days_accepted(tmp_path: Path, rec: Recorder) -> None:
     """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. end - start == 14 days is
     accepted with one request carrying those dates."""
-    _runner(_config(tmp_path), rec).read_open_slots("D1", START, START + timedelta(days=14))
+    _runner(_config(tmp_path), rec).read_open_slots(
+        "D1", START, START + timedelta(days=14), appointment_type_id="AT2"
+    )
     assert len(rec.seen) == 1
     assert rec.seen[0].url.params["startdate"] == "12/21/2026"
     assert rec.seen[0].url.params["enddate"] == "01/04/2027"
@@ -512,7 +523,7 @@ def test_p1_bounds_window_over_limit_refused_before_any_request(
     """SCAFFOLDING at red: ProbeRunner raises NotImplementedError. Refused ("WINDOW"), zero
     requests."""
     with pytest.raises(ProbeRefused) as refused:
-        _runner(_config(tmp_path), rec).read_open_slots("D1", START, end)
+        _runner(_config(tmp_path), rec).read_open_slots("D1", START, end, appointment_type_id="AT2")
     assert refused.value.reason == "WINDOW"
     assert rec.seen == []
 
@@ -1066,17 +1077,17 @@ def test_p3f_result_unknown_hold_keeps_open_slot_reads_available(
     tmp_path: Path, rec: Recorder, capability: bool, reopen: bool
 ) -> None:
     """v1r28 (green fault campaign P21b). While a RESULT_UNKNOWN hold is in force,
-    read_open_slots sends exactly its one openslots GET and returns the rows; the read neither
-    clears nor alters the hold (ledger byte-identical; a later distinct book is still refused
-    "UNRECONCILED" with no request)."""
+    read_open_slots sends exactly its one appointments/open GET and returns the rows; the read
+    neither clears nor alters the hold (ledger byte-identical; a later distinct book is still
+    refused "UNRECONCILED" with no request)."""
     cfg, runner = _held_unknown(tmp_path, rec, [], capability)
     before_bytes = cfg.ledger_path.read_bytes()
     if reopen:
         runner = _runner(cfg, rec, ProvenanceLedger(cfg.ledger_path))
-    rows = runner.read_open_slots("D1", START, START + timedelta(days=1))
+    rows = runner.read_open_slots("D1", START, START + timedelta(days=1), appointment_type_id="AT2")
     assert [r["slotid"] for r in rows] == ["S-0", "S-1", "S-2"]
     assert len(rec.seen) == 2, rec.requests
-    assert _target(rec.seen[1]) == _expected("openslots")
+    assert _target(rec.seen[1]) == _expected("appointments/open")
     assert cfg.ledger_path.read_bytes() == before_bytes
     with pytest.raises(ProbeRefused) as refused:
         runner.book(_book("op-next", slot="S-200"))
@@ -1855,7 +1866,7 @@ def _all_at_preview_target(rec: Recorder) -> bool:
 
 READ_PATHS = {
     "read_patient": f"patients/{PATIENT}",
-    "read_open_slots": "openslots",
+    "read_open_slots": "appointments/open",
     "read_appointment": f"appointments/{APPT}",
 }
 
