@@ -144,11 +144,14 @@ class RecSink:
 
 def evidence_inputs(*, mode: str = "fixture",
                     claims: Callable[[list[bytes]], list[Any]] | None = None,
-                    mappings: list[dict[str, Any]] | None = None,
+                    mappings: list[dict[str, Any]]
+                    | Callable[[list[bytes]], list[dict[str, Any]]] | None = None,
                     practice: str = PRACTICE) -> dict[str, Any]:
+    """`mappings` may be a builder of the record lines (a probed mapping cites a record line)."""
     ls = ev.build_record(mode=mode, start_over={"practice_id": practice}) if practice != PRACTICE \
         else ev.build_record(mode=mode)
-    doc = ev.dumps(ev.evidence(ls, claims(ls) if claims else None, mappings,
+    maps = mappings(ls) if callable(mappings) else mappings
+    doc = ev.dumps(ev.evidence(ls, claims(ls) if claims else None, maps,
                                practice_id=practice))
     rec = ev.join(ls)
     return {"evidence_bytes": doc, "record_bytes": rec,
@@ -309,7 +312,9 @@ def test_b00d_valid_fixture_evidence_constructs_all_false() -> None:
 
 
 def test_b00e_capabilities_masked_whatever_the_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    proven, _v, _s = make(mode="provider", claims=ev.full_claims)
+    # CAP-1 and conflict_signal proven: the conflict proof needs the probed OCCUPIED mapping
+    proven, _v, _s = make(mode="provider", claims=ev.full_claims,
+                          mappings=lambda ls: [ev.occupied_probe(ls)])
     assert proven.capabilities() == Capabilities(False, False, False, "distinct", False)
     # a future CP-K evidence object advertising correlation and CAP-1: still masked here
     from haloflow.m05 import vbc_evidence
