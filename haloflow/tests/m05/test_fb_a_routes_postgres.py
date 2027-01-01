@@ -26,6 +26,7 @@ import json
 import sys
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -91,17 +92,22 @@ def _app(inst: Any, rt: Any, sid: str, *, feedback: Any) -> Any:
 
 
 def _call(inst: Any, sid: str, method: str, target: str, body: Any = None, *,
-          feedback: bool = True, headers: Any = None) -> tuple[Any, int]:
+          feedback: bool = True, headers: Any = None, service_pool: Any = None,
+          stub: Any = None, raw: bytes | None = None) -> tuple[Any, int]:
+    """`service_pool`: the FeedbackService runs on a SEPARATE runtime over that pool class
+    (the app's own resolver / standing resolve stay on a normal runtime). `stub`: a service
+    object used instead of the real one."""
     async def go() -> tuple[Any, int]:
-        async with fb.runtime(inst) as rt:
-            spy = _Spy(fb.service(rt)) if feedback else None
+        async with fb.runtime(inst) as rt, fb.runtime(inst, pool_class=service_pool) as srt:
+            inner = stub if stub is not None else fb.service(srt if service_pool else rt)
+            spy = _Spy(inner) if feedback else None
             app = _app(inst, rt, sid, feedback=spy)
             if method == "GET":
                 got = await bb.asgi(app, "GET", target, headers=bb.get_headers())
             else:
                 got = await bb.asgi(app, "POST", target,
                                     headers=headers or bb.post_headers(TOKEN),
-                                    body=json.dumps(body).encode())
+                                    body=raw if raw is not None else json.dumps(body).encode())
             return got, (spy.calls if spy is not None else 0)
 
     result: tuple[Any, int] = fb.run(go())
@@ -188,3 +194,86 @@ def test_fba_route_error_mapping(inst: Any) -> None:
     conflict, _ = _call(inst, sid, "POST", ROUTE, fb.body("missing", key=key))
     assert (conflict.status, conflict.json["code"]) == (409, "KEY_CONFLICT")
     assert fb.n_feedback(inst) == 1
+
+
+# === v1r3 additions (Codex REVISE 263186c3, FBA-R4) ========================================
+
+@pytest.mark.parametrize("mode", ["commit_then_raise", "raise_no_commit"])
+def test_fba13r_uncertain_503_then_same_key_recovery(inst: Any, mode: str) -> None:
+    """The service runs on its own faulting runtime: the route answers 503
+    {"status": "uncertain"} (nothing else in the body), then the SAME key on a healthy
+    runtime resolves it: replayed when the commit happened, received when it did not."""
+    from test_m05_service_postgres import _faulting_pool
+
+    sid = fb.staff(inst, "act")
+    payload = fb.body("works")
+    fired: list[str] = []
+    got, calls = _call(inst, sid, "POST", ROUTE, payload,
+                       service_pool=_faulting_pool(mode, fired))
+    assert fired == [mode] and calls == 1
+    assert (got.status, got.json) == (503, {"status": "uncertain"}), (got.status, got.raw)
+    assert fb.n_feedback(inst) == (1 if mode == "commit_then_raise" else 0)
+    again, _ = _call(inst, sid, "POST", ROUTE, dict(payload))
+    assert again.status == 200
+    assert again.json["status"] == ("replayed" if mode == "commit_then_raise" else "received")
+    assert fb.n_feedback(inst) == 1
+
+
+def _signed_bad_subject(inst: Any, sid: str) -> str:
+    from haloflow.m05 import feedback as m
+
+    _, item, _ = fb.el_item(inst)
+    view = fb.view_v2(inst, item)
+    keys = ("case_id", "case_version", "verification_id", "attempt_id", "note_cutoff_seq")
+    subject = {"item_id": str(item), **{k: view["subject"][k] for k in keys}}
+    subject["note_cutoff_seq"] += 1
+    return str(m.TokenSigner(fb.SECRET).mint(m.Subject(**subject), tenant_id=inst.tenant_id,
+                                             staff_id=sid, rendered_at=datetime.now(UTC)))
+
+
+@pytest.mark.parametrize("code", ["SENSITIVE_TEXT", "COMMENT_INVALID", "TOKEN_INVALID",
+                                  "SUBJECT_INVALID"])
+def test_fba_route_refusal_mapping_400(inst: Any, code: str) -> None:
+    sid = fb.staff(inst, "act")
+    if code == "SENSITIVE_TEXT":
+        payload = fb.body("difficult", "ssn 123-45-6789")
+    elif code == "COMMENT_INVALID":
+        payload = fb.body("other", "   ")
+    elif code == "TOKEN_INVALID":
+        payload = fb.body("wrong", token="AAAA.BBBB")
+    else:
+        payload = fb.body("wrong", token=_signed_bad_subject(inst, sid))
+    got, calls = _call(inst, sid, "POST", ROUTE, payload)
+    assert (got.status, got.json) == (400, {"code": code}), (got.status, got.raw)
+    assert calls == 1 and fb.n_feedback(inst) == 0
+
+
+def test_fba_route_standing_refused_from_service_maps_403(inst: Any) -> None:
+    """A service-level STANDING_REFUSED (the SQL post-lock re-read, FBA-R1) maps to 403."""
+    from haloflow.m05 import feedback as m
+
+    class _Refuses:
+        async def submit(self, ctx: Any, body: Any) -> Any:
+            raise m.FeedbackRefused("STANDING_REFUSED")
+
+    sid = fb.staff(inst, "act")
+    got, calls = _call(inst, sid, "POST", ROUTE, fb.body("works"), stub=_Refuses())
+    assert (got.status, got.json) == (403, {"code": "STANDING_REFUSED"}), (got.status, got.raw)
+    assert calls == 1
+
+
+def test_fba14r_wrong_origin_403_service_not_called(inst: Any) -> None:
+    sid = fb.staff(inst, "act")
+    got, calls = _call(inst, sid, "POST", ROUTE, fb.body("works"),
+                       headers=bb.post_headers(TOKEN, origin="http://evil.example"))
+    assert got.status == 403 and got.json["code"] == "ORIGIN_REFUSED", (got.status, got.raw)
+    assert calls == 0 and fb.n_feedback(inst) == 0
+
+
+def test_fba14r_non_json_415_service_not_called(inst: Any) -> None:
+    sid = fb.staff(inst, "act")
+    got, calls = _call(inst, sid, "POST", ROUTE, raw=b"category=works",
+                       headers=bb.post_headers(TOKEN,
+                                               ctype="application/x-www-form-urlencoded"))
+    assert got.status == 415, (got.status, got.raw)
+    assert calls == 0 and fb.n_feedback(inst) == 0

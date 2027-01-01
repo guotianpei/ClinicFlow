@@ -138,6 +138,21 @@ def el_item(inst: Any, cls: str = "inactive", reason: str = "coverage_inactive"
     return ref, uuid.UUID(case["item_id"]), vid
 
 
+SOURCE_SENTINEL: Final = "FBSRC-TXN-7731-NEVER-COPY"
+
+
+def el_item_summary(inst: Any, plan: str = "Plan A", copay: str = "25.00"
+                    ) -> tuple[str, uuid.UUID, str]:
+    """v1r3 (FBA-R2/R3): an open case whose answer carries summary fields (so t121 / v2 show a
+    NONEMPTY summary) and a source-only sentinel in txn_ref (never summarised, never copied)."""
+    ref, _, vid = e3.payer(inst, start(), "inactive", "coverage_inactive",
+                           payer_name="Synthetic Payer", plan=plan, copay=copay,
+                           txn_ref=SOURCE_SENTINEL)
+    e3.drain(inst)
+    (case,) = [c for c in e3.cases(inst, ref) if c["state"] == "open"]
+    return ref, uuid.UUID(case["item_id"]), vid
+
+
 def close_case(inst: Any, item_id: uuid.UUID) -> None:
     """Close an open eligibility case through the EXISTING staff chain (StaffServiceV4
     claim_and_resolve, el_self_pay), on this install's runtime."""
@@ -302,6 +317,25 @@ def body(category: str = "works", comment: str | None = None, *, token: str | No
     return out
 
 
+FEEDBACK_LOGGERS: Final = ("haloflow.m05.feedback", "haloflow.synthetic.feedback_routes")
+
+
+def enable_feedback_logs(caplog: Any) -> None:
+    """v1r3 (FBA-R3): the M01 Alembic run disables loggers that existed before it
+    (disable_existing_loggers); re-enable the feedback loggers, capture at DEBUG, and prove
+    capture with a positive control at each logger before any absence assertion."""
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    for name in FEEDBACK_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.disabled = False
+        logger.setLevel(logging.DEBUG)
+        marker = f"FB-CAPTURE-CONTROL {name}"
+        logger.debug(marker)
+        assert marker in caplog.text, f"log capture is not active for {name}"
+
+
 def refused(code: str, thunk: Callable[[], Any]) -> None:
     import haloflow.m05.feedback as fb
 
@@ -343,6 +377,43 @@ def n_feedback(inst: Any) -> int:
 def n_events(inst: Any) -> int:
     return int(sa.admin(inst, sql.SQL("SELECT count(*) FROM {}.m05_fb_events").format(
         sql.Identifier(inst.schema)))[0][0])
+
+
+def whole_rows(inst: Any, table: str, where: str = "true", params: Any = None
+               ) -> list[dict[str, Any]]:
+    """v1r3 (FBA-R3): COMPLETE rows as stored (to_jsonb of the whole row), so an extra column
+    or a copied value is observed, never hidden by a projection."""
+    got = sa.admin(inst, sql.SQL("SELECT to_jsonb(t) FROM {}.{} AS t WHERE " + where).format(
+        sql.Identifier(inst.schema), sql.Identifier(table)), params)
+    return [dict(r[0]) for r in got]
+
+
+def clone_feedback(inst: Any, feedback_id: Any, **override: Any) -> None:
+    """FIXTURE (escape hatch, admin connection; FBA-R3 storage-constraint rows): insert a copy
+    of a stored feedback row with a new id and key and `override` applied. The database must
+    refuse what the retention matrix forbids, whatever the service does."""
+    import json
+
+    patch = {"feedback_id": str(uuid.uuid4()), "submission_key": str(uuid.uuid4()), **override}
+    s = sql.Identifier(inst.schema)
+    sa.admin(inst, sql.SQL(
+        "INSERT INTO {s}.m05_fb_feedback SELECT (pg_catalog.jsonb_populate_record("
+        "NULL::{s}.m05_fb_feedback, pg_catalog.to_jsonb(t) || %s::jsonb)).*"
+        " FROM {s}.m05_fb_feedback AS t WHERE t.feedback_id = %s").format(s=s),
+        (json.dumps(patch, default=str), feedback_id))
+
+
+def insert_event_in_tx(inst: Any, feedback_id: Any, ord_: int, seq: int) -> None:
+    """FIXTURE: one m05_fb_events row in ONE explicit transaction (admin connection); the
+    deferred constraint trigger decides at COMMIT, so a refusal surfaces from the commit."""
+    import psycopg
+
+    s = sql.Identifier(inst.schema)
+    with psycopg.connect(inst.ids.admin) as conn, conn.transaction():
+        conn.execute(sql.SQL(
+            "INSERT INTO {}.m05_fb_events (feedback_id, ord, seq, kind, class, reason,"
+            " created_at) VALUES (%s, %s, %s, 'note_only', NULL, 'coverage_inactive',"
+            " clock_timestamp())").format(s), (feedback_id, ord_, seq))
 
 
 def all_fb_text(inst: Any) -> str:

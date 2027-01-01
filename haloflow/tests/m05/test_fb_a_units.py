@@ -372,3 +372,47 @@ def test_fba12_restart_secret_cannot_verify_old_token() -> None:
                                        rendered_at=NOW)
     assert refused_code(lambda: m.TokenSigner(OTHER_SECRET).verify(
         token, tenant_id=TENANT, staff_id=STAFF, now=NOW)) == "TOKEN_INVALID"
+
+
+
+# === v1r3 additions (Codex REVISE 263186c3, FBA-R4): the PUBLIC profile path ===============
+
+FB_KEYS = ("m05.el.case_view_v2", "m05.fb.receipt", "m05.fb.submit")
+
+
+def test_fba16p_fb_profile_is_public_and_targets_260() -> None:
+    from haloflow.synthetic import profiles
+
+    assert profiles.FB == "fb"
+    assert profiles.FB in profiles.PROFILES and profiles.valid(profiles.FB) == profiles.FB
+    assert profiles.TARGETS[profiles.FB] == 260
+    assert profiles.registry(profiles.FB).target_version == 260
+    assert profiles.schedulers(profiles.FB) == profiles.schedulers(profiles.VOICE_VBC)
+
+
+def test_fba16p_fb_registry_is_voice_vbc_plus_six_units() -> None:
+    from haloflow.synthetic import profiles
+
+    vbc = list(profiles.registry(profiles.VOICE_VBC).migration_ids)
+    got = list(profiles.registry(profiles.FB).migration_ids)
+    assert got[:len(vbc)] == vbc                  # contiguous chain on top of t254
+    assert len(got) == len(vbc) + 6
+
+
+def test_fba16p_fb_catalog_is_voice_vbc_plus_the_fb_keys() -> None:
+    from haloflow.synthetic import profiles
+
+    vbc = set(profiles.catalog(profiles.VOICE_VBC).catalog.keys())
+    got = set(profiles.catalog(profiles.FB).catalog.keys())
+    assert vbc < got and set(FB_KEYS) <= got - vbc
+    assert not set(FB_KEYS) & vbc
+
+
+def test_fba16p_capability_predicates() -> None:
+    from haloflow.synthetic import profiles
+
+    assert profiles.has_feedback(profiles.FB) is True
+    assert profiles.has_eligibility(profiles.FB) and profiles.has_voice(profiles.FB)
+    for other in (p for p in profiles.PROFILES if p != profiles.FB):
+        assert profiles.has_feedback(other) is False, other
+    assert profiles.has_feedback(None) is False and profiles.has_feedback("FB") is False

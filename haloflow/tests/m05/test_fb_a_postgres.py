@@ -18,6 +18,7 @@ independent connection, never the service's transaction. Route-level rows (FBA-1
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 import uuid
@@ -106,6 +107,21 @@ def test_fba_c1_t121_view_template_unchanged() -> None:
     assert hashlib.sha256(unit.template.encode()).hexdigest() == T121_TEMPLATE_SHA256
 
 
+def test_fba_c2_summary_fixture_and_reason_change_on_voice_vbc_install(base: Any) -> None:
+    """v1r3 positive control for FBA-03c / FBA-02c: the fixture shows a NONEMPTY summary (plan
+    A), keeps the txn_ref sentinel out of the t121 view, and a later inconclusive finding
+    changes both the case reason and the plan."""
+    ref, item, _ = fb.el_item_summary(base)
+    before = fb.view_v1(base, item)
+    assert before["summary"]["plan"] == "Plan A"
+    assert fb.SOURCE_SENTINEL not in json.dumps(before, default=str)
+    e3.later(base, ref, "previsit", "inconclusive", "payer_unavailable", plan="Plan B",
+             copay="90.00")
+    e3.drain(base)
+    after = fb.view_v1(base, item)
+    assert after["reason"] != before["reason"]
+
+
 # --- FBA-01 / FBA-02 / FBA-02b: retention matrix -----------------------------------------
 
 def test_fba01_general_works_well_stores_common_metadata_only(inst: Any) -> None:
@@ -141,6 +157,11 @@ def test_fba02_category_by_entry_matrix(inst: Any, category: str, entry: str) ->
     row = only(inst)
     diagnostic = category in ("wrong", "difficult", "automate")
     assert row["category"] == category and row["entry_point"] == entry
+    # v1r3 (FBA-R3): the COMPLETE stored rows, not a projection
+    (whole,) = fb.whole_rows(inst, "m05_fb_feedback")
+    assert set(whole) == set(fb.FEEDBACK_COLS), sorted(set(whole) ^ set(fb.FEEDBACK_COLS))
+    for ev in fb.whole_rows(inst, "m05_fb_events"):
+        assert set(ev) == set(fb.EVENT_COLS), sorted(set(ev) ^ set(fb.EVENT_COLS))
     if entry == "header":
         assert all(row[c] is None for c in (*fb.REF_COLS, *fb.WORKFLOW_COLS, "subject_label"))
         assert (row["context_state"], row["reference_state"]) == ("none", "none")
@@ -269,7 +290,10 @@ def test_fba06_latest_five_notes_up_to_the_cutoff_safe_fields_only(inst: Any) ->
     expected = sorted((int(n["seq"]) for n in fb.case_notes(inst, case_id)
                        if int(n["seq"]) <= cutoff), reverse=True)[:5]
     assert [e["seq"] for e in got] == expected and [e["ord"] for e in got] == [1, 2, 3, 4, 5]
-    assert set(got[0]) == set(fb.EVENT_COLS)
+    whole = fb.whole_rows(inst, "m05_fb_events")          # v1r3: complete rows
+    assert len(whole) == 5 and all(set(w) == set(fb.EVENT_COLS) for w in whole)
+    assert {(w["kind"], w["class"], w["reason"]) for w in whole} <= {
+        (str(n["kind"]), n["class"], str(n["reason"])) for n in fb.case_notes(inst, case_id)}
 
 
 def test_fba08_expired_token_accepted_without_context(inst: Any) -> None:
@@ -328,6 +352,7 @@ def test_fba07_invalid_tokens_refused_nothing_stored(inst: Any, kind: str) -> No
 @pytest.mark.parametrize("name", sorted(SENTINELS))
 def test_fba10_sensitive_text_refused_server_side(inst: Any, name: str,
                                                   caplog: pytest.LogCaptureFixture) -> None:
+    fb.enable_feedback_logs(caplog)                       # v1r3: capture proven first
     sid = fb.staff(inst, "act")
     fb.refused("SENSITIVE_TEXT",
                lambda: submit(inst, sid, fb.body("difficult", SENTINELS[name])))
@@ -708,11 +733,293 @@ def test_fba17_runtime_and_public_privileges(inst: Any) -> None:
 
 # --- FBA-18: comment text never logged -----------------------------------------------------
 
-def test_fba18_comment_never_in_logs(inst: Any, caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level("DEBUG")
+def test_fba18_comment_and_token_never_in_logs(inst: Any,
+                                               caplog: pytest.LogCaptureFixture) -> None:
+    """v1r3 (FBA-R3): enabled capture with a positive control; success, refusal, replay and
+    the two post-mark fault paths; neither comment text nor the raw token is ever logged."""
+    from test_m05_service_postgres import _faulting_pool
+
+    fb.enable_feedback_logs(caplog)
     sid = fb.staff(inst, "act")
+    _, item, _ = fb.el_item(inst)
+    _, token = render(inst, sid, item)
     accepted = "the assessment page felt slow today"
-    submit(inst, sid, fb.body("difficult", accepted))
-    refused_text = "x" * 501
+    payload = fb.body("difficult", accepted, token=token)
+    submit(inst, sid, payload)
+    submit(inst, sid, payload)                                        # replay
+    refused_text = "y" * 501
     fb.refused("COMMENT_INVALID", lambda: submit(inst, sid, fb.body("difficult", refused_text)))
-    assert accepted not in caplog.text and refused_text not in caplog.text
+    lost = "the lost response comment text"
+    for mode in ("commit_then_raise", "raise_no_commit"):
+        with pytest.raises(_fb().FeedbackCommitUnknown):
+            _with_pool(inst, sid, fb.body("difficult", f"{lost} {mode}"),
+                       _faulting_pool(mode, []))
+    for secret in (accepted, refused_text, lost, token, token.split(".")[0]):
+        assert secret not in caplog.text
+
+
+# === v1r3 additions (Codex REVISE 263186c3: FBA-R1..R4) ===================================
+
+@pytest.fixture
+def other(request: Any, m02_ids: Any, m05_reset: Any) -> Iterator[Any]:
+    """A second, independent FB tenant (cross-tenant rows)."""
+    yield from fb.fresh(request, m02_ids, m05_reset, label="other-tenant")
+
+
+# --- FBA-R1: the authoritative standing read happens AFTER the advisory lock --------------
+
+def _revoke(inst: Any, sid: str, change: str) -> None:
+    if change == "deactivated":
+        fb.deactivate(inst, sid)
+    elif change == "read_removed":
+        fb.revoke(inst, sid, "read")
+    else:
+        fb.remove_role(inst, sid, "supervisor")
+
+
+@pytest.mark.parametrize("path", ["replay", "new"])
+@pytest.mark.parametrize("change", ["deactivated", "read_removed", "supervisor_removed"])
+def test_fba12d_standing_revoked_while_waiting_on_the_key_lock(
+        inst: Any, monkeypatch: pytest.MonkeyPatch, change: str, path: str) -> None:
+    """A holds (staff, key)'s advisory lock right after m05.fb.receipt; B (same principal,
+    same key, a context issued BEFORE the change) is seen WAITING on it; the standing change
+    commits; A is released. B must get STANDING_REFUSED: no receipt, no write. On the replay
+    path A passed its post-lock check before the change and replays; on the NEW path A's
+    submit re-check (step 8) runs after the change and is refused too."""
+    import el3b_support as e3b
+
+    sid = fb.staff(inst, "sup-only" if change == "supervisor_removed" else "read")
+    payload = fb.body("works")
+    if path == "replay":
+        submit(inst, sid, payload)
+    hold = e3b.hold_after(monkeypatch, "m05.fb.receipt", "fb-a")
+    out: dict[str, Any] = {}
+
+    def worker(name: str) -> None:
+        try:
+            out[name] = submit(inst, sid, dict(payload))
+        except Exception as error:  # noqa: BLE001 - compared below
+            out[name] = error
+
+    ta = threading.Thread(target=worker, args=("a",), name="fb-a")
+    tb = threading.Thread(target=worker, args=("b",), name="fb-b")
+    ta.start()
+    assert hold.held.wait(60)
+    tb.start()
+    deadline = time.monotonic() + 30
+    while e3b.lock_waiters(inst, "m05_fb_receipt") == 0:
+        assert time.monotonic() < deadline, "B never blocked on A's advisory lock"
+        time.sleep(0.05)
+    _revoke(inst, sid, change)                       # committed while B waits
+    hold.release.set()
+    ta.join(60)
+    tb.join(60)
+    m = _fb()
+    assert isinstance(out["b"], m.FeedbackRefused) and out["b"].code == "STANDING_REFUSED", out
+    if path == "replay":
+        assert isinstance(out["a"], dict) and out["a"]["status"] == "replayed", out
+        assert fb.n_feedback(inst) == 1
+    else:
+        assert isinstance(out["a"], m.FeedbackRefused) and out["a"].code == "STANDING_REFUSED"
+        assert fb.n_feedback(inst) == 0
+
+
+# --- FBA-R2: SQL subject relations, tenant binding, displayed-result binding --------------
+
+def _signed(inst: Any, sid: str, **subject: Any) -> str:
+    m = _fb()
+    return str(m.TokenSigner(fb.SECRET).mint(m.Subject(**subject), tenant_id=inst.tenant_id,
+                                             staff_id=sid, rendered_at=datetime.now(UTC)))
+
+
+def _subject(view: dict[str, Any], item: uuid.UUID) -> dict[str, Any]:
+    keys = ("case_id", "case_version", "verification_id", "attempt_id", "note_cutoff_seq")
+    return {"item_id": str(item), **{k: view["subject"][k] for k in keys}}
+
+
+@pytest.mark.parametrize("relation", ["item_case", "attempt_verification",
+                                      "verification_appointment", "cutoff_beyond_max",
+                                      "case_version_unknown"])
+def test_fba19_validly_signed_subject_with_broken_relation(inst: Any, relation: str) -> None:
+    """Each token is signed with the lifecycle secret for THIS tenant and staff (it passes
+    every Python check) and names a subject whose relation is false in this schema: the SQL
+    re-check refuses SUBJECT_INVALID and nothing is written (observed from another
+    connection)."""
+    import el2_support as e2
+
+    sid = fb.staff(inst, "act")
+    _, item, _ = fb.el_item(inst)
+    ref2, item2, vid2 = fb.el_item(inst)                  # a second appointment and case
+    view, view2 = fb.view_v2(inst, item), fb.view_v2(inst, item2)
+    good, other_subject = _subject(view, item), _subject(view2, item2)
+    bad = dict(good)
+    if relation == "item_case":
+        bad["case_id"] = other_subject["case_id"]
+    elif relation == "attempt_verification":
+        bad["attempt_id"] = other_subject["attempt_id"]
+    elif relation == "verification_appointment":
+        bad["verification_id"] = vid2
+        bad["attempt_id"] = str(e2.attempts(inst, vid2)[0][0])
+    elif relation == "cutoff_beyond_max":
+        bad["note_cutoff_seq"] = good["note_cutoff_seq"] + 1
+    else:
+        bad["case_version"] = good["case_version"] + 7
+    assert bad != good
+    fb.refused("SUBJECT_INVALID",
+               lambda: submit(inst, sid, fb.body("wrong", token=_signed(inst, sid, **bad))))
+    assert fb.n_feedback(inst) == 0 and fb.n_events(inst) == 0
+    submit(inst, sid, fb.body("wrong", token=_signed(inst, sid, **good)))   # valid control
+    assert fb.n_feedback(inst) == 1
+
+
+def test_fba19b_another_tenants_real_item_is_not_found_here(inst: Any, other: Any) -> None:
+    sid = fb.staff(inst, "act")
+    _, foreign_item, _ = fb.el_item(other)
+    foreign = _subject(fb.view_v2(other, foreign_item), foreign_item)
+    fb.refused("SUBJECT_INVALID",
+               lambda: submit(inst, sid, fb.body("wrong", token=_signed(inst, sid, **foreign))))
+    assert fb.n_feedback(inst) == 0 and fb.n_feedback(other) == 0
+
+
+def test_fba19c_sql_tenant_binding(inst: Any, other: Any) -> None:
+    """The receipt and submit functions refuse a connection whose app.tenant_id is not this
+    schema's tenant (step 5(a)); nothing is written in either tenant."""
+    import psycopg
+    from psycopg import sql
+
+    sid = fb.staff(inst, "act")
+    command = {"schema_version": 1, "staff_id": sid, "submission_key": str(uuid.uuid4()),
+               "content_digest": "0" * 64}
+    def call(function: str, tenant: str) -> Any:
+        with fb.sa.runtime_conn(inst) as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+            return conn.execute(sql.SQL("SELECT {}.{}(%s::jsonb)").format(
+                sql.Identifier(inst.schema), sql.Identifier(function)),
+                (json.dumps(command),)).fetchone()
+
+    assert call("m05_fb_receipt_v1", inst.tenant_id) is not None    # control: own tenant
+    for function in ("m05_fb_receipt_v1", "m05_fb_submit_v1"):
+        with pytest.raises(psycopg.Error) as refused:
+            call(function, other.tenant_id)
+        # the contract's tenant refusal (section 5.0 step 5(a)), not a missing grant / function
+        assert refused.value.sqlstate == "42501", (function, refused.value.sqlstate)
+        assert "tenant" in str(refused.value).lower(), (function, str(refused.value))
+    assert fb.n_feedback(inst) == 0 and fb.n_feedback(other) == 0
+
+
+def test_fba03c_nonempty_summary_and_original_reason_are_what_is_bound(inst: Any) -> None:
+    """A displayed NONEMPTY summary (plan A) and its subject name the same source answer; a
+    later finding with a different plan AND a different case reason does not re-bind the
+    stored attempt, cutoff or reason_code; no summary content is copied into feedback."""
+    import el2_support as e2
+
+    sid = fb.staff(inst, "act")
+    ref, item, vid_a = fb.el_item_summary(inst, plan="Plan A", copay="25.00")
+    view_a, token = render(inst, sid, item)
+    assert view_a["summary"]["plan"] == "Plan A"
+    (attempt_a,) = [str(a) for a, _, s in e2.attempts(inst, vid_a) if s == "answered"]
+    assert view_a["subject"]["attempt_id"] == attempt_a           # independently observed
+    e3.later(inst, ref, "previsit", "inconclusive", "payer_unavailable", plan="Plan B",
+             copay="90.00")
+    e3.drain(inst)
+    now = fb.view_v2(inst, item)
+    assert now["reason"] != view_a["reason"] and now["subject"]["attempt_id"] != attempt_a
+    submit(inst, sid, fb.body("wrong", token=token))
+    row = only(inst)
+    assert (str(row["attempt_id"]), str(row["verification_id"])) == (attempt_a, vid_a)
+    assert row["note_cutoff_seq"] == view_a["subject"]["note_cutoff_seq"]
+    assert row["reason_code"] == "coverage_inactive"      # the bound note's, not the latest
+    text = fb.all_fb_text(inst)
+    for copied in ("Plan A", "Plan B", "25.00", "90.00", "Synthetic Payer",
+                   fb.SOURCE_SENTINEL):
+        assert copied not in text, copied
+
+
+# --- FBA-R3: storage constraints decide, whatever the service does ------------------------
+
+def test_fba20_retention_check_refuses_references_on_non_diagnostic(inst: Any) -> None:
+    import psycopg
+
+    sid = fb.staff(inst, "act")
+    _, item, _ = fb.el_item(inst)
+    _, token = render(inst, sid, item)
+    submit(inst, sid, fb.body("wrong", token=token))
+    diag = only(inst)
+    fb.clone_feedback(inst, diag["feedback_id"])                  # valid control: diagnostic
+    cleared = {c: None for c in (*fb.REF_COLS, *fb.WORKFLOW_COLS)}
+    plain = {**cleared, "reference_state": "none", "review_due_at": None, "due_state": None}
+    accepted = 2
+    for category in ("missing", "works", "other"):
+        # valid control: the same non-diagnostic row WITHOUT references is accepted, so each
+        # refusal below is caused by the one restored column and nothing else
+        fb.clone_feedback(inst, diag["feedback_id"], category=category, comment="x", **plain)
+        accepted += 1
+        assert fb.n_feedback(inst) == accepted
+        for column in (*fb.REF_COLS, *fb.WORKFLOW_COLS):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                fb.clone_feedback(inst, diag["feedback_id"], category=category, comment="x",
+                                  **{**plain, column: diag[column]})
+    assert fb.n_feedback(inst) == accepted
+
+
+def test_fba20b_deferred_trigger_refuses_events_of_non_diagnostic_at_commit(inst: Any) -> None:
+    import psycopg
+
+    sid = fb.staff(inst, "act")
+    _, item, _ = fb.el_item(inst)
+    _, token = render(inst, sid, item)
+    submit(inst, sid, fb.body("difficult", token=token))
+    diag = only(inst)
+    existing = fb.events(inst, diag["feedback_id"])
+    have = len(existing)
+    assert 1 <= have < 5
+    # valid control commits (key (feedback_id, ord); seq repeats an existing real note's seq)
+    fb.insert_event_in_tx(inst, diag["feedback_id"], have + 1, existing[0]["seq"])
+    assert len(fb.events(inst, diag["feedback_id"])) == have + 1
+    submit(inst, sid, fb.body("works"))
+    (plain,) = fb.feedback(inst, "category = 'works'")
+    with pytest.raises(psycopg.Error):
+        fb.insert_event_in_tx(inst, plain["feedback_id"], 1, 1)
+    assert fb.events(inst, plain["feedback_id"]) == []
+
+
+def test_fba02c_whole_row_shape_and_no_source_copy(inst: Any) -> None:
+    """Every stored value is in its allowed vocabulary; the source answer's sentinel (txn_ref)
+    and summary values never reach any fb relation."""
+    sid = fb.staff(inst, "act")
+    _, item, _ = fb.el_item_summary(inst)
+    _, token = render(inst, sid, item)
+    for category in ("wrong", "difficult", "automate", "missing", "works", "other"):
+        submit(inst, sid, fb.body(category, "note" if category == "other" else None,
+                                  token=token))
+    allowed = {"context_state": {"bound", "expired", "none"},
+               "reference_state": {"available", "unavailable", "none"},
+               "due_state": {"scheduled", "no_zone", None}, "status": {"new"},
+               "entry_point": {"header", "contextual"}, "app_version": {fb.APP_VERSION}}
+    for row in fb.whole_rows(inst, "m05_fb_feedback"):
+        assert set(row) == set(fb.FEEDBACK_COLS)
+        for column, values in allowed.items():
+            assert row[column] in values, (column, row[column])
+    text = fb.all_fb_text(inst)
+    for copied in (fb.SOURCE_SENTINEL, "Plan A", "25.00", "Synthetic Payer", token):
+        assert copied not in text, copied
+
+
+# --- FBA-R4: the public wiring (profile FB constructs the service; others do not) ----------
+
+def test_fba16w_build_services_wires_feedback_only_for_fb(inst: Any, base: Any) -> None:
+    import service_support as sv
+
+    from haloflow.synthetic import profiles, wiring
+
+    async def go(target: Any, profile: str) -> Any:
+        async with fb.runtime(target) as rt:
+            state = {"tenant_id": target.tenant_id, "staff_id": fb.staff(target, "act")}
+            return wiring.build_services(rt, sv.TestNoteKeys(), state, profile=profile)
+
+    on = fb.run(go(inst, profiles.FB))
+    off = fb.run(go(base, profiles.VOICE_VBC))
+    m = _fb()
+    assert isinstance(on.feedback, m.FeedbackService)
+    assert on.feedback.app_version == wiring.FEEDBACK_APP_VERSION
+    assert off.feedback is None
