@@ -73,7 +73,10 @@ def submit(inst: Any, sid: str, payload: dict[str, Any], **kw: Any) -> dict[str,
 def render(inst: Any, sid: str, item: uuid.UUID, **kw: Any) -> tuple[dict[str, Any], str]:
     async def go() -> tuple[dict[str, Any], str]:
         async with fb.runtime(inst) as rt:
-            got = await fb.service(rt, **kw).render(await fb.ctx(rt, inst, sid), item)
+            # green correction (Codex REVISE 7f605c8d FBA-G1): the render read keeps the
+            # eligibility read capability, so the render context holds m05.followup.read
+            got = await fb.service(rt, **kw).render(
+                await fb.ctx(rt, inst, sid, frozenset({"m05.followup.read"})), item)
             return dict(got.view), str(got.token)
 
     result: tuple[dict[str, Any], str] = fb.run(go())

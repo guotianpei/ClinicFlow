@@ -339,8 +339,10 @@ class FeedbackService:
             found = _single(await fetch_rows(handle, RECEIPT_KEY,             # step 5
                                              {"command": Jsonb(key)}, _classify))
             outcome = found.get("outcome")                                    # step 6
-            if outcome == "replayed":
-                return _receipt("replayed", found.get("category"))
+            if outcome == "replayed":                                         # step 6 -> 9
+                out = _receipt("replayed", found.get("category"))
+                mark()       # Codex REVISE 7f605c8d FBA-G2: a replay commits after the marker
+                return out
             if outcome == "conflict":
                 raise FeedbackRefused("KEY_CONFLICT")
             if outcome != "new":
