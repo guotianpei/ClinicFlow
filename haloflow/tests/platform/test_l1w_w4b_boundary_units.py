@@ -93,8 +93,10 @@ REQUIRED = {
 WITH_EVERYTHING = {**REQUIRED, "act": frozenset({PREPARE, APPLY, READ, SUPERVISE}),
                    "resolve": frozenset({PREPARE, APPLY, APPEND, READ, SUPERVISE})}
 EVERYTHING = ("active", ("act", "read"), ("clinic_admin", "supervisor"))
+# B11 FB-A (contract v1r4 section 4.1, additive; declared affected test): the everything standing
+# also holds the feedback grants m05.feedback.submit and m05.feedback.read.
 GRANTED_EVERYTHING = frozenset({READ, NOTE_READ, DISPLAY, PREPARE, APPLY, APPEND, SUPERVISE,
-                                ADMIN})
+                                ADMIN, "m05.feedback.submit", "m05.feedback.read"})
 
 
 # ---------------------------------------------------------------------------
