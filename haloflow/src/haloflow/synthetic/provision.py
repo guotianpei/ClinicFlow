@@ -77,6 +77,7 @@ from haloflow.synthetic.seal_scope import (
     D3_INSTALL_SEALED_TABLES,
     EL_INSTALL_SEALED_TABLES,
     EL_RUNTIME_MUTABLE_TABLES,
+    FB_RUNTIME_MUTABLE_TABLES,
     FX_INSTALL_SEALED_TABLES,
     FX_RUNTIME_MUTABLE_TABLES,
     INSTALL_SEALED_TABLES,
@@ -114,6 +115,8 @@ def profile_module(profile: str) -> ModuleType:
             return importlib.import_module("haloflow.synthetic.installed_profile_voice")
         if profile == profiles.VOICE_VBC:                                   # vbc P6
             return importlib.import_module("haloflow.synthetic.installed_profile_voice_vbc")
+        if profile == profiles.FB:                                          # B11 FB-A
+            return importlib.import_module("haloflow.synthetic.installed_profile_fb")
         return importlib.import_module("haloflow.synthetic.installed_profile")
     except ModuleNotFoundError:
         raise SyntheticRefused("STATE_DIVERGED", ("profile",)) from None
@@ -192,6 +195,11 @@ def inventory(profile: str) -> frozenset[str]:
                 | EL_RUNTIME_MUTABLE_TABLES | D3_INSTALL_SEALED_TABLES
                 | VB_INSTALL_SEALED_TABLES | VB_RUNTIME_MUTABLE_TABLES
                 | VBC_RUNTIME_MUTABLE_TABLES)
+    if profile == profiles.FB:                                              # B11 FB-A
+        return (INSTALL_SEALED_TABLES | RUNTIME_MUTABLE_TABLES | EL_INSTALL_SEALED_TABLES
+                | EL_RUNTIME_MUTABLE_TABLES | D3_INSTALL_SEALED_TABLES
+                | VB_INSTALL_SEALED_TABLES | VB_RUNTIME_MUTABLE_TABLES
+                | VBC_RUNTIME_MUTABLE_TABLES | FB_RUNTIME_MUTABLE_TABLES)
     return INSTALL_SEALED_TABLES | RUNTIME_MUTABLE_TABLES
 LOGIN_GROUPS: Final = {"runtime": RUNTIME_ROLE, "migrator": MIGRATOR_ROLE,
                        "provisioner": PROVISIONER_ROLE, "audit_projector": AUDIT_PROJECTOR_ROLE,

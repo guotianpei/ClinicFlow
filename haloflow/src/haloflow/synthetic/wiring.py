@@ -489,6 +489,11 @@ class SyntheticServices:
     tenant_id: str
     staff_id: str
     fax: Any = None       # FX3a: the fax profile's FaxService (other profiles: None)
+    feedback: Any = None  # B11 FB-A: the fb profile's FeedbackService (other profiles: None)
+
+
+# B11 FB-A: the server build value stored as `app_version` (never taken from the client).
+FEEDBACK_APP_VERSION: Final = "haloflow-synthetic-fb-a"
 
 
 def _synthetic_staff_v4() -> type:
@@ -579,7 +584,24 @@ def build_services(rt: Any, note_keys: Any, state: Mapping[str, Any], *,
               foundation=EventFoundation(rt.gateway, producer_service=M05_PRODUCER))
     return SyntheticServices(resolver=rt.resolver, staff=StaffService(rt.gateway), m05=m05,
                              gateway=rt.gateway, tenant_id=str(state["tenant_id"]),
-                             staff_id=str(state["staff_id"]), fax=fax)
+                             staff_id=str(state["staff_id"]), fax=fax,
+                             feedback=_feedback_service(rt, profile))
+
+
+def _feedback_service(rt: Any, profile: str) -> Any:
+    """B11 FB-A: the FeedbackService for the fb profile only (None otherwise). The token
+    secret is 32 fresh random bytes per call (once per lifecycle start), never logged or
+    persisted."""
+    import secrets
+
+    from haloflow.synthetic.profiles import has_feedback
+
+    if not has_feedback(profile):
+        return None
+    from haloflow.m05.feedback import FeedbackService, TokenSigner
+
+    return FeedbackService(rt.gateway, signer=TokenSigner(secrets.token_bytes(32)),
+                           app_version=FEEDBACK_APP_VERSION)
 
 
 def build_fax_service(rt: Any) -> Any:

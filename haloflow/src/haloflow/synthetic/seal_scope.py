@@ -112,6 +112,12 @@ VBC_RUNTIME_MUTABLE_TABLES: Final = frozenset({
     "{tenant}.m05_vbc_calls", "{tenant}.m05_vbc_tool_calls", "{tenant}.m05_vbc_offer_choices",
     "{tenant}.m05_vbc_reconciliations",
 })
+# B11 FB-A (contract v1r4 section 6): the two feedback tables (t255) are written by
+# `m05_fb_submit_v1` at runtime, so their ROW contents are runtime-mutable. Their definitions,
+# the deferred event trigger and every FB function stay sealed.
+FB_RUNTIME_MUTABLE_TABLES: Final = frozenset({
+    "{tenant}.m05_fb_feedback", "{tenant}.m05_fb_events",
+})
 VB_INSTALL_SEALED_TABLES: Final = frozenset({
     "{tenant}.m05_vb_clinic_bindings", "{tenant}.m05_vb_lines", "{tenant}.m05_vb_test_hooks",
 })
@@ -150,7 +156,8 @@ def is_runtime_mutable(name: str, schema: str | None = None) -> bool:
     table = generic_table(name, schema)
     return (table in RUNTIME_MUTABLE_TABLES or table in EL_RUNTIME_MUTABLE_TABLES
             or table in SIM_CHART_RUNTIME_MUTABLE_TABLES or table in FX_RUNTIME_MUTABLE_TABLES
-            or table in VB_RUNTIME_MUTABLE_TABLES or table in VBC_RUNTIME_MUTABLE_TABLES)
+            or table in VB_RUNTIME_MUTABLE_TABLES or table in VBC_RUNTIME_MUTABLE_TABLES
+            or table in FB_RUNTIME_MUTABLE_TABLES)
 
 
 def sealed_view(normalised: Mapping[str, Any]) -> dict[str, Any]:

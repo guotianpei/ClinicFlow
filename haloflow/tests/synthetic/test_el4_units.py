@@ -44,11 +44,13 @@ def test_el4_u01_explicit_values() -> None:
     # FX3a (red packet v1 section 4): the closed set gains the fax profile (target 144)
     # VB1 CP7b (design v1r4 section 7, additive): the closed set gains voice (target 238)
     # vbc CP-H (plan v1r3 3.1 P1, additive; declared amendment): gains voice-vbc (target 254)
-    assert profiles.PROFILES == (e4.DEFAULT, e4.ELIGIBILITY, "fax", "voice", "voice-vbc")
+    # B11 FB-A (contract v1r4 section 6, additive; declared affected test): gains fb (260)
+    assert profiles.PROFILES == (e4.DEFAULT, e4.ELIGIBILITY, "fax", "voice", "voice-vbc",
+                                 "fb")
     assert profiles.STATE_FIELD == e4.STATE_FIELD
     assert profiles.TARGETS == {e4.DEFAULT: e4.DEFAULT_TARGET,
                                 e4.ELIGIBILITY: e4.ELIGIBILITY_TARGET, "fax": 153,  # FX5-G01
-                                "voice": 238, "voice-vbc": 254}
+                                "voice": 238, "voice-vbc": 254, "fb": 260}
     assert profiles.read_profile(_raw(install_profile="default")) == e4.DEFAULT
     assert profiles.read_profile(_raw(install_profile="eligibility")) == e4.ELIGIBILITY
 
