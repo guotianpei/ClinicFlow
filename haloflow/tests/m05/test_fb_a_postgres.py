@@ -1,6 +1,6 @@
 """B11 in-context feedback, checkpoint FB-A: PostgreSQL rows (service + SQL). RED BY DESIGN.
 
-Contract: Work Session 2026-12-29 `claude_b11-feedback-architecture-test-plan-v1r2-2026-12-31.md`
+Contract: Work Session 2026-12-29 `claude_b11-feedback-architecture-test-plan-v1r4-2027-01-01.md`
 section 7 (FBA-01..18) with sections 1, 2, 4.1, 5. Interface pinned in fb_a_support.py and
 test_fb_a_units.py. Baseline main 0bc16a3. Synthetic only.
 
@@ -120,6 +120,97 @@ def test_fba_c2_summary_fixture_and_reason_change_on_voice_vbc_install(base: Any
     e3.drain(base)
     after = fb.view_v1(base, item)
     assert after["reason"] != before["reason"]
+
+
+def test_fba_c3_subject_witness_truth_table_on_voice_vbc_install(base: Any) -> None:
+    """v1r4 positive control for FBA-19 (FBA-R2a): on the t254 base (subjects built from the
+    v1 view, the answered attempt and the case notes), each FBA-19 witness makes exactly its
+    named predicates false; the valid subject makes none false."""
+    import el2_support as e2
+
+    subjects = []
+    for _ in range(2):
+        _, item, vid = fb.el_item(base)
+        view = fb.view_v1(base, item)
+        subjects.append({
+            "item_id": str(item), "case_id": view["case_id"],
+            "case_version": view["case_version"], "verification_id": vid,
+            "attempt_id": str(e2.attempts(base, vid)[0][0]),
+            "note_cutoff_seq": max(int(n["seq"]) for n in fb.case_notes(base, view["case_id"]))})
+    good, second = subjects
+    witnesses = {
+        "item_case": {**second, "item_id": good["item_id"]},
+        "item_case_coupled": {**good, "case_id": second["case_id"]},
+        "attempt_verification": {**good, "attempt_id": second["attempt_id"]},
+        "verification_appointment": {**good, "verification_id": second["verification_id"],
+                                     "attempt_id": second["attempt_id"]},
+        "cutoff": {**good, "note_cutoff_seq": good["note_cutoff_seq"] + 1},
+        "case_version": {**good, "case_version": good["case_version"] + 7}}
+    assert all(fb.subject_truth(base, good).values())
+    for name, subject in witnesses.items():
+        truth = fb.subject_truth(base, subject)
+        assert {k for k, v in truth.items() if not v} == RELATIONS[name], (name, truth)
+
+
+_MODEL_TRIGGER = """
+CREATE OR REPLACE FUNCTION {s}.fb_model_guard() RETURNS trigger LANGUAGE plpgsql AS $b$
+BEGIN
+    IF (SELECT category FROM {s}.m05_fb_feedback WHERE feedback_id = NEW.feedback_id)
+       = ANY ({refused}::text[]) THEN
+        RAISE EXCEPTION USING ERRCODE = '23514',
+            MESSAGE = 'fb event for non-diagnostic feedback';
+    END IF;
+    RETURN NEW;
+END $b$;
+DROP TRIGGER IF EXISTS fb_model_guard ON {s}.m05_fb_events;
+CREATE CONSTRAINT TRIGGER fb_model_guard AFTER INSERT ON {s}.m05_fb_events
+    {deferral} FOR EACH ROW EXECUTE FUNCTION {s}.fb_model_guard();
+"""
+
+
+def _fba20b_verdict(got: dict[str, Any]) -> bool:
+    """The FBA-20b refusal oracle, applied to one non-diagnostic write."""
+    return ((got["inserted"], got["visible_in_tx"], got["stage"]) == (True, 1, "commit")
+            and got["sqlstate"] == "23514" and "non-diagnostic" in str(got["message"]))
+
+
+def test_fba_c4_event_stage_oracle_discriminates_on_model_storage(base: Any) -> None:
+    """v1r4 positive control for FBA-20b (FBA-R3a), on LABELLED MODEL tables in the t254 base
+    schema (no FB code exists; this proves the oracle, not an implementation): the correct
+    deferred all-three trigger satisfies the oracle for missing/works/other and lets the
+    diagnostic write commit; an IMMEDIATE trigger (refused at INSERT) and a works-only
+    trigger (missing/other commit) each fail it."""
+    from psycopg import sql
+
+    s = sql.Identifier(base.schema)
+    fb.sa.admin(base, sql.SQL(
+        "CREATE TABLE {s}.m05_fb_feedback (feedback_id uuid PRIMARY KEY, category text);"
+        " CREATE TABLE {s}.m05_fb_events (feedback_id uuid REFERENCES {s}.m05_fb_feedback,"
+        " ord int, seq int, kind text, class text, reason text, created_at timestamptz,"
+        " PRIMARY KEY (feedback_id, ord))").format(s=s))
+    ids = {c: str(uuid.uuid4()) for c in ("difficult", "missing", "works", "other")}
+    for category, fid in ids.items():
+        fb.sa.admin(base, sql.SQL("INSERT INTO {}.m05_fb_feedback VALUES (%s, %s)").format(s),
+                    (fid, category))
+
+    def model(refused: list[str], deferral: str) -> None:
+        text = _MODEL_TRIGGER.replace("{deferral}", deferral)
+        fb.sa.admin(base, sql.SQL(text).format(s=s, refused=sql.Literal(refused)))
+
+    def verdicts() -> dict[str, bool]:
+        fb.sa.admin(base, sql.SQL("DELETE FROM {}.m05_fb_events").format(s))
+        diag = fb.event_write_stages(base, ids["difficult"], 1, 1)
+        assert diag["stage"] == "committed", diag
+        return {c: _fba20b_verdict(fb.event_write_stages(base, ids[c], 1, 1))
+                for c in ("missing", "works", "other")}
+
+    three = ["missing", "works", "other"]
+    model(three, "DEFERRABLE INITIALLY DEFERRED")
+    assert verdicts() == {"missing": True, "works": True, "other": True}
+    model(three, "NOT DEFERRABLE")
+    assert verdicts() == {"missing": False, "works": False, "other": False}
+    model(["works"], "DEFERRABLE INITIALLY DEFERRED")
+    assert verdicts() == {"missing": False, "works": True, "other": False}
 
 
 # --- FBA-01 / FBA-02 / FBA-02b: retention matrix -----------------------------------------
@@ -837,34 +928,47 @@ def _subject(view: dict[str, Any], item: uuid.UUID) -> dict[str, Any]:
     return {"item_id": str(item), **{k: view["subject"][k] for k in keys}}
 
 
-@pytest.mark.parametrize("relation", ["item_case", "attempt_verification",
-                                      "verification_appointment", "cutoff_beyond_max",
-                                      "case_version_unknown"])
+# v1r4 (FBA-R2a): each witness makes EXACTLY the named predicates false, asserted on the
+# fixture's own relations (fb.subject_truth) before the signed submission. item_case is
+# isolated (the complete second subject with only item_id replaced); the v1r3 coupled
+# variant stays as an additional row, never the sole witness.
+RELATIONS = {"item_case": {"item_case"},
+             "attempt_verification": {"attempt_verification"},
+             "verification_appointment": {"verification_appointment"},
+             "cutoff": {"cutoff"},
+             "case_version": {"case_version"},
+             "item_case_coupled": {"item_case", "verification_appointment"}}
+
+
+@pytest.mark.parametrize("relation", list(RELATIONS))
 def test_fba19_validly_signed_subject_with_broken_relation(inst: Any, relation: str) -> None:
     """Each token is signed with the lifecycle secret for THIS tenant and staff (it passes
-    every Python check) and names a subject whose relation is false in this schema: the SQL
-    re-check refuses SUBJECT_INVALID and nothing is written (observed from another
-    connection)."""
+    every Python check) and names a subject whose false predicates are exactly
+    RELATIONS[relation] in this schema: the SQL re-check refuses SUBJECT_INVALID and nothing
+    is written (observed from another connection)."""
     import el2_support as e2
 
     sid = fb.staff(inst, "act")
     _, item, _ = fb.el_item(inst)
-    ref2, item2, vid2 = fb.el_item(inst)                  # a second appointment and case
+    _, item2, vid2 = fb.el_item(inst)                     # a second appointment and case
     view, view2 = fb.view_v2(inst, item), fb.view_v2(inst, item2)
-    good, other_subject = _subject(view, item), _subject(view2, item2)
-    bad = dict(good)
+    good, second = _subject(view, item), _subject(view2, item2)
+    assert fb.subject_truth(inst, good) == dict.fromkeys(fb.SUBJECT_PREDICATES, True)
     if relation == "item_case":
-        bad["case_id"] = other_subject["case_id"]
+        bad = {**second, "item_id": good["item_id"]}
+    elif relation == "item_case_coupled":
+        bad = {**good, "case_id": second["case_id"]}
     elif relation == "attempt_verification":
-        bad["attempt_id"] = other_subject["attempt_id"]
+        bad = {**good, "attempt_id": second["attempt_id"]}
     elif relation == "verification_appointment":
-        bad["verification_id"] = vid2
-        bad["attempt_id"] = str(e2.attempts(inst, vid2)[0][0])
-    elif relation == "cutoff_beyond_max":
-        bad["note_cutoff_seq"] = good["note_cutoff_seq"] + 1
+        bad = {**good, "verification_id": vid2,
+               "attempt_id": str(e2.attempts(inst, vid2)[0][0])}
+    elif relation == "cutoff":
+        bad = {**good, "note_cutoff_seq": good["note_cutoff_seq"] + 1}
     else:
-        bad["case_version"] = good["case_version"] + 7
-    assert bad != good
+        bad = {**good, "case_version": good["case_version"] + 7}
+    truth = fb.subject_truth(inst, bad)
+    assert {k for k, v in truth.items() if not v} == RELATIONS[relation], truth
     fb.refused("SUBJECT_INVALID",
                lambda: submit(inst, sid, fb.body("wrong", token=_signed(inst, sid, **bad))))
     assert fb.n_feedback(inst) == 0 and fb.n_events(inst) == 0
@@ -962,9 +1066,13 @@ def test_fba20_retention_check_refuses_references_on_non_diagnostic(inst: Any) -
     assert fb.n_feedback(inst) == accepted
 
 
-def test_fba20b_deferred_trigger_refuses_events_of_non_diagnostic_at_commit(inst: Any) -> None:
-    import psycopg
-
+@pytest.mark.parametrize("category", ["missing", "works", "other"])
+def test_fba20b_deferred_trigger_refuses_events_of_non_diagnostic_at_commit(
+        inst: Any, category: str) -> None:
+    """v1r4 (FBA-R3a): per non-diagnostic category, a direct event write whose INSERT
+    SUCCEEDS inside the transaction (the row is visible there) and is refused AT COMMIT with
+    the pinned deferred-trigger failure (SQLSTATE 23514, message naming non-diagnostic), then
+    zero events from a separate connection. The diagnostic control in the same row commits."""
     sid = fb.staff(inst, "act")
     _, item, _ = fb.el_item(inst)
     _, token = render(inst, sid, item)
@@ -974,12 +1082,15 @@ def test_fba20b_deferred_trigger_refuses_events_of_non_diagnostic_at_commit(inst
     have = len(existing)
     assert 1 <= have < 5
     # valid control commits (key (feedback_id, ord); seq repeats an existing real note's seq)
-    fb.insert_event_in_tx(inst, diag["feedback_id"], have + 1, existing[0]["seq"])
+    control = fb.event_write_stages(inst, diag["feedback_id"], have + 1, existing[0]["seq"])
+    assert control == {"inserted": True, "visible_in_tx": 1, "stage": "committed",
+                       "sqlstate": None, "message": None}, control
     assert len(fb.events(inst, diag["feedback_id"])) == have + 1
-    submit(inst, sid, fb.body("works"))
-    (plain,) = fb.feedback(inst, "category = 'works'")
-    with pytest.raises(psycopg.Error):
-        fb.insert_event_in_tx(inst, plain["feedback_id"], 1, 1)
+    submit(inst, sid, fb.body(category, "note" if category == "other" else None))
+    (plain,) = fb.feedback(inst, "category = %s", (category,))
+    got = fb.event_write_stages(inst, plain["feedback_id"], 1, existing[0]["seq"])
+    assert (got["inserted"], got["visible_in_tx"], got["stage"]) == (True, 1, "commit"), got
+    assert got["sqlstate"] == "23514" and "non-diagnostic" in str(got["message"]), got
     assert fb.events(inst, plain["feedback_id"]) == []
 
 

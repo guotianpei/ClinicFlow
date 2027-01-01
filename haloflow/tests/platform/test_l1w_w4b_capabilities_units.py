@@ -38,7 +38,7 @@ APPLY = "m05.followup.apply"
 APPEND = "m02.observation.append"
 SUPERVISE = "m05.followup.supervise"
 ADMIN = "m01.staff.admin"
-# B11 FB-A (plan v1r2 section 4.1): feedback submission for every effective tier (read, or
+# B11 FB-A (plan v1r4 section 4.1): feedback submission for every effective tier (read, or
 # the supervisor / clinic_admin role, including role-only principals); the manager read for
 # clinic_admin. act without read stays an empty tier. No follow-up capability is added.
 FB_SUBMIT = "m05.feedback.submit"
@@ -193,7 +193,7 @@ def test_r01_admin_only_standing_is_route_specific() -> None:
     ("sup-act", True), ("sup-only", True), ("admin-only", True), ("admin-act", True),
     ("everything", True)])
 def test_fba14_feedback_submit_route_per_standing(case: str, allowed: bool) -> None:
-    # B11 FB-A plan v1r2 section 4.1: role-only principals submit; act-without-read and an
+    # B11 FB-A plan v1r4 section 4.1: role-only principals submit; act-without-read and an
     # unassigned principal do not; submission never needs follow-up read.
     from haloflow.platform.capabilities import capabilities_for, route_capabilities
 

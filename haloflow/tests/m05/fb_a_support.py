@@ -2,7 +2,7 @@
 eligibility cases seeded through the existing E1/E2/E3a paths, and the feedback service on a
 composed tenant runtime. SYNTHETIC ONLY.
 
-Contract: Work Session 2026-12-29 `claude_b11-feedback-architecture-test-plan-v1r2-2026-12-31.md`
+Contract: Work Session 2026-12-29 `claude_b11-feedback-architecture-test-plan-v1r4-2027-01-01.md`
 (sections 1, 2, 4.1, 5, 6). Baseline main 0bc16a3.
 
 PINNED INTERFACE (beyond `haloflow.m05.feedback` as pinned in test_fb_a_units.py):
@@ -403,17 +403,59 @@ def clone_feedback(inst: Any, feedback_id: Any, **override: Any) -> None:
         (json.dumps(patch, default=str), feedback_id))
 
 
-def insert_event_in_tx(inst: Any, feedback_id: Any, ord_: int, seq: int) -> None:
-    """FIXTURE: one m05_fb_events row in ONE explicit transaction (admin connection); the
-    deferred constraint trigger decides at COMMIT, so a refusal surfaces from the commit."""
+def event_write_stages(inst: Any, feedback_id: Any, ord_: int, seq: int) -> dict[str, Any]:
+    """FIXTURE (v1r4, FBA-R3a): one m05_fb_events row in ONE explicit transaction (admin
+    connection), with the stages observed separately:
+    inserted      - the INSERT statement itself succeeded;
+    visible_in_tx - rows for (feedback_id, ord) seen INSIDE the transaction after the INSERT;
+    stage         - "insert" (refused at the INSERT), "commit" (refused at COMMIT: the
+                    deferred trigger) or "committed";
+    sqlstate / message of the refusal (None when committed)."""
     import psycopg
 
     s = sql.Identifier(inst.schema)
-    with psycopg.connect(inst.ids.admin) as conn, conn.transaction():
-        conn.execute(sql.SQL(
-            "INSERT INTO {}.m05_fb_events (feedback_id, ord, seq, kind, class, reason,"
-            " created_at) VALUES (%s, %s, %s, 'note_only', NULL, 'coverage_inactive',"
-            " clock_timestamp())").format(s), (feedback_id, ord_, seq))
+    out: dict[str, Any] = {"inserted": False, "visible_in_tx": 0, "stage": "insert",
+                           "sqlstate": None, "message": None}
+    with psycopg.connect(inst.ids.admin) as conn:          # autocommit off: one transaction
+        try:
+            conn.execute(sql.SQL(
+                "INSERT INTO {}.m05_fb_events (feedback_id, ord, seq, kind, class, reason,"
+                " created_at) VALUES (%s, %s, %s, 'note_only', NULL, 'coverage_inactive',"
+                " clock_timestamp())").format(s), (feedback_id, ord_, seq))
+        except psycopg.Error as error:
+            conn.rollback()
+            return {**out, "sqlstate": error.sqlstate, "message": str(error)}
+        out["inserted"] = True
+        row = conn.execute(sql.SQL("SELECT count(*) FROM {}.m05_fb_events WHERE feedback_id"
+                                   " = %s AND ord = %s").format(s), (feedback_id, ord_)).fetchone()
+        out["visible_in_tx"] = int(row[0]) if row else 0
+        try:
+            conn.commit()
+        except psycopg.Error as error:
+            return {**out, "stage": "commit", "sqlstate": error.sqlstate, "message": str(error)}
+    return {**out, "stage": "committed"}
+
+
+SUBJECT_PREDICATES: Final = ("item_case", "attempt_verification", "verification_appointment",
+                             "case_version", "cutoff")
+
+
+def subject_truth(inst: Any, subject: dict[str, Any]) -> dict[str, bool]:
+    """FIXTURE oracle (v1r4, FBA-R2a; Codex's probe query): each subject relation evaluated on
+    the fixture's own eligibility rows (admin connection), independent of any FB code."""
+    s = sql.Identifier(inst.schema)
+    got = sa.admin(inst, sql.SQL(
+        "SELECT c.item_id::text = %s, a.verification_id::text = %s,"
+        " v.appointment_ref = c.appointment_ref, %s <= c.case_version,"
+        " %s <= (SELECT max(n.seq) FROM {s}.m05_el_case_notes n WHERE n.case_id = c.case_id)"
+        " FROM {s}.m05_el_cases c CROSS JOIN {s}.m05_el_verifications v"
+        " CROSS JOIN {s}.m05_el_attempts a"
+        " WHERE c.case_id = %s AND v.verification_id = %s AND a.attempt_id = %s").format(s=s),
+        (subject["item_id"], subject["verification_id"], subject["case_version"],
+         subject["note_cutoff_seq"], subject["case_id"], subject["verification_id"],
+         subject["attempt_id"]))
+    assert len(got) == 1, got
+    return dict(zip(SUBJECT_PREDICATES, (bool(v) for v in got[0]), strict=True))
 
 
 def all_fb_text(inst: Any) -> str:

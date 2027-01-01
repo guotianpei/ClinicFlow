@@ -3,13 +3,13 @@
 Governing records (Shared Workspace, `Work Session 2026-12-29/`):
 - business design `codex_B11_Feedback_Business_Design_2026-12-31.md` (D1-D7, Rachel confirmed)
 - owner decision `claude_owner-decision-b11-review-clock-2026-12-31.md` (Q-B11-1, Q-B11-2)
-- contract `claude_b11-feedback-architecture-test-plan-v1r2-2026-12-31.md` (sections 1, 2, 5.0)
+- contract `claude_b11-feedback-architecture-test-plan-v1r4-2027-01-01.md` (sections 1, 2, 5.0)
 Baseline main 0bc16a3. Synthetic only.
 
 Red class: A (absence). Every row imports `haloflow.m05.feedback` in its own body, so at the
 baseline it fails there with ModuleNotFoundError at the documented entry point.
 
-PINNED INTERFACE `haloflow.m05.feedback` (contract v1r2):
+PINNED INTERFACE `haloflow.m05.feedback` (contract v1r4):
   CATEGORIES = ("wrong", "difficult", "automate", "missing", "works", "other")
   DIAGNOSTIC = frozenset({"wrong", "difficult", "automate"})
   ENTRY_POINTS = ("header", "contextual")

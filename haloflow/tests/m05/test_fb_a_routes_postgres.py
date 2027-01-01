@@ -1,6 +1,6 @@
 """B11 FB-A route rows through the REAL synthetic ASGI app (RED BY DESIGN).
 
-Contract v1r2 sections 4.3 and 5.0 steps 1-2, rows FBA-14 (route), FBA-16 (route 404) and the
+Contract v1r4 sections 4.3 and 5.0 steps 1-2, rows FBA-14 (route), FBA-16 (route 404) and the
 route error mapping. Same harness as test_el3b_routes_postgres: the actual
 `create_synthetic_app` (Host, Origin, media type, CSRF guards) over a TEST lifecycle whose
 services are the real FB tenant runtime (fb_a_support.FbInstall, t260).
