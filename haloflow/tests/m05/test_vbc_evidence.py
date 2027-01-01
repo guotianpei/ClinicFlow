@@ -91,7 +91,9 @@ SPEC_HOST = "api.preview.platform.athenahealth.com"
 SPEC_SCHEMA = "haloflow.vbc.capability_evidence/3"
 SPEC_RECORD_SCHEMA = "haloflow.vbc.observations/1"
 SPEC_PRODUCER = "haloflow.m05.vbc_evidence_run/1"
-DEFERRED = ("can_send_correlation", "can_read_correlation")
+#: CP-K (plan cpk v1r2 section 5): the correlation capabilities are no longer deferred; their
+#: predicates and rows live in test_vbc_correlation.py. Only the NOT_PROBED rows stay here.
+CORRELATION = ("can_send_correlation", "can_read_correlation")
 
 ALL_FALSE = Capabilities(slot_ref_becomes_appointment_ref=False, can_send_correlation=False,
                          can_read_correlation=False, conflict_signal="generic",
@@ -664,26 +666,11 @@ def test_a14_positive_proof_switches_only_its_flag(name: str) -> None:
 
 
 CORR_PROOF = [("book", 2), ("readback", 3)]
-DEFERRED_REFUSED: list[tuple[str, str, list[tuple[str, int]]]] = [
-    ("confirmed with a real marker proof", "CONFIRMED", CORR_PROOF),
-    ("confirmed list proof", "CONFIRMED", [("book", 2), ("readback", 3), ("list", 4)]),
-    ("not confirmed with references", "NOT_CONFIRMED", CORR_PROOF),
-    ("not confirmed without references", "NOT_CONFIRMED", []),
-]
+# CP-K: test_a14_correlation_capabilities_deferred (DEFERRED_REFUSED) is removed; replaced by
+# K-1..K-19 in test_vbc_correlation.py (plan cpk v1r2 section 5).
 
 
-@pytest.mark.parametrize("cap", DEFERRED)
-@pytest.mark.parametrize("label,result,roles", DEFERRED_REFUSED,
-                         ids=[c[0] for c in DEFERRED_REFUSED])
-def test_a14_correlation_capabilities_deferred(cap: str, label: str, result: str,
-                                               roles: list[tuple[str, int]]) -> None:
-    # The fixture DOES send a bookingnote marker and read it back (seq 2..4): even a real marker
-    # cannot enable correlation at CP-A (plan 3.0 I5; Codex 9948424e V2-R2 scope simplification).
-    ls = build_record()
-    refused("DEFERRED", lambda: load(evidence(ls, [claim(ls, cap, result, roles)]), ls))
-
-
-@pytest.mark.parametrize("cap", DEFERRED)
+@pytest.mark.parametrize("cap", CORRELATION)
 def test_a14_correlation_not_probed_loads_and_stays_off(cap: str) -> None:
     ls = build_record()
     ev = load(evidence(ls, [claim(ls, cap, "NOT_PROBED")]), ls)
@@ -691,7 +678,7 @@ def test_a14_correlation_not_probed_loads_and_stays_off(cap: str) -> None:
     assert ev.capabilities() == ALL_FALSE
 
 
-@pytest.mark.parametrize("cap", DEFERRED)
+@pytest.mark.parametrize("cap", CORRELATION)
 def test_a14_correlation_not_probed_with_reference_refused(cap: str) -> None:
     ls = build_record()
     refused("ROLES", lambda: load(evidence(ls, [claim(ls, cap, "NOT_PROBED", [("book", 2)])]),
@@ -712,13 +699,13 @@ def test_a14_ordinary_field_alias_cannot_be_declared(alias: str) -> None:
         correlation_param=alias, correlation_field=alias), ls))
 
 
-def test_a14_capabilities_never_report_deferred_or_hold() -> None:
-    # Even an evidence object constructed directly with every name enabled reports correlation
-    # and hold off: only the two CP-A predicates can switch a flag.
+def test_a14_capabilities_never_report_hold() -> None:
+    # CP-K amendment (K-22): a directly constructed object reports the correlation flags it
+    # holds; hold stays off whatever is enabled.
     ev = CapabilityEvidence(run_id=RUN, practice_id=PRACTICE, mode="provider",
-                            enabled=frozenset({*ENABLEABLE, *DEFERRED, "supports_hold"}),
+                            enabled=frozenset({*ENABLEABLE, *CORRELATION, "supports_hold"}),
                             mappings=())
-    assert ev.capabilities() == Capabilities(True, False, False, "distinct", False)
+    assert ev.capabilities() == Capabilities(True, True, True, "distinct", False)
 
 
 def test_a14_object_body_form_accepted() -> None:

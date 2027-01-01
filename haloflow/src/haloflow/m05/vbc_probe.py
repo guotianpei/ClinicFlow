@@ -156,14 +156,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Final
+from typing import ClassVar, Final
 
 import httpx
 
 __all__ = [
     "CANCEL_INTENT_KIND", "CANCEL_OUTCOMES", "CANCEL_RESULT_KIND", "CANCEL_STATES",
-    "UNCERTAIN_CANCEL_STATES", "ID_PATTERN", "MASKED_ID_KEYS", "MASKED_ID_VALUE", "MAX_PAGES",
-    "MAX_WINDOW_DAYS", "OUTCOMES",
+    "UNCERTAIN_CANCEL_STATES", "ID_PATTERN", "MARKER_PATTERN", "MASKED_ID_KEYS",
+    "MASKED_ID_VALUE", "MAX_PAGES", "MAX_WINDOW_DAYS", "NOTE_KEYS", "OUTCOMES", "SEND_PARAM",
     "PAGE_SIZE", "PREVIEW_HOST", "READBACK_KEYS", "REDACTED_KEYS", "REDACTED_VALUE",
     "RESERVED_PATH_WORDS",
     "REFUSAL_REASONS", "WRITE_EXCEPTION_ENV", "WRITE_EXCEPTION_VALUE", "BookProbe", "ProbeConfig",
@@ -197,6 +197,14 @@ REDACTED_VALUE: Final = "[REDACTED]"
 MASKED_ID_KEYS: Final = frozenset({"patientid", "patient_id", "enterpriseid"})
 MASKED_ID_VALUE: Final = "[MASKED]"
 
+#: CP-K (plan cpk v1r2 3.1): the producer-owned correlation marker, the one booking parameter
+#: that carries it, and the note keys whose values are private in every shareable output
+#: (compared case-insensitively at any depth). NOTE_KEYS is a privacy set kept separate from
+#: REDACTED_KEYS so the gate's READ_FIELDS stays disjoint from the redacted keys.
+MARKER_PATTERN: Final = re.compile(r"\Ahfk-[0-9a-f]{24}\Z")
+SEND_PARAM: Final = "bookingnote"
+NOTE_KEYS: Final = frozenset({"bookingnote"})
+
 #: Record attribute -> read-back key (see the module docstring for host, practice and start).
 #: "appointment_id" is the ledger RESULT appointment id, not a `ProvenanceRecord` field.
 READBACK_KEYS: Final[Mapping[str, str]] = {
@@ -212,7 +220,7 @@ READBACK_KEYS: Final[Mapping[str, str]] = {
 REFUSAL_REASONS: Final = frozenset({
     "HOST", "PRACTICE", "PATIENT", "ID", "WINDOW", "PAGE_LIMIT", "PAGE_SIZE", "READ_ONLY",
     "WRITE_EXCEPTION", "UNRECONCILED", "RESULT_UNKNOWN", "NO_RECORD", "NO_RESULT", "READBACK",
-    "MISMATCH", "LEDGER", "CANCEL_UNKNOWN",
+    "MISMATCH", "LEDGER", "CANCEL_UNKNOWN", "MARKER",
 })
 
 #: Ledger result outcomes of a BOOKING (a cancellation never writes a booking result).
@@ -262,6 +270,16 @@ class ProvenanceRecord:
     provider_id: str
     appointment_type_id: str
     expected_status: str
+    #: CP-K: the marker the booking sent, or None. Deliberately NOT a dataclass field: the
+    #: ledger line of an unmarked record stays byte-identical (`asdict` of the ten fields) and
+    #: the key is written only when a marker exists. Set via `_with_marker`.
+    correlation_marker: ClassVar[str | None] = None
+
+
+def _with_marker(record: ProvenanceRecord, marker: str | None) -> ProvenanceRecord:
+    if marker is not None:
+        object.__setattr__(record, "correlation_marker", marker)
+    return record
 
 
 @dataclass(frozen=True)
@@ -274,11 +292,14 @@ class BookProbe:
     provider_id: str
     appointment_type_id: str
     expected_status: str
+    #: CP-K: a producer-generated marker sent as `SEND_PARAM`; None sends today's form.
+    correlation_marker: str | None = None
 
 
 _INTENT_KIND: Final = "intent"
 _RESULT_KIND: Final = "result"
 _RECORD_FIELDS: Final = tuple(f.name for f in dataclasses.fields(ProvenanceRecord))
+_MARKER_KEY: Final = "correlation_marker"
 
 
 @dataclass
@@ -329,6 +350,11 @@ def _parse_ledger(text: str) -> _LedgerView:
         op = _str_field(entry, "operation_id")
         if kind == _INTENT_KIND:
             record = ProvenanceRecord(**{name: _str_field(entry, name) for name in _RECORD_FIELDS})
+            if _MARKER_KEY in entry:  # optional, but strict when present (null is malformed)
+                marker = entry[_MARKER_KEY]
+                if not isinstance(marker, str) or MARKER_PATTERN.fullmatch(marker) is None:
+                    raise ValueError("ledger intent correlation_marker is malformed")
+                _with_marker(record, marker)
             view.intents.setdefault(op, record)
         elif kind == _RESULT_KIND:
             appt = entry.get("appointment_id")
@@ -378,7 +404,10 @@ class ProvenanceLedger:
         return _parse_ledger(self._path.read_text(encoding="utf-8"))
 
     def append_intent(self, record: ProvenanceRecord) -> None:
-        self._append({"kind": _INTENT_KIND, **dataclasses.asdict(record)})
+        entry: dict[str, object] = {"kind": _INTENT_KIND, **dataclasses.asdict(record)}
+        if record.correlation_marker is not None:
+            entry[_MARKER_KEY] = record.correlation_marker
+        self._append(entry)
 
     def append_result(self, operation_id: str, appointment_id: str | None, outcome: str) -> None:
         if outcome not in OUTCOMES:
@@ -521,7 +550,7 @@ class ProbeRunner:
             for key, item in value.items():
                 lowered = key.lower() if isinstance(key, str) else ""
                 out_key = self._mask_string(str(key))
-                if lowered in REDACTED_KEYS:
+                if lowered in REDACTED_KEYS or lowered in NOTE_KEYS:
                     masked[out_key] = REDACTED_VALUE
                 elif lowered in MASKED_ID_KEYS:
                     masked[out_key] = MASKED_ID_VALUE
@@ -732,6 +761,10 @@ class ProbeRunner:
         self._check_patient(probe.patient_id)
         if not isinstance(probe.operation_id, str) or not probe.operation_id:
             raise ProbeRefused("ID")
+        marker = probe.correlation_marker
+        if marker is not None and (not isinstance(marker, str)
+                                   or MARKER_PATTERN.fullmatch(marker) is None):
+            raise ProbeRefused("MARKER")
         view = self._view()
         if probe.operation_id in view.intents:
             raise ProbeRefused("ID")  # an operation id is never reused
@@ -749,6 +782,7 @@ class ProbeRunner:
             provider_id=probe.provider_id, appointment_type_id=probe.appointment_type_id,
             expected_status=probe.expected_status,
         )
+        _with_marker(record, marker)
         try:
             self._ledger.append_intent(record)
         except Exception as exc:
@@ -756,6 +790,8 @@ class ProbeRunner:
         url = self._url(practice, "appointments", probe.slot_id)
         form = {"patientid": probe.patient_id, "departmentid": probe.department_id,
                 "appointmenttypeid": probe.appointment_type_id}
+        if marker is not None:
+            form[SEND_PARAM] = marker
         response: httpx.Response | None
         try:
             response = self._put(url, data=form)
