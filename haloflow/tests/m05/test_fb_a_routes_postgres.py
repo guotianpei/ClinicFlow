@@ -168,7 +168,9 @@ def test_fba14r_csrf_missing_403_service_not_called(inst: Any) -> None:
     assert got.status == 403 and calls == 0 and fb.n_feedback(inst) == 0
 
 
-@pytest.mark.parametrize("target", [ROUTE, f"{ROUTE}/{uuid.uuid4()}"])
+# green correction (CI 53203809271, xdist): a fixed v4 id, so every worker collects the same
+# node id (was f"{ROUTE}/{uuid.uuid4()}", random per process)
+@pytest.mark.parametrize("target", [ROUTE, f"{ROUTE}/5b0f3c2e-8d7a-4e61-9b2f-3c4d5e6f7a81"])
 def test_fba14r_no_staff_read_route(inst: Any, target: str) -> None:
     sid = fb.staff(inst, "everything")
     got, _ = _call(inst, sid, "GET", target)

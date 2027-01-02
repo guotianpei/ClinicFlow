@@ -151,7 +151,9 @@ def test_fba11_missing_key_is_malformed(missing: str) -> None:
 @pytest.mark.parametrize(("field", "value"), [
     ("category", "bug"), ("category", "Works"), ("entry_point", "footer"),
     ("screen", "free text about Jane Doe"), ("screen", "el_item_view "),
-    ("submission_key", "not-a-uuid"), ("submission_key", str(uuid.uuid4()).upper()),
+    # green correction (CI 53203809271, xdist): a fixed uppercase v4 literal, so every
+    # worker collects the same node id (was str(uuid.uuid4()).upper(), random per process)
+    ("submission_key", "not-a-uuid"), ("submission_key", "2FE77F68-C24F-4701-B9F4-805B37CCCBC1"),
     ("submission_key", "00000000-0000-1000-8000-000000000001"),  # not version 4
     ("comment", 12), ("category", None)])
 def test_fba11b_closed_values(field: str, value: Any) -> None:
