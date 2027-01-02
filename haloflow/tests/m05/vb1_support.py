@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -310,16 +311,41 @@ class DbGateways:
     def __init__(self, inst: Any) -> None:
         self.inst = inst
         self.calls: list[str] = []
+        self._threads: set[threading.Event] = set()
 
     async def call(self, gateway: str, command: dict[str, Any]) -> dict[str, Any]:
         import asyncio
 
         self.calls.append(gateway)
-        out = await asyncio.to_thread(gw, self.inst, gateway.removeprefix("m05_vb_"), command)
+        done = threading.Event()
+        self._threads.add(done)
+
+        def work() -> dict[str, Any]:
+            try:
+                return gw(self.inst, gateway.removeprefix("m05_vb_"), command)
+            finally:
+                done.set()
+
+        out = await asyncio.to_thread(work)
         if out["outcome"] != "success":
             raise GatewayError(out.get("sqlstate"), out.get("message"))
         value = out["value"]
         return value if isinstance(value, dict) else {"value": value}
+
+    async def drain(self, timeout: float = 30.0) -> int:
+        """Wait until every gateway call this port started has finished in its thread, and
+        return how many were still running. Cancelling an awaiting coroutine (e.g. the R8
+        `wait_for` deadline cancelling a B1 poll) does NOT stop its thread: the committed-call
+        transaction keeps its session lock until the thread returns, and a following null-target
+        R (`FOR UPDATE ... SKIP LOCKED`) would skip that session. Rows that act on the DB right
+        after such a reply drain first, so they do not race that leftover transaction."""
+        import asyncio
+
+        pending = [e for e in self._threads if not e.is_set()]
+        ok = await asyncio.to_thread(lambda: all(e.wait(timeout) for e in pending))
+        assert ok, f"{len(pending)} gateway call(s) still running after {timeout} s"
+        self._threads = {e for e in self._threads if not e.is_set()}
+        return len(pending)
 
 
 #: bounded absence window for the R4 contention proof: the loser's path from "entry" to

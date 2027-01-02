@@ -14,6 +14,7 @@ CP0 classification: every row is SKELETON-BLOCKED; deciding assertions are the s
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 
 import pytest
@@ -269,8 +270,14 @@ def test_vb1_t38_unexpired_lease_blocks_recovery(install: v.VB1Install, sim: Any
         task = asyncio.create_task(book(w1, sid, o))
         await pauses.reached("after_written")
         claimed = await v.recovery(install, sim, clock).recover_once()
-        dup = await book(v.service(install, sim, clock, "w2"), sid, o)
+        w2 = v.service(install, sim, clock, "w2")
+        dup = await book(w2, sid, o)
+        # the R8 deadline may cancel w2's last B1 poll mid-call; its thread still holds the
+        # session lock and the R below would SKIP it (CI 53059474676 flake): wait it out first
+        await w2.gateways.drain()
         task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
         _expire(clock)
         await v.recovery(install, sim, clock).recover_once()
         return claimed, dup, sid
