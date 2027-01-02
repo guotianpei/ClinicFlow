@@ -245,8 +245,37 @@ def _unreachable_env(env: dict[str, str], pg: s.PgCluster) -> dict[str, str]:
     import psycopg
 
     parts = psycopg.conninfo.conninfo_to_dict(env["HALOFLOW_SYNTHETIC_ADMIN_DSN"])
-    parts["port"] = str(w.free_port())
+    # The cluster listens on a unix socket only (port 50000-59999, no TCP), so a free TCP port
+    # can equal the cluster's own port and the "unreachable" DSN would reach it (CI 53182268198,
+    # reach test-ci a: health exited 3 with the real counts). Exclude the cluster's port and
+    # any port whose socket file exists in the DSN's socket directory.
+    sock_dir = Path(str(parts.get("host", pg.sock)))
+    while True:
+        port = w.free_port()
+        if port != pg.port and not (sock_dir / f".s.PGSQL.{port}").exists():
+            break
+    parts["port"] = str(port)
     return {**env, "HALOFLOW_SYNTHETIC_ADMIN_DSN": psycopg.conninfo.make_conninfo(**parts)}
+
+
+def test_cpo_o5_unreachable_port_is_never_the_clusters_own(tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """The O5/O7 unreachable DSN never names the cluster's own unix-socket port, nor a port
+    whose socket file exists in the DSN's socket directory (CI 53182268198)."""
+    from types import SimpleNamespace
+
+    sock = tmp_path / "s"
+    sock.mkdir()
+    (sock / ".s.PGSQL.51002").touch()
+    offered = iter([51001, 51002, 51003])
+    monkeypatch.setattr(w, "free_port", lambda: next(offered))
+    pg = SimpleNamespace(port=51001, sock=sock)
+    env = {"HALOFLOW_SYNTHETIC_ADMIN_DSN": f"host={sock} port=51001 user=postgres dbname=x"}
+    got = _unreachable_env(env, pg)  # type: ignore[arg-type]
+    import psycopg
+
+    parts = psycopg.conninfo.conninfo_to_dict(got["HALOFLOW_SYNTHETIC_ADMIN_DSN"])
+    assert parts["port"] == "51003" and parts["host"] == str(sock)
 
 
 def _health(env: dict[str, str]) -> tuple[int, dict[str, Any]]:

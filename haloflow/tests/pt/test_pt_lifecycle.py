@@ -31,8 +31,12 @@ def test_pause():
     admin = os.environ["HALOFLOW_TEST_DATABASE_URL"].rsplit("/", 1)[0] + "/postgres"
     with psycopg.connect(admin) as conn:
         token = conn.execute("SELECT token FROM pt_owner").fetchone()[0]
-    with open(os.path.join(gate, f"started.{worker}"), "w") as handle:
+    # published atomically (temp + os.replace): the rows read started.* as soon as two exist,
+    # and a plain open()+dump can be observed empty (main CI 53229668630, JSONDecodeError)
+    tmp = os.path.join(gate, f".started.{worker}.tmp")
+    with open(tmp, "w") as handle:
         json.dump({"worker": worker, "sysid": sysid, "token": token}, handle)
+    os.replace(tmp, os.path.join(gate, f"started.{worker}"))
     deadline = time.monotonic() + 120
     while not os.path.exists(os.path.join(gate, "release")):
         assert time.monotonic() < deadline, "gate never released"
