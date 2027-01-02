@@ -68,8 +68,9 @@ EDITS: tuple[tuple[str, str, Path, str, str], ...] = (
      '    "act": frozenset({_PREPARE, _APPLY, _APPEND}),\n',
      '    "act": frozenset({_PREPARE, _APPLY, _APPEND, _SUPERVISE}),\n'),
     ("CP-ADMINREAD", "admin added to the read row", CAPS,
-     '    "read": frozenset({_READ, _NOTE_READ, _DISPLAY}),\n',
-     '    "read": frozenset({_READ, _NOTE_READ, _DISPLAY, _ADMIN}),\n'),
+     # B11 FB-A: the read row also grants m05.feedback.submit (contract v1r4 section 4.1)
+     '    "read": frozenset({_READ, _NOTE_READ, _DISPLAY, _FB_SUBMIT}),\n',
+     '    "read": frozenset({_READ, _NOTE_READ, _DISPLAY, _FB_SUBMIT, _ADMIN}),\n'),
     ("CP-ACTNOREAD", "act granted without read", CAPS,
      '        if "act" in standing.access:\n            granted |= CAPABILITY_MATRIX["act"]\n',
      '    if "act" in standing.access:\n        granted |= CAPABILITY_MATRIX["act"]\n'),
