@@ -1000,11 +1000,26 @@ TRACE: dict[str, list[str]] = {
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_capabilities_for_each_standing[unknown]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_supervisor_without_act_cannot_act_or_resolve",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_admin_only_standing_is_route_specific",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[unknown-False]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[inactive-with-everything-False]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[active-nothing-False]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[act-without-read-False]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[read-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[act-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[sup-no-act-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[sup-act-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[sup-only-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[admin-only-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[admin-act-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[everything-True]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_admin_only_submits_without_follow_up_read",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_manager_read_is_clinic_admin_only",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_display_prefers_the_read_alternative_when_both_are_held",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[act]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[admin]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[display]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[fax_read]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[feedback_submit]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[get]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[history]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_capabilities_with_everything_held[list]",  # noqa: E501
@@ -1022,6 +1037,7 @@ TRACE: dict[str, list[str]] = {
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[admin]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[display]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[fax_read]",  # noqa: E501
+        "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[feedback_submit]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[get]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[history]",  # noqa: E501
         "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_route_denied_when_one_capability_is_missing[list]",  # noqa: E501

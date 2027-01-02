@@ -25,6 +25,7 @@
   "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_write_routes_carry_read_and_held_supervise[sup-act]"
  ],
  "CP-DROPROW": [
+  "tests/platform/test_l1w_w4b_capabilities_units.py::test_fba14_feedback_submit_route_per_standing[sup-only-True]",
   "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_capabilities_for_each_standing[everything]",
   "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_capabilities_for_each_standing[sup-act]",
   "tests/platform/test_l1w_w4b_capabilities_units.py::test_r01_capabilities_for_each_standing[sup-no-act]",

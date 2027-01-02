@@ -180,8 +180,11 @@ def test_b3b_r7u_route_inventory_is_closed() -> None:
     import ob5_support as b5
 
     # Eligibility E3b (Codex Q-T2b): plus exactly the two staff routes in bb.E3B_ROUTES.
+    # B11 FB-A (contract v1r4 4.3, additive; declared affected test): plus the feedback route,
+    # POST (404 unless services.feedback is set) and GET (always 404, no staff read route).
+    fb_routes = (("POST", "/synthetic/v1/feedback"), ("GET", "/synthetic/v1/feedback"))
     want = {(m, p) for m, p in (*bb.ROUTES.values(), *b4.UI_ROUTES.values(),
-                                *b5.B5_ROUTES.values(), *bb.E3B_ROUTES.values())}
+                                *b5.B5_ROUTES.values(), *bb.E3B_ROUTES.values(), *fb_routes)}
     assert served == want, f"route inventory differs: missing {sorted(want - served)}," \
         f" extra {sorted(served - want)}"
     assert (app.docs_url, app.redoc_url, app.openapi_url) == (None, None, None)

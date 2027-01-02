@@ -47,7 +47,9 @@ TARGETS = {"default": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_p
            "voice": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_voice.py",
            # vbc G-WIRE/G-OPS CP-H: the voice-vbc install profile (target 254)
            "voice-vbc": HALOFLOW / "src" / "haloflow" / "synthetic"
-           / "installed_profile_voice_vbc.py"}
+           / "installed_profile_voice_vbc.py",
+           # B11 FB-A: the fb install profile (target 260)
+           "fb": HALOFLOW / "src" / "haloflow" / "synthetic" / "installed_profile_fb.py"}
 from haloflow.synthetic.profiles import TARGETS as REGISTRY_TARGET  # noqa: E402
 PROFILE = ["default"]
 COMPLETION_POINTS = {

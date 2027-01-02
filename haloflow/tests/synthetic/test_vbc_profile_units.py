@@ -63,9 +63,10 @@ def test_vbc_u_profile_voice_vbc_registered() -> None:
     eligibility package. Every earlier profile keeps its target."""
     p = _m("profiles")
     assert p.VOICE_VBC == VOICE_VBC
-    assert p.PROFILES == ("default", "eligibility", "fax", "voice", VOICE_VBC)
+    # B11 FB-A (contract v1r4 section 6, additive; declared affected test): gains fb (260)
+    assert p.PROFILES == ("default", "eligibility", "fax", "voice", VOICE_VBC, "fb")
     assert p.TARGETS == {"default": 97, "eligibility": 135, "fax": 153, "voice": 238,
-                         VOICE_VBC: 254}
+                         VOICE_VBC: 254, "fb": 260}
     assert p.valid(VOICE_VBC) == VOICE_VBC
     assert p.has_eligibility(VOICE_VBC) is True
     assert p.schedulers(VOICE_VBC) == p.schedulers("voice")

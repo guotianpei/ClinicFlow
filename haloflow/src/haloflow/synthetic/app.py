@@ -24,6 +24,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from haloflow.synthetic.feedback_routes import install_feedback_routes
 from haloflow.synthetic.gate import LocalGate, allowed_hosts
 from haloflow.synthetic.labels import EXCEPTION_HANDLERS, labelled
 from haloflow.synthetic.lifecycle import SyntheticLifecycle
@@ -77,6 +78,9 @@ def create_synthetic_app(environ: Mapping[str, str] | None = None, *,
     install_sim_actions(app, lc)
     install_sim_ui(app, lc)
     install_ui(app, lc)
+    # B11 FB-A: POST /synthetic/v1/feedback; served only while services.feedback is set (the
+    # fb profile), otherwise 404 (services are composed at lifecycle start, after this).
+    install_feedback_routes(app, lc)
     if getattr(lc, "profile", None) == "fax":   # FX3a/FX3b: fax simulator, routes, screen
         from haloflow.synthetic.fax_simulator import install_fax_simulator
         from haloflow.synthetic.fax_staff_routes import install_fax_staff_routes

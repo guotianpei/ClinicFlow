@@ -31,12 +31,17 @@ _APPLY: Final = "m05.followup.apply"
 _APPEND: Final = "m02.observation.append"
 _SUPERVISE: Final = "m05.followup.supervise"
 _ADMIN: Final = "m01.staff.admin"
+# B11 FB-A (contract v1r4 section 4.1): feedback submission for every effective tier (read, or
+# the supervisor / clinic_admin role, including role-only principals); the manager read for
+# clinic_admin (its route arrives with FB-B). No follow-up capability is added to any row.
+_FB_SUBMIT: Final = "m05.feedback.submit"
+_FB_READ: Final = "m05.feedback.read"
 
 CAPABILITY_MATRIX: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
-    "read": frozenset({_READ, _NOTE_READ, _DISPLAY}),
+    "read": frozenset({_READ, _NOTE_READ, _DISPLAY, _FB_SUBMIT}),
     "act": frozenset({_PREPARE, _APPLY, _APPEND}),
-    "supervisor": frozenset({_SUPERVISE}),
-    "clinic_admin": frozenset({_ADMIN, _DISPLAY}),
+    "supervisor": frozenset({_SUPERVISE, _FB_SUBMIT}),
+    "clinic_admin": frozenset({_ADMIN, _DISPLAY, _FB_SUBMIT, _FB_READ}),
 })
 
 ROUTE_REQUIREMENTS: Final[Mapping[str, tuple[frozenset[str], ...]]] = MappingProxyType({
@@ -50,6 +55,8 @@ ROUTE_REQUIREMENTS: Final[Mapping[str, tuple[frozenset[str], ...]]] = MappingPro
     "admin": (frozenset({_ADMIN}),),
     # FX-IN FX5 (OD-FX11): fax reads and open need read AND act (no view-only fax access)
     "fax_read": (frozenset({_READ, _PREPARE, _APPLY}),),
+    # B11 FB-A: submission only; no staff read route exists (D2)
+    "feedback_submit": (frozenset({_FB_SUBMIT}),),
 })
 
 # v1r1 correction 1: the M05 service derives the SQL permissions {read, act, supervise}
@@ -64,6 +71,7 @@ ROUTE_OPTIONAL: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "display": frozenset(),
     "admin": frozenset(),
     "fax_read": frozenset(),
+    "feedback_submit": frozenset(),
 })
 
 

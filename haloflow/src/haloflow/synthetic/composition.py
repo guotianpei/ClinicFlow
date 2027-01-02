@@ -219,7 +219,8 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
                             include_d3a: bool = False, include_d3b: bool = False,
                             include_d3c: bool = False, include_d3c2: bool = False,
                             include_d3c3: bool = False, include_vb1: bool = False,
-                            include_vbc: bool = False, include_vbc_ops: bool = False) -> Any:
+                            include_vbc: bool = False, include_vbc_ops: bool = False,
+                            include_fb: bool = False) -> Any:
     """The synthetic statement catalogue: the S-I TEST catalogue plus (by default) the three
     B5 keys. `include_b5=False` is the S-I TEST catalogue alone, as the M05 S-I/S-J test
     harness uses it (`tests/m05/si_support.si_catalog`). Pinned by B1-E2 / B5-E2.
@@ -266,6 +267,8 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         raise ValueError("connected booking vbc composes on voice booking VB1")
     if include_vbc_ops and not include_vbc:  # G-OPS CP-H: the health read key (t254)
         raise ValueError("vbc operations compose on connected booking vbc")
+    if include_fb and not include_vbc_ops:  # B11 FB-A: the three feedback keys (t256, t258, t259)
+        raise ValueError("feedback FB-A composes on vbc operations (the t254 chain)")
     # FX1/FX2 add no statement key: their gateways are reached by test rows and, from FX3, by
     # the fax services (FX3's five keys, below).
     extra: tuple[StatementDefinitions, ...] = (B5_STATEMENTS,) if include_b5 else ()
@@ -346,6 +349,10 @@ def build_synthetic_catalog(*, include_b5: bool = True, include_el1: bool = Fals
         # G-WIRE CP-R (plan v1r3 4): the 11 runtime keys, WRITE, activation-protected
         extra = (*extra, VBC_RUNTIME_STATEMENTS, VBC_HEALTH_STATEMENTS)
         protected = protected | VBC_RUNTIME_PROTECTED
+    if include_fb:                        # B11 FB-A: view v2 read, receipt, submit (unprotected)
+        from haloflow.m05.fb_statements import FB_STATEMENTS
+
+        extra = (*extra, FB_STATEMENTS)
     return build_statement_catalog(*_parts(), rebound, SI_STATEMENTS, *extra,
                                    activation_protected=protected)
 
@@ -362,7 +369,7 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
                              include_d3c: bool = False, include_d3c2: bool = False,
                              include_d3c3: bool = False, include_hx1: bool = False,
                              include_vb1: bool = False, include_vbc: bool = False,
-                             include_vbc_ops: bool = False) -> Any:
+                             include_vbc_ops: bool = False, include_fb: bool = False) -> Any:
     """The synthetic per-tenant migration registry: the S-I TEST units plus (by default) the
     B5 units, target 97 (synthetic only). `include_b5=False` is the S-I TEST registry alone,
     target 94, as the M05 S-I/S-J test harness uses it (`tests/m05/si_support.si_registry`).
@@ -407,6 +414,8 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
         raise ValueError("connected booking vbc composes on voice booking VB1")
     if include_vbc_ops and not include_vbc:
         raise ValueError("vbc operations compose on connected booking vbc")
+    if include_fb and not include_vbc_ops:
+        raise ValueError("feedback FB-A composes on vbc operations (the t254 chain)")
     from haloflow.m05.eligibility_doc_units import (
         EL5_INSTALLED_STATE_PROFILES,
         EL5_TENANT_MIGRATIONS,
@@ -540,6 +549,11 @@ def build_synthetic_registry(*, include_b5: bool = True, include_el1: bool = Fal
 
         fx1_units = (*fx1_units, VBC_OPS_TENANT_MIGRATIONS)
         fx1_profiles.update(VBC_OPS_INSTALLED_STATE_PROFILES)
+    if include_fb:  # B11 FB-A: t255..t260 (feedback, synthetic only; target 260)
+        from haloflow.m05.fb_units import FB_INSTALLED_STATE_PROFILES, FB_TENANT_MIGRATIONS
+
+        fx1_units = (*fx1_units, FB_TENANT_MIGRATIONS)
+        fx1_profiles.update(FB_INSTALLED_STATE_PROFILES)
     b5_units = (B5_TENANT_MIGRATIONS,) if include_b5 else ()
     b5_profiles = dict(B5_INSTALLED_STATE_PROFILES) if include_b5 else {}
     el1_units = (EL1_TENANT_MIGRATIONS,) if include_el1 else ()
